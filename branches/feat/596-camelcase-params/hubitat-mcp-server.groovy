@@ -6196,6 +6196,7 @@ private String _bugReportScrubSecrets(String text) {
     String prefix = /(?:[\w.-]*[_.-])?/
     String notFlag = /(?!(?:true|false|null)(?![^\s,;&}\])"']))/
     String out = text.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${keys}))=${notFlag}[^&\s"']+/, '$1=<redacted>')
+    out = out.replaceAll(/(?i)(?<![\w-])(\\"${prefix}(?:${narrowKeys})\\"[ \t]*:[ \t]*\\")(?:\\\\(?:\\.|[^\\\r\n])|\\[^"\\\r\n]|[^\\"\r\n])*+(\\")/, '$1<redacted>$2')
     out = out.replaceAll(/(?i)(?<![\w-])(\\?["']?${prefix}(?:${narrowKeys})\\?["']?[ \t]*[:=][ \t]*)(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\\\r\n]))*\2/, '$1$2<redacted>$2')
     out = out.replaceAll(/(?i)(?<![\w-])((?:[A-Za-z0-9]+-)+(?:${named}))[ \t]*:[ \t]*((?:(?:Bearer|Basic|Digest|Token)[ \t]+)?)${notFlag}(?!<redacted>)[^\s"']+/, '$1: $2<redacted>')
     out = out.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${narrowKeys}))[ \t]*:[ \t]*(?=[A-Za-z0-9._~+\/=-]{16,})(?=[A-Za-z0-9._~+\/=-]*[0-9=+\/])[A-Za-z0-9._~+\/=-]{16,}/, '$1: <redacted>')
