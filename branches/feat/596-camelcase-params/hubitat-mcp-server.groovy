@@ -6186,13 +6186,20 @@ _Add any other context, screenshots, or transcripts when filing._
 }
 private String _bugReportScrubSecrets(String text) {
     if (text == null) return null
-    String camel = "(?-i:[a-z][a-zA-Z0-9]*(?:Secret|Token|Password|Passwd|Pwd|ApiKey|AccessKey|SecretKey|PrivateKey))"
-    String keys = "access_token|refresh_token|id_token|auth_token|authToken|access_key|secret_key|secretkey|api_key|apikey|apiKey|x-api-key|client_secret|${camel}|secret|signature|sig|password|passwd|pwd|token|bearer|auth|key|authorization|cookie"
-    String narrowKeys = "access_token|refresh_token|id_token|auth_token|authToken|access_key|secret_key|secretkey|api_key|apikey|apiKey|x-api-key|client_secret|${camel}|secret|signature|password|passwd|pwd|token|bearer|authorization|cookie"
-    String out = text.replaceAll(/(?i)(?<![\w-])((?:[\w.-]*[_.-])?(?:${keys}))=[^&\s"']+/, '$1=<redacted>')
-    out = out.replaceAll(/(?i)(?<![\w-])(["']?(?:${narrowKeys})["']?[ \t]*[:=][ \t]*)(["'])(?:(?!\2)[^\r\n])*\2/, '$1$2<redacted>$2')
-    out = out.replaceAll(/(?i)(?<![\w-])(${narrowKeys})[ \t]*:[ \t]*(?=[A-Za-z0-9._~+\/=-]{16,})(?=[A-Za-z0-9._~+\/=-]*[0-9=+\/])[A-Za-z0-9._~+\/=-]{16,}/, '$1: <redacted>')
-    out = out.replaceAll(/(?i)(?<![\w-])(password|passwd|pwd|(?-i:[a-z][a-zA-Z0-9]*(?:Password|Passwd|Pwd)))[ 	]*:[ 	]*[^\s"']{6,}/, '$1: <redacted>')
+    String compoundHead = "(?-i:[a-zA-Z][a-zA-Z0-9]*(?:"
+    String pwSuffixes = "Password|Passwd|Pwd"
+    String camel = "${compoundHead}Secret|Token|${pwSuffixes}|ApiKey|AccessKey|SecretKey|PrivateKey))"
+    String pwKeys = "password|passwd|pwd|${compoundHead}${pwSuffixes}))"
+    String named = "access_token|refresh_token|id_token|auth_token|authtoken|access_key|accesskey|secret_key|secretkey|private_key|privatekey|api_key|apikey|x-api-key|client_secret|${camel}|secret|${pwKeys}|token|bearer"
+    String keys = "${named}|signature|sig|auth|key|authorization|cookie"
+    String narrowKeys = "${named}|signature|authorization|cookie"
+    String prefix = /(?:[\w.-]*[_.-])?/
+    String notFlag = /(?!(?:true|false|null)(?![^\s,;&}\])"']))/
+    String out = text.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${keys}))=${notFlag}[^&\s"']+/, '$1=<redacted>')
+    out = out.replaceAll(/(?i)(?<![\w-])(\\?["']?${prefix}(?:${narrowKeys})\\?["']?[ \t]*[:=][ \t]*)(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\\\r\n]))*\2/, '$1$2<redacted>$2')
+    out = out.replaceAll(/(?i)(?<![\w-])((?:[A-Za-z0-9]+-)+(?:${named}))[ \t]*:[ \t]*((?:(?:Bearer|Basic|Digest|Token)[ \t]+)?)${notFlag}(?!<redacted>)[^\s"']+/, '$1: $2<redacted>')
+    out = out.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${narrowKeys}))[ \t]*:[ \t]*(?=[A-Za-z0-9._~+\/=-]{16,})(?=[A-Za-z0-9._~+\/=-]*[0-9=+\/])[A-Za-z0-9._~+\/=-]{16,}/, '$1: <redacted>')
+    out = out.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${pwKeys}))[ \t]*:[ \t]*${notFlag}(?!<redacted>)[^\s"']{6,}/, '$1: <redacted>')
     out = out.replaceAll(/(?i)((?:Proxy-)?Authorization:[ \t]*(?:Bearer|Basic|Digest|Token)[ \t]+)[^\s"']+/, '$1<redacted>')
     out = out.replaceAll(/(?i)((?:Proxy-)?Authorization:[ \t]*)(?!(?:Bearer|Basic|Digest|Token)\b)[^\s"']+/, '$1<redacted>')
     out = out.replaceAll(/(?i)((?:Set-)?Cookie:[ \t]*)[^"'\r\n]+/, '$1<redacted>')
@@ -7974,6 +7981,9 @@ def toolSetZigbee(args) {
     if (!hasEnabled && !hasChannel && !hasSettings && !hasPingDevice) {
         throw new IllegalArgumentException("Specify enabled, channel + powerLevel, rebuildOnReboot/pingInactive, or pingDevice.")
     }
+    if (hasEnabled && hasPingDevice) {
+        throw new IllegalArgumentException("enabled switches the whole Zigbee radio; send it on its own call, not with pingDevice.")
+    }
     if (hasEnabled) {
         boolean enabled = (args.enabled == true)
         if (!enabled) requireDestructiveConfirm(args.confirm)
@@ -7992,6 +8002,9 @@ def toolSetZigbee(args) {
         def pd = _zwArgObject(args.pingDevice, "pingDevice", ["deviceId", "enabled"])
         if (pd.deviceId == null || pd.enabled == null) {
             throw new IllegalArgumentException("pingDevice requires {deviceId, enabled} -- toggle keep-alive pinging for one Zigbee device.")
+        }
+        if (!(pd.enabled instanceof Boolean)) {
+            throw new IllegalArgumentException("pingDevice.enabled must be a boolean (true or false), got: ${pd.enabled}")
         }
         _requireDeviceToolAccess(pd.deviceId)
         if (!(_fetchDeviceFullJson(pd.deviceId)?.device instanceof Map)) {
