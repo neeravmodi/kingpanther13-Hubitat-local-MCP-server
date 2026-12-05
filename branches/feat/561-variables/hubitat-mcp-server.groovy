@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * with a built-in custom rule engine for creating automations via Claude.
  *
- * Version: 5.2.1 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 5.3.1 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -23,7 +23,12 @@
 @groovy.transform.Field static final Set LIVE_WRITE_EXECUTIONS = new java.util.HashSet()
 @groovy.transform.Field Map REQUEST_SETTINGS = null
 private Map _requestSettingsSnapshot() {
-    [backupBeforeRuleEdits: settings?.backupBeforeRuleEdits?.toString(), backupEveryRuleWrite: settings?.backupEveryRuleWrite?.toString()]
+    [backupBeforeRuleEdits: settings?.backupBeforeRuleEdits?.toString(), backupEveryRuleWrite: settings?.backupEveryRuleWrite?.toString(),
+     requestSource: _requestSource()]
+}
+private String _requestSource() {
+    try { return request?.requestSource?.toString() ?: null }
+    catch (Exception e) { return null }
 }
 private void _keepRequestSettings(Map snap) { REQUEST_SETTINGS = snap ?: null }
 private String _requestSetting(String key) { (REQUEST_SETTINGS ?: [:]).get(key)?.toString() }
@@ -1776,7 +1781,7 @@ private Map _installBundle(String url, boolean installer) {
         Map added = _bundleCodeAdded(codeBefore)
         if (added.items) {
             failure.codeAdded = added.items
-            notes << (r.raw != null ? "The hub added the code in codeAdded to Code before the install failed, and no bundle lists it. Check it before retrying; delete what you do not want with hub_delete_item(type, item_id)."
+            notes << (r.raw != null ? "The hub added the code in codeAdded to Code before the install failed, and no bundle lists it. Check it before retrying; delete what you do not want with hub_delete_item(type, itemId)."
                 : "The code in codeAdded was added to Code during the install.")
         }
         if (added.unverified) {
@@ -1891,7 +1896,7 @@ Map _sendBundleDelete(String id, String name, String label, List items, List bac
     }
     Map code = deleteCode ? _bundleCodeOutcome(items) : null
     String message = code ? "${label} deleted with its code: ${code.codeDeleted.size()} of ${items.size()} delivered item(s) deleted."
-        : "${label} deleted. The apps, drivers and libraries it delivered stay in Code: delete each with hub_delete_item(type, item_id)."
+        : "${label} deleted. The apps, drivers and libraries it delivered stay in Code: delete each with hub_delete_item(type, itemId)."
     def out = [success: true, bundleId: id, name: name, deleteCode: deleteCode,
                lastBackup: formatTimestamp(state.lastBackupTimestamp), message: message]
     if (!code) return out
@@ -1924,7 +1929,7 @@ private Map _bundleDeletePlan(String id, String label, Map view) {
     }
     if (missing) {
         return [refusal: _bundleRefusal(id, "${label} lists code that is no longer in Code: ${missing.collect { "${it.type} ${it.id}" }.join(', ')}.",
-                "Nothing was deleted. The hub's delete of the bundle with its code fails part-way on such an id. Delete the bundle without deleteCode, then delete each remaining item with hub_delete_item(type, item_id).",
+                "Nothing was deleted. The hub's delete of the bundle with its code fails part-way on such an id. Delete the bundle without deleteCode, then delete each remaining item with hub_delete_item(type, itemId).",
                 [missingCode: missing])]
     }
     return [items: items]
@@ -1969,7 +1974,7 @@ Map _backupBundleCode(String id, String label, List items) {
     }
     if (bytes > _itemBackupByteBudget()) {
         return [refusal: _bundleRefusal(id, "${label}: the backups of its code take ${bytes} bytes, more than the ${_itemBackupBudgetMb()} MB backup storage budget, so they cannot all be kept.",
-                "Nothing was backed up or deleted. Raise the backup storage budget (backupBudgetMb), or delete the bundle without deleteCode and each item with hub_delete_item(type, item_id).")]
+                "Nothing was backed up or deleted. Raise the backup storage budget (backupBudgetMb), or delete the bundle without deleteCode and each item with hub_delete_item(type, itemId).")]
     }
     List files = []
     for (item in items) {
@@ -2376,10 +2381,39 @@ private Map _vrbSetPaused(Integer appId, boolean paused) {
         if (parsed instanceof Map && parsed.success == false) {
             return [success: false, error: parsed.message ? "pause endpoint reported: ${parsed.message}" : "pause endpoint returned success=false"]
         }
-        return [success: true]
+        return [success: true, confirmed: parsed instanceof Map && parsed.success == true]
     } catch (Exception e) {
         return [success: false, error: "pause endpoint returned a non-JSON response: ${text?.take(200)}"]
     }
+}
+private String _vrbRunUncertainNote() {
+    "The request may have reached the hub and run the rule before failing. Check the rule's effects and hub_get_logs before retrying, because a retry runs it again. See hub_get_tool_guide(section='builtin_app_tools_rules')."
+}
+private Map _vrbRunNow(Integer appId) {
+    def text
+    try {
+        text = hubInternalGet("/app/ruleBuilderRun/${appId}")
+    } catch (Exception e) {
+        return [success: false, ruleId: appId, error: "hub_call_rule action=actions: /app/ruleBuilderRun failed (${e.message})".toString(),
+                note: _vrbRunUncertainNote()]
+    }
+    def parsed = null
+    try { parsed = text ? new groovy.json.JsonSlurper().parseText(text) : null } catch (Exception ignored) { }
+    if (!(parsed instanceof Map)) {
+        return [success: false, ruleId: appId, error: "hub_call_rule action=actions: /app/ruleBuilderRun returned a non-JSON response: ${text?.take(200)}".toString(),
+                note: _vrbRunUncertainNote()]
+    }
+    if (parsed.success == false) {
+        return [success: false, ruleId: appId, error: "The hub did not run Visual Rule ${appId}: ${parsed.message ?: 'its run endpoint answered success:false'}".toString(),
+                note: "Nothing else was tried. Read the rule with hub_get_visual_rule; a rule whose definition has validation errors does not run."]
+    }
+    if (parsed.success != true) {
+        return [success: false, ruleId: appId, error: "hub_call_rule action=actions: /app/ruleBuilderRun answered without a success verdict: ${text?.take(200)}".toString(),
+                note: _vrbRunUncertainNote()]
+    }
+    def out = [success: true, ruleId: appId, rmAction: "ruleBuilderRun"]
+    if (parsed.message) out.message = parsed.message.toString()
+    return out
 }
 private void _vrbForceDelete(Integer appId) {
     hubInternalGetRaw("/installedapp/forcedelete/${appId}/quiet")
@@ -3634,7 +3668,7 @@ VRB2 separates STORAGE from ACTIVATION. A document that fails the hub's own vali
 - `validationErrors` — the hub's human-readable problems. `validationIssues` is the same list in editor form (`{nodeId, field, message}`) so you can highlight the offending node, and `referencedDeviceIds` lists the devices the graph touched.
 - `revision` (reads and writes) — the hub's opaque optimistic-concurrency token for the stored document. `ruleApps` (reads with `includeRuleApps: true`; otherwise `ruleAppCount`) lists the installed apps a `runRule` action can legally target. The raw `ruleJson` string is left out of a read whose `definition` parsed. `runtimeGraph` (reads) summarizes the live runtime, and is absent when nothing is active.
 - `createRoute` (create and restore-recreate) — `createchild` when the per-version child route made the rule, `createVisualRuleBuilderRule` when the legacy builder-page fallback did; the fallback is the only path where the firmware, not your definition, picked the builder. `createRouteNote` appears beside it when the child route answered with a redirect to the new rule's builder page instead of a configure Location (the id was adopted from that redirect).
-- Every field in the two bullets above is OPTIONAL on the wire and appears only when the firmware sends it. `hub_get_rule_health(appId)` reads the same verdict later; for a graph Visual Rule `broken: true` means non-empty `validationErrors`.
+- Every field in the two bullets above is OPTIONAL on the wire and appears only when the firmware sends it. `hub_get_rule(ruleId)` reads the same verdict later as `health`; for a graph Visual Rule `broken: true` means non-empty `validationErrors`.
 - When the firmware sends them, the hub's own `storedSuccessfully` / `activatedSuccessfully` flags are passed through verbatim. `activatedSuccessfully` takes precedence over the inferred `activated`.
 
 The serialized document is capped at 100,000 UTF-8 bytes; an oversized one is not stored at all. On the wire the graph travels as a JSON STRING inside `{name, ruleJson}` — the tool handles the double-encoding; always pass `definition` as a normal JSON object.
@@ -5193,7 +5227,7 @@ private Map _restoreFullFromBytes(String location, byte[] bytes, String fileName
         out.note = "Nothing was restored. Update the hub's Z-Wave radio firmware first, or restore with restoreZwave false."
     } else if (r instanceof Map && r.zwaveStackMismatch) {
         out.error = r.zwaveStackMismatchMessage ?: "The backup was made on a different Z-Wave stack (${r.backupZWaveStack}) than the hub runs (${r.activeZWaveStack})."
-        out.note = "Nothing was restored. Switch the Z-Wave stack with hub_set_zwave(zwave_js=...) first, or restore with restoreZwave false."
+        out.note = "Nothing was restored. Switch the Z-Wave stack with hub_set_zwave(zwaveJs=...) first, or restore with restoreZwave false."
     } else {
         out.error = (r instanceof Map) ? (r.message ?: "the hub did not report success") : "unexpected response"
         out.note = "The backup uploaded but the restore did not confirm — verify hub state."
@@ -5497,6 +5531,7 @@ def toolGetDebugLogs(args) {
     def level = args.level?.toString()?.toLowerCase() ?: "all"
     def component = args.component
     def ruleId = args.ruleId
+    Map patterns = _logsPatterns(args)
     def history = getDebugLogReadResult(args)
     if (history.status == "in_progress") return history + [tool: "hub_get_logs"]
     if (history.error) throw new IllegalStateException(history.error)
@@ -5510,6 +5545,10 @@ def toolGetDebugLogs(args) {
     }
     if (ruleId) {
         logs = logs.findAll { it.ruleId == ruleId }
+    }
+    if (patterns.single != null || patterns.list) {
+        List fields = _logsSearchFields("mcp")
+        logs = logs.findAll { _logsRowMatches(it as Map, fields, patterns) }
     }
     def count = Math.min(limit, logs.size())
     logs = logs.drop(Math.max(0, logs.size() - count))
@@ -5955,37 +5994,22 @@ private List _bugReportPreflight(String issueType, boolean includeRawLogs, Strin
 }
 private Map _bugReportNativeRmStatus() {
     def ids = [] as Set
-    def v4Error = null
-    def v5Error = null
+    def rmError = null
     try {
-        def v4 = hubitat.helper.RMUtils.getRuleList() ?: []
-        v4.each { r -> if (r?.id != null) ids << r.id.toString() }
+        def rules = hubitat.helper.RMUtils.getRuleList("5.0") ?: []
+        rules.each { r -> if (r instanceof Map) r.keySet().each { ids << it?.toString() } }
     } catch (Throwable e) {
-        v4Error = e.toString()
+        rmError = e.toString()
     }
-    try {
-        def v5 = hubitat.helper.RMUtils.getRuleList("5.0") ?: []
-        v5.each { r -> if (r?.id != null) ids << r.id.toString() }
-    } catch (Throwable e) {
-        v5Error = e.toString()
-    }
-    def classMissingHint = { String msg ->
+    def classMissing = { String msg ->
         if (!msg) return false
         if (msg.contains("NoClassDefFoundError") || msg.contains("ClassNotFoundException") || msg.contains("unable to resolve class")) return true
-        if (msg.contains("Cannot get property") && msg.contains("'helper'")) return true
-        if ((msg.contains("MissingMethodException") || msg.contains("No signature of method")) && msg.contains("getRuleList")) return true
-        return false
+        return msg.contains("Cannot get property") && msg.contains("'helper'")
     }
-    def bothMissing = v4Error && v5Error && classMissingHint(v4Error) && classMissingHint(v5Error)
-    if (bothMissing) {
-        return [installed: false, count: 0]
-    }
-    def hardErrors = []
-    if (v4Error && !classMissingHint(v4Error)) hardErrors << "v4=${v4Error}"
-    if (v5Error && !classMissingHint(v5Error)) hardErrors << "v5=${v5Error}"
-    if (hardErrors) {
-        mcpLog("warn", "bug-report", "_bugReportNativeRmStatus: RMUtils errors — ${hardErrors.join('; ')}; count may be inaccurate")
-        return [installed: true, count: ids.size(), error: hardErrors.join("; ")]
+    if (rmError && classMissing(rmError)) return [installed: false, count: 0]
+    if (rmError) {
+        mcpLog("warn", "bug-report", "_bugReportNativeRmStatus: RMUtils error — ${rmError}; count may be inaccurate")
+        return [installed: true, count: ids.size(), error: rmError]
     }
     return [installed: true, count: ids.size()]
 }
@@ -6142,7 +6166,7 @@ private String _bugReportBuildMarkdown(Map params) {
 - **MCP log level:** ${env.logLevel}
 - **Tool mode:** ${env.toolMode}
 - **Rules in legacy custom rule engine:** ${env.customMcpRuleCount}
-- ${env.nativeRm.installed == false ? "**Native Rule Machine:** not installed (Rule Machine not detected on this hub)" : "**Native Rule Machine rules:** ${env.nativeRm.count}${env.nativeRm.error ? ' (RMUtils partial failure — count may be inaccurate)' : ''}"}
+- ${env.nativeRm.installed == false ? "**Native Rule Machine:** not installed (Rule Machine not detected on this hub)" : "**Native Rule Machine rules:** ${env.nativeRm.count}${env.nativeRm.error ? ' (RMUtils failure — count may be inaccurate)' : ''}"}
 - **Devices exposed to MCP:** ${env.deviceCount}
 - **LLM / client:** ${env.llmClient}
 - **Model:** ${env.llmModel}
@@ -6162,12 +6186,20 @@ _Add any other context, screenshots, or transcripts when filing._
 }
 private String _bugReportScrubSecrets(String text) {
     if (text == null) return null
-    String keys = "access_token|refresh_token|id_token|auth_token|authToken|access_key|secret_key|secretkey|api_key|apikey|apiKey|x-api-key|client_secret|secret|signature|sig|password|passwd|pwd|token|bearer|auth|key|authorization|cookie"
-    String narrowKeys = "access_token|refresh_token|id_token|auth_token|authToken|access_key|secret_key|secretkey|api_key|apikey|apiKey|x-api-key|client_secret|secret|signature|password|passwd|pwd|token|bearer|authorization|cookie"
-    String out = text.replaceAll(/(?i)(?<![\w-])((?:[\w.-]*[_.-])?(?:${keys}))=[^&\s"']+/, '$1=<redacted>')
-    out = out.replaceAll(/(?i)(?<![\w-])(["']?(?:${narrowKeys})["']?[ \t]*[:=][ \t]*)(["'])(?:(?!\2)[^\r\n])*\2/, '$1$2<redacted>$2')
-    out = out.replaceAll(/(?i)(?<![\w-])(${narrowKeys})[ \t]*:[ \t]*(?=[A-Za-z0-9._~+\/=-]{16,})(?=[A-Za-z0-9._~+\/=-]*[0-9=+\/])[A-Za-z0-9._~+\/=-]{16,}/, '$1: <redacted>')
-    out = out.replaceAll(/(?i)(?<![\w-])(password|passwd|pwd)[ 	]*:[ 	]*[^\s"']{6,}/, '$1: <redacted>')
+    String compoundHead = "(?-i:[a-zA-Z][a-zA-Z0-9]*(?:"
+    String pwSuffixes = "Password|Passwd|Pwd"
+    String camel = "${compoundHead}Secret|Token|${pwSuffixes}|ApiKey|AccessKey|SecretKey|PrivateKey))"
+    String pwKeys = "password|passwd|pwd|${compoundHead}${pwSuffixes}))"
+    String named = "access_token|refresh_token|id_token|auth_token|authtoken|access_key|accesskey|secret_key|secretkey|private_key|privatekey|api_key|apikey|x-api-key|client_secret|${camel}|secret|${pwKeys}|token|bearer"
+    String keys = "${named}|signature|sig|auth|key|authorization|cookie"
+    String narrowKeys = "${named}|signature|authorization|cookie"
+    String prefix = /(?:[\w.-]*[_.-])?/
+    String notFlag = /(?!(?:true|false|null)(?![^\s,;&}\])"']))/
+    String out = text.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${keys}))=${notFlag}[^&\s"']+/, '$1=<redacted>')
+    out = out.replaceAll(/(?i)(?<![\w-])(\\?["']?${prefix}(?:${narrowKeys})\\?["']?[ \t]*[:=][ \t]*)(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\\\r\n]))*\2/, '$1$2<redacted>$2')
+    out = out.replaceAll(/(?i)(?<![\w-])((?:[A-Za-z0-9]+-)+(?:${named}))[ \t]*:[ \t]*((?:(?:Bearer|Basic|Digest|Token)[ \t]+)?)${notFlag}(?!<redacted>)[^\s"']+/, '$1: $2<redacted>')
+    out = out.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${narrowKeys}))[ \t]*:[ \t]*(?=[A-Za-z0-9._~+\/=-]{16,})(?=[A-Za-z0-9._~+\/=-]*[0-9=+\/])[A-Za-z0-9._~+\/=-]{16,}/, '$1: <redacted>')
+    out = out.replaceAll(/(?i)(?<![\w-])(${prefix}(?:${pwKeys}))[ \t]*:[ \t]*${notFlag}(?!<redacted>)[^\s"']{6,}/, '$1: <redacted>')
     out = out.replaceAll(/(?i)((?:Proxy-)?Authorization:[ \t]*(?:Bearer|Basic|Digest|Token)[ \t]+)[^\s"']+/, '$1<redacted>')
     out = out.replaceAll(/(?i)((?:Proxy-)?Authorization:[ \t]*)(?!(?:Bearer|Basic|Digest|Token)\b)[^\s"']+/, '$1<redacted>')
     out = out.replaceAll(/(?i)((?:Set-)?Cookie:[ \t]*)[^"'\r\n]+/, '$1<redacted>')
@@ -6258,7 +6290,7 @@ def toolGetRadioDetails(args) {
 private void _attachRadioIncludes(result, args) {
     if (!(result instanceof Map)) return
     def radio = args?.radio?.toString()?.toLowerCase()
-    def nodeId = args?.node_id?.toString()?.trim()
+    def nodeId = args?.nodeId?.toString()?.trim()
     def zwData = null
     if (result.zwaveData instanceof Map) zwData = result.zwaveData
     else if (result.zwave instanceof Map && result.zwave.zwaveData instanceof Map) zwData = result.zwave.zwaveData
@@ -6278,11 +6310,11 @@ private void _attachRadioIncludes(result, args) {
         }
     }
     if (radio == "matter") result.wifiCredentials = _radioGetSafe("/hub/matter/wifiCredentials")
-    if (args?.include_devices && radio != "matter" && radio != "zwave") result.zigbeeDevices = _zigbeeDeviceActivity()
-    if (args?.backup_job_id) {
-        result.zwaveBackupJob = _radioGetSafe("/hub/zwave/localBackup/job/${URLEncoder.encode(args.backup_job_id.toString(), 'UTF-8')}")
+    if (args?.includeDevices && radio != "matter" && radio != "zwave") result.zigbeeDevices = _zigbeeDeviceActivity()
+    if (args?.backupJobId) {
+        result.zwaveBackupJob = _radioGetSafe("/hub/zwave/localBackup/job/${URLEncoder.encode(args.backupJobId.toString(), 'UTF-8')}")
     }
-    if (args?.include_status) {
+    if (args?.includeStatus) {
         result.status = [
             zwaveRepair: _radioGetSafe("/hub/zwaveRepair2Status"),
             zwaveRepairRunning: _radioGetSafe("/hub/checkZwaveRepairRunning"),
@@ -6299,10 +6331,10 @@ private void _attachRadioIncludes(result, args) {
             zwaveFirmwareBatch: _radioGetSafe("/hub/zwave/deviceFirmware/batchProgress")
         ]
     }
-    if (args?.include_logs) result.matterLogs = _radioGetSafe("/hub/matterLogs/json")
-    if (args?.include_channel_scan) result.channelScan = _radioGetSafe("/hub/zigbeeChannelScanJson")
-    if (args?.include_smartstart) result.smartStart = _radioGetSafe("/mobileapi/zwave/smartstart/list", [t: now()])
-    if (args?.include_firmware) {
+    if (args?.includeLogs) result.matterLogs = _radioGetSafe("/hub/matterLogs/json")
+    if (args?.includeChannelScan) result.channelScan = _radioGetSafe("/hub/zigbeeChannelScanJson")
+    if (args?.includeSmartStart) result.smartStart = _radioGetSafe("/mobileapi/zwave/smartstart/list", [t: now()])
+    if (args?.includeFirmware) {
         result.firmware = [
             devices: _radioGetSafe("/hub/zwave/deviceFirmware/devices"),
             files: _radioGetSafe("/hub/zwave/deviceFirmware/files")
@@ -6433,7 +6465,7 @@ def toolGetZwaveDetails(args) {
         result.note = "Extended Z-Wave info unavailable from all endpoints. Showing basic info from hub SDK."
     }
     if (result.zwaveVersion == null) result.zwaveVersion = (result.zwaveData instanceof Map ? result.zwaveData.firmwareVersion : null) ?: "unavailable"
-    if (args?.include_topology) result.topology = _fetchRadioTopology("zwave")
+    if (args?.includeTopology) result.topology = _fetchRadioTopology("zwave")
     mcpLog("info", "hub-admin", "Retrieved Z-Wave details")
     return result
 }
@@ -6496,7 +6528,7 @@ def toolGetZigbeeDetails(args) {
         result.note = "Extended Zigbee info unavailable from all endpoints. Showing basic info from hub SDK."
     }
     if (result.zigbeeChannel == null) result.zigbeeChannel = (result.zigbeeData instanceof Map ? result.zigbeeData.channel : null) ?: "unavailable"
-    if (args?.include_topology) result.topology = _fetchRadioTopology("zigbee")
+    if (args?.includeTopology) result.topology = _fetchRadioTopology("zigbee")
     mcpLog("info", "hub-admin", "Retrieved Zigbee details")
     return result
 }
@@ -6542,14 +6574,21 @@ private def _deviceReadSnapshot(String tool, Map args, Map context) {
     workArgs.remove("__reqT0")
     Map work = [id: context.id, fresh: context.fresh, tool: tool,
                 outerTool: context.outerTool ?: tool,
-                args: workArgs, scope: _deviceReadAccessScope()]
+                args: workArgs, scope: _deviceReadAccessScope(), client: callerClient, requestSettings: _requestSettingsSnapshot()]
     Map snapshot = _hubReadSnapshot(null, args, work)
     if (work.scope != _deviceReadAccessScope()) {
         throw new IllegalArgumentException("Device access changed during this read; start a fresh call.")
     }
     if (snapshot.state == "pending") return [status: "in_progress", tool: tool]
     context.fetchedAt = snapshot.fetchedAt
-    return new groovy.json.JsonSlurper().parseText(snapshot.text)
+    return _snapshotKeyOrder(new groovy.json.JsonSlurper().parseText(snapshot.text), snapshot.keys)
+}
+Object _snapshotKeyOrder(Object parsed, List keys) {
+    if (!(parsed instanceof Map) || !keys) return parsed
+    Map ordered = [:]
+    keys.each { key -> if (parsed.containsKey(key)) ordered.put(key, parsed.get(key)) }
+    parsed.each { key, value -> if (!ordered.containsKey(key)) ordered.put(key, value) }
+    ordered
 }
 private Map _hubReadSnapshot(Map query, Map args, Map deviceRead) {
     String owner = app?.id?.toString() ?: "0"
@@ -6632,7 +6671,7 @@ private Map _observeHubReadSnapshot(String key, String fetchId, Map job, Map arg
                     if (snapshot.invalid == true) throw new IllegalArgumentException(snapshot.error.toString())
                     throw new IllegalStateException(snapshot.error.toString())
                 }
-                return [state: "ready", text: snapshot.text, fetchedAt: snapshot.at]
+                return [state: "ready", text: snapshot.text, fetchedAt: snapshot.at, keys: snapshot.keys]
             }
             remaining = Math.min(remainingBudget, Math.max(0L, deadline - now()))
             if (remaining <= 0L) {
@@ -6656,6 +6695,7 @@ def _runNativeLogFetchBody(Map job = [:]) {
         work = current.work as Map
     }
     Map result
+    Map caller = callerClient
     try {
         if (work != null) {
             if (work.scope != _deviceReadAccessScope()) {
@@ -6663,21 +6703,31 @@ def _runNativeLogFetchBody(Map job = [:]) {
             }
             String outer = work.outerTool?.toString() ?: work.tool.toString()
             Map outerArgs = outer == work.tool ? work.args as Map : [tool: work.tool, args: work.args]
+            callerClient = work.client as Map
+            _keepRequestSettings(work.requestSettings as Map)
             def payload = _executeWithDeviceReadContext(outer, outerArgs, null)
             String text = groovy.json.JsonOutput.toJson(payload)
             int bytes = text.getBytes("UTF-8").length
             int limit = _responseSizeLimitBytes()
-            if (bytes > limit) text = groovy.json.JsonOutput.toJson(
+            boolean fits = bytes <= limit
+            if (!fits) text = groovy.json.JsonOutput.toJson(
                 _responseTooLargeEnvelope(work.tool.toString(), bytes, limit))
-            result = [text: text, scope: work.scope]
+            result = [text: text, scope: work.scope, keys: fits && payload instanceof Map ? payload.keySet().collect { it.toString() } : null]
         } else {
             result = [text: hubInternalGet("/logs/past/json", job.query as Map, 30)]
         }
     } catch (Exception fetchError) {
         boolean invalid = fetchError instanceof IllegalArgumentException
-        result = [error: work != null && !invalid ? "Device read failed (${fetchError.class.simpleName})".toString() :
-                    (fetchError.message ?: fetchError.toString()), invalid: invalid]
+        String error = fetchError.message ?: fetchError.toString()
+        if (work != null && !invalid) {
+            error = "${work.tool} read failed (${fetchError.class.simpleName}); call it again.".toString()
+            mcpLog('error', 'hub-admin', "${work.tool} background read failed (${fetchError.class.name})")
+        }
+        result = [error: error, invalid: invalid]
         if (work != null) result.scope = work.scope
+    } finally {
+        callerClient = caller
+        _keepRequestSettings(null)
     }
     synchronized (NATIVE_LOG_SNAPSHOTS) {
         if (NATIVE_LOG_SNAPSHOTS[job.key]?.fetchId == job.fetchId) {
@@ -6699,7 +6749,7 @@ private Map _logsModeArgs() {
         scheduledJobs: shared + ["deviceId", "appId"],
         runningJobs: shared + ["deviceId", "appId"],
         hubActions: shared + ["deviceId", "appId"],
-        mcp: ["level", "component", "ruleId", "limit", "cursor"],
+        mcp: ["level", "component", "ruleId", "pattern", "patterns", "patternMode", "limit", "cursor"],
         status: []
     ]
 }
@@ -6708,6 +6758,7 @@ private List _logsSearchFields(String mode) {
         case "past": return ["name", "message"]
         case "scheduledJobs": case "runningJobs": return ["name", "methodName"]
         case "locationEvents": case "hubEvents": return ["name", "descriptionText", "value"]
+        case "mcp": return ["component", "message"]
         default: return ["name"]
     }
 }
@@ -6730,6 +6781,9 @@ private Map _logsPatterns(Map args) {
     def compile = { String label, p ->
         if (p != null && !(p instanceof String)) throw new IllegalArgumentException("${label} must be a string")
         if (!p) throw new IllegalArgumentException("${label} must not be null or empty")
+        if ((p =~ /\\(?:[1-9]|k<)/).find()) {
+            throw new IllegalArgumentException("${label} must not hold a backslash followed by 1-9 or k< (a backreference): matching one can take unbounded time")
+        }
         if (p.length() > 100) throw new IllegalArgumentException("${label} exceeds 100 char limit (was ${p.length()} chars); split an alternation's alternatives across patterns (patternMode 'any'); otherwise shorten it")
         try {
             return java.util.regex.Pattern.compile(p, java.util.regex.Pattern.CASE_INSENSITIVE)
@@ -6844,9 +6898,10 @@ def toolGetHubLogs(args) {
         if (!modeArgs.containsKey(m)) {
             throw new IllegalArgumentException("Invalid log mode: ${m}. Valid modes: ${modeArgs.keySet().join(', ')}")
         }
-        def supplied = (allModeArgs - modeArgs[m]).findAll(this.&_argPresent.curry(args))
-        if (args.mode instanceof List && m in ["mcp", "status"]) supplied -= ["pageSize"]
-        if (supplied) throw new IllegalArgumentException("Parameters ${supplied.join(', ')} do not apply to log mode '${m}'")
+        boolean listed = args.mode instanceof List
+        List takes = modeArgs[m] + (listed && m in ["mcp", "status"] ? ["pageSize"] : [])
+        def supplied = (allModeArgs - takes).findAll(this.&_argPresent.curry(args))
+        if (supplied) throw new IllegalArgumentException(_logsArgRefusal(m, takes, supplied, modeArgs, listed))
     }
     if (args.mode instanceof List) {
         if (args.cursor != null) throw new IllegalArgumentException("cursor pages one mode: each listed tab returns its first page; call that mode alone with its nextCursor")
@@ -6955,6 +7010,13 @@ def toolGetHubLogs(args) {
         }
     }
     return result + _logsPage(mode, rows, query)
+}
+private String _logsArgRefusal(String mode, List takes, List supplied, Map modeArgs, boolean listed) {
+    String where = supplied.collect { String p ->
+        "${p} applies to ${modeArgs.findAll { it.value.contains(p) }.keySet().join(', ')}"
+    }.join("; ")
+    String fix = listed ? " A list of modes takes only arguments every listed mode accepts: drop ${supplied.join(', ')}, or read those modes in a separate call." : ""
+    return "Parameters ${supplied.join(', ')} do not apply to log mode '${mode}', which takes ${takes ? takes.join(', ') : 'no arguments'}. ${where}.${fix}"
 }
 private boolean _argPresent(Map args, key) {
     return args[key] != null
@@ -7835,18 +7897,18 @@ def runPingChecks(List rawHosts, Integer count) {
 }
 def toolSetZwave(args) {
     def hasEnabled = args.containsKey("enabled")
-    def hasConfig = (args.region != null || args.long_range_channel != null)
-    def hasStack = args.zwave_js != null
+    def hasConfig = (args.region != null || args.longRangeChannel != null)
+    def hasStack = args.zwaveJs != null
     if (!hasEnabled && !hasConfig && !hasStack) {
-        throw new IllegalArgumentException("Specify enabled (true/false), region + long_range_channel, or zwave_js (true/false).")
+        throw new IllegalArgumentException("Specify enabled (true/false), region + longRangeChannel, or zwaveJs (true/false).")
     }
     if (hasStack && (hasEnabled || hasConfig)) {
-        throw new IllegalArgumentException("zwave_js switches the Z-Wave stack and reboots the hub; send it on its own call, without enabled/region/long_range_channel.")
+        throw new IllegalArgumentException("zwaveJs switches the Z-Wave stack and reboots the hub; send it on its own call, without enabled/region/longRangeChannel.")
     }
     if (hasStack) {
-        if (!(args.zwave_js instanceof Boolean)) throw new IllegalArgumentException("zwave_js must be true (switch to Z-Wave JS) or false (switch back to the legacy stack).")
+        if (!(args.zwaveJs instanceof Boolean)) throw new IllegalArgumentException("zwaveJs must be true (switch to Z-Wave JS) or false (switch back to the legacy stack).")
         requireDestructiveConfirm(args.confirm)
-        boolean toJs = (args.zwave_js == true)
+        boolean toJs = (args.zwaveJs == true)
         def details = _radioGetSafe("/hub/zwaveDetails/json")
         if (!(details instanceof Map) || details.error || !(details.zwaveJS instanceof Boolean)) {
             return [success: false, radio: "zwave", error: "Could not read which Z-Wave stack the hub runs${(details instanceof Map && details.error) ? ': ' + details.error : '.'}",
@@ -7864,7 +7926,7 @@ def toolSetZwave(args) {
             mcpLog("warn", "hub-admin", "Z-Wave stack switch to ${toJs ? 'Z-Wave JS' : 'legacy'} requested via MCP; hub reboots")
             return [success: true, radio: "zwave", zwaveJs: toJs, changed: true, rebooting: true,
                     message: "Switching the Z-Wave stack to ${toJs ? 'Z-Wave JS' : 'the legacy stack'}. The hub reboots now.",
-                    note: "After the reboot, check hub_get_radio_details(radio='zwave', include_status=true): status.zwaveJs.zwaveJSReady and interviewStatus show when the devices are re-interviewed.",
+                    note: "After the reboot, check hub_get_radio_details(radio='zwave', includeStatus=true): status.zwaveJs.zwaveJSReady and interviewStatus show when the devices are re-interviewed.",
                     response: resp]
         } catch (Exception e) {
             mcpLogError("hub-admin", "Z-Wave stack switch request failed", e)
@@ -7872,7 +7934,7 @@ def toolSetZwave(args) {
                 return [success: false, radio: "zwave", error: "The hub refused the Z-Wave stack switch: ${e.message}", note: "Nothing changed."]
             }
             return [success: false, radio: "zwave", outcome: "unknown", error: "The Z-Wave stack switch request got no answer: ${e.message}",
-                    note: "The hub may already be rebooting into the new stack. Wait a few minutes, then read status.zwaveJs with hub_get_radio_details(radio='zwave', include_status=true); a repeated call does nothing once the stack has switched."]
+                    note: "The hub may already be rebooting into the new stack. Wait a few minutes, then read status.zwaveJs with hub_get_radio_details(radio='zwave', includeStatus=true); a repeated call does nothing once the stack has switched."]
         }
     }
     if (hasEnabled) {
@@ -7897,8 +7959,8 @@ def toolSetZwave(args) {
         params.enabled = (cur.enabled != null) ? cur.enabled : true
         params.region = (args.region != null) ? args.region : cur.region
         params.secureJoin = (cur.secureJoin != null) ? cur.secureJoin : 0
-        if (args.long_range_channel != null) {
-            params.longRangeChannel = args.long_range_channel
+        if (args.longRangeChannel != null) {
+            params.longRangeChannel = args.longRangeChannel
         } else if (cur.longRangeChannel != null) {
             params.longRangeChannel = cur.longRangeChannel
         }
@@ -7913,11 +7975,14 @@ def toolSetZwave(args) {
 }
 def toolSetZigbee(args) {
     def hasEnabled = args.containsKey("enabled")
-    def hasChannel = (args.channel != null || args.power_level != null)
-    def hasSettings = (args.rebuild_on_reboot != null || args.ping_inactive != null)
-    def hasPingDevice = (args.ping_device != null)
+    def hasChannel = (args.channel != null || args.powerLevel != null)
+    def hasSettings = (args.rebuildOnReboot != null || args.pingInactive != null)
+    def hasPingDevice = (args.pingDevice != null)
     if (!hasEnabled && !hasChannel && !hasSettings && !hasPingDevice) {
-        throw new IllegalArgumentException("Specify enabled, channel + power_level, rebuild_on_reboot/ping_inactive, or ping_device.")
+        throw new IllegalArgumentException("Specify enabled, channel + powerLevel, rebuildOnReboot/pingInactive, or pingDevice.")
+    }
+    if (hasEnabled && hasPingDevice) {
+        throw new IllegalArgumentException("enabled switches the whole Zigbee radio; send it on its own call, not with pingDevice.")
     }
     if (hasEnabled) {
         boolean enabled = (args.enabled == true)
@@ -7934,22 +7999,25 @@ def toolSetZigbee(args) {
         }
     }
     if (hasPingDevice) {
-        def pd = args.ping_device
-        if (!(pd instanceof Map) || pd.device_id == null || pd.enabled == null) {
-            throw new IllegalArgumentException("ping_device requires {device_id, enabled} -- toggle keep-alive pinging for one Zigbee device.")
+        def pd = _zwArgObject(args.pingDevice, "pingDevice", ["deviceId", "enabled"])
+        if (pd.deviceId == null || pd.enabled == null) {
+            throw new IllegalArgumentException("pingDevice requires {deviceId, enabled} -- toggle keep-alive pinging for one Zigbee device.")
         }
-        _requireDeviceToolAccess(pd.device_id)
-        if (!(_fetchDeviceFullJson(pd.device_id)?.device instanceof Map)) {
+        if (!(pd.enabled instanceof Boolean)) {
+            throw new IllegalArgumentException("pingDevice.enabled must be a boolean (true or false), got: ${pd.enabled}")
+        }
+        _requireDeviceToolAccess(pd.deviceId)
+        if (!(_fetchDeviceFullJson(pd.deviceId)?.device instanceof Map)) {
             return [success: false, isError: true,
-                error: "Native device identity is unavailable for ${pd.device_id}; keep-alive ping was not changed.",
+                error: "Native device identity is unavailable for ${pd.deviceId}; keep-alive ping was not changed.",
                 note: "Use the numeric Hubitat device ID and verify the device exists before retrying."]
         }
         try {
             boolean on = (pd.enabled == true)
-            def resp = _radioGet("/hub/zigbee/updatePingDevice/${java.net.URLEncoder.encode(pd.device_id.toString(), 'UTF-8')}/${on}")
-            mcpLog("info", "hub-admin", "Zigbee keep-alive ping ${on ? 'on' : 'off'} for device ${pd.device_id} via MCP")
-            return [success: true, radio: "zigbee", pingDevice: [deviceId: pd.device_id.toString(), enabled: on],
-                    message: "Zigbee keep-alive ping ${on ? 'enabled' : 'disabled'} for device ${pd.device_id}.", response: resp]
+            def resp = _radioGet("/hub/zigbee/updatePingDevice/${java.net.URLEncoder.encode(pd.deviceId.toString(), 'UTF-8')}/${on}")
+            mcpLog("info", "hub-admin", "Zigbee keep-alive ping ${on ? 'on' : 'off'} for device ${pd.deviceId} via MCP")
+            return [success: true, radio: "zigbee", pingDevice: [deviceId: pd.deviceId.toString(), enabled: on],
+                    message: "Zigbee keep-alive ping ${on ? 'enabled' : 'disabled'} for device ${pd.deviceId}.", response: resp]
         } catch (Exception e) {
             mcpLogError("hub-admin", "Zigbee ping-device update failed", e)
             return [success: false, error: "Zigbee ping-device update failed: ${e.message}", note: "Check the device id and Hub Security credentials."]
@@ -7961,16 +8029,16 @@ def toolSetZigbee(args) {
             def cur = (current instanceof Map) ? current : [:]
             def rebuildCur = cur.rebuildNetworkOnReboot
             def pingCur = cur.inactiveDevicePingEnabled
-            if (args.rebuild_on_reboot == null && !(rebuildCur instanceof Boolean)) {
+            if (args.rebuildOnReboot == null && !(rebuildCur instanceof Boolean)) {
                 return [success: false, error: "Could not read the current rebuild-on-reboot setting to preserve it.",
-                        note: "Pass rebuild_on_reboot explicitly, or read hub_get_radio_details(radio='zigbee') first."]
+                        note: "Pass rebuildOnReboot explicitly, or read hub_get_radio_details(radio='zigbee') first."]
             }
-            if (args.ping_inactive == null && !(pingCur instanceof Boolean)) {
+            if (args.pingInactive == null && !(pingCur instanceof Boolean)) {
                 return [success: false, error: "Could not read the current ping-inactive setting to preserve it.",
-                        note: "Pass ping_inactive explicitly, or read hub_get_radio_details(radio='zigbee') first."]
+                        note: "Pass pingInactive explicitly, or read hub_get_radio_details(radio='zigbee') first."]
             }
-            boolean rebuild = (args.rebuild_on_reboot != null) ? (args.rebuild_on_reboot == true) : (rebuildCur == true)
-            boolean ping = (args.ping_inactive != null) ? (args.ping_inactive == true) : (pingCur == true)
+            boolean rebuild = (args.rebuildOnReboot != null) ? (args.rebuildOnReboot == true) : (rebuildCur == true)
+            boolean ping = (args.pingInactive != null) ? (args.pingInactive == true) : (pingCur == true)
             def resp = _radioGet("/hub/zigbee/updateSettings",
                               [rebuildNetworkOnReboot: rebuild, inactiveDevicePingEnabled: ping])
             mcpLog("info", "hub-admin", "Zigbee radio settings updated via MCP")
@@ -7988,14 +8056,14 @@ def toolSetZigbee(args) {
             return [success: false, error: "Zigbee settings update failed: ${e.message}", note: note]
         }
     }
-    if (args.channel == null || args.power_level == null) {
-        throw new IllegalArgumentException("channel and power_level must be set together.")
+    if (args.channel == null || args.powerLevel == null) {
+        throw new IllegalArgumentException("channel and powerLevel must be set together.")
     }
     try {
         def resp = _radioGet("/hub/zigbee/updateChannelAndPower",
-                             [channel: args.channel, powerLevel: args.power_level])
+                             [channel: args.channel, powerLevel: args.powerLevel])
         mcpLog("info", "hub-admin", "Zigbee channel/power updated via MCP")
-        return [success: true, radio: "zigbee", channel: args.channel, powerLevel: args.power_level,
+        return [success: true, radio: "zigbee", channel: args.channel, powerLevel: args.powerLevel,
                 message: "Zigbee radio channel/power updated.",
                 warning: "Changing the Zigbee channel can drop Zigbee devices that do not follow; they may need re-pairing.",
                 response: resp]
@@ -8007,10 +8075,10 @@ def toolSetZigbee(args) {
 def toolCallZwave(args) {
     def action = args.action?.toString()
     if (!action) throw new IllegalArgumentException("action is required. See hub_get_tool_guide for the full action list.")
-    def nodeId = args.node_id?.toString()?.trim()
+    def nodeId = args.nodeId?.toString()?.trim()
     def needsNode = action in ["repair_node", "node_refresh", "node_rediscover", "node_reinitialize", "node_remove", "node_replace"]
     if (needsNode && !nodeId) {
-        throw new IllegalArgumentException("node_id is required for action '${action}'.")
+        throw new IllegalArgumentException("nodeId is required for action '${action}'.")
     }
     try {
         def resp
@@ -8025,7 +8093,7 @@ def toolCallZwave(args) {
                         message: "Z-Wave network repair started (runs in the background).",
                         duration: "Typically 5-30 minutes depending on network size.",
                         warning: "Z-Wave devices may be temporarily unresponsive during repair. Do not start another repair until this one completes.",
-                        note: "Poll hub_get_radio_details(include_status=true) for repair stage.", response: resp]
+                        note: "Poll hub_get_radio_details(includeStatus=true) for repair stage.", response: resp]
             case "repair_cancel":
                 resp = _radioGet("/hub/zwaveCancelRepair")
                 return [success: true, action: action, message: "Z-Wave repair cancel requested.", response: resp]
@@ -8036,17 +8104,17 @@ def toolCallZwave(args) {
                 resp = _radioGet("/hub/startZwaveJoin")
                 return [success: true, action: action,
                         message: "Z-Wave inclusion (join) started. Put the device into pairing mode now.",
-                        note: "Poll hub_get_radio_details(include_status=true). For S2 devices, follow with grant_keys / grant_code once the hub requests them.", response: resp]
+                        note: "Poll hub_get_radio_details(includeStatus=true). For S2 devices, follow with grant_keys / grant_code once the hub requests them.", response: resp]
             case "inclusion_stop":
                 resp = _radioGet("/hub/stopJoin")
                 return [success: true, action: action, message: "Z-Wave inclusion stopped.", response: resp]
             case "grant_keys":
-                if (!(args.security_keys instanceof Map)) throw new IllegalArgumentException("grant_keys requires security_keys: a map of S2 grant booleans (e.g. {S2AccessControl:true, S2Authenticated:true, S2Unauthenticated:false, S0Unauthenticated:false}).")
-                resp = _radioPost("/hub/zwave/securityKeys", groovy.json.JsonOutput.toJson(args.security_keys))
+                if (!(args.securityKeys instanceof Map)) throw new IllegalArgumentException("grant_keys requires securityKeys: a map of S2 grant booleans (e.g. {S2AccessControl:true, S2Authenticated:true, S2Unauthenticated:false, S0Unauthenticated:false}).")
+                resp = _radioPost("/hub/zwave/securityKeys", groovy.json.JsonOutput.toJson(args.securityKeys))
                 return [success: true, action: action, message: "S2 security key grants submitted.", response: resp]
             case "grant_code":
-                if (!(args.security_code instanceof Map)) throw new IllegalArgumentException("grant_code requires security_code: a map (e.g. {accept:true, securityCode:'12345'}).")
-                resp = _radioPost("/hub/zwave/securityCode", groovy.json.JsonOutput.toJson(args.security_code))
+                if (!(args.securityCode instanceof Map)) throw new IllegalArgumentException("grant_code requires securityCode: a map (e.g. {accept:true, securityCode:'12345'}).")
+                resp = _radioPost("/hub/zwave/securityCode", groovy.json.JsonOutput.toJson(args.securityCode))
                 return [success: true, action: action, message: "S2 DSK / security code submitted.", response: resp]
             case "exclusion_start":
                 requireDestructiveConfirm(args.confirm)
@@ -8054,7 +8122,7 @@ def toolCallZwave(args) {
                 return [success: true, action: action,
                         message: "Z-Wave exclusion started. Activate the device to remove it from the mesh.",
                         warning: "Exclusion unpairs a device from the hub. Triggering a generic exclusion can remove a device from ANOTHER controller too.",
-                        note: "Poll hub_get_radio_details(include_status=true) for exclusion status.", response: resp]
+                        note: "Poll hub_get_radio_details(includeStatus=true) for exclusion status.", response: resp]
             case "exclusion_stop":
                 resp = _radioGet("/hub/stopZWaveExclude")
                 return [success: true, action: action, message: "Z-Wave exclusion stopped.", response: resp]
@@ -8074,7 +8142,7 @@ def toolCallZwave(args) {
                 resp = _radioPost("/hub2/zwave/nodeReplace", groovy.json.JsonOutput.toJson([zwaveNodeId: nodeId]))
                 return [success: true, action: action, nodeId: nodeId,
                         message: "Node replace started for node ${nodeId}.",
-                        note: "Poll hub_get_radio_details(include_status=true) (status.zwaveNodeReplace) and add the replacement device; abort with action='node_replace_stop'.", response: resp]
+                        note: "Poll hub_get_radio_details(includeStatus=true) (status.zwaveNodeReplace) and add the replacement device; abort with action='node_replace_stop'.", response: resp]
             case "node_replace_stop":
                 resp = _radioPost("/hub/zwave/nodeReplace/stop")
                 return [success: true, action: action, message: "Z-Wave node replace stopped.", response: resp]
@@ -8085,24 +8153,24 @@ def toolCallZwave(args) {
                         message: "Failed-node removal requested for node ${nodeId}.",
                         warning: "This force-removes a non-responding node from the Z-Wave mesh; it does not gracefully exclude a live device.", response: resp]
             case "antenna_test_start":
-                if (!nodeId) throw new IllegalArgumentException("antenna_test_start requires node_id (the device to test against).")
+                if (!nodeId) throw new IllegalArgumentException("antenna_test_start requires nodeId (the device to test against).")
                 resp = _radioGet("/hub/zwave2/startAntennaTest", [node: nodeId])
                 return [success: true, action: action, nodeId: nodeId, message: "Z-Wave antenna test started.", response: resp]
             case "antenna_test_continue":
                 resp = _radioGet("/hub/zwave2/antennaTestContinue")
                 return [success: true, action: action, message: "Z-Wave antenna test continued.", response: resp]
             case "reinterview":
-                if (!nodeId) throw new IllegalArgumentException("reinterview requires node_id.")
+                if (!nodeId) throw new IllegalArgumentException("reinterview requires nodeId.")
                 resp = _radioGet("/hub/zwave2/reinterview", [node: nodeId])
                 if (resp instanceof Map && (resp.success == false || resp.error)) return [success: false, action: action, nodeId: nodeId, error: "The hub did not start the re-interview: ${_radioReason(resp)}", response: resp]
                 return [success: true, action: action, nodeId: nodeId, message: "Z-Wave JS re-interview started for node ${nodeId}.",
                         note: "Watch interviewComplete / interviewStage on the node in hub_get_radio_details(radio='zwave'). Z-Wave JS only.", response: resp]
             case "link_test_start":
-                if (!nodeId) throw new IllegalArgumentException("link_test_start requires node_id.")
-                def lt = _zwArgObject(args.link_test, "link_test", ["rounds", "interval_ms"])
-                int rounds = (lt.rounds != null) ? _zwIntArg(lt.rounds, "link_test.rounds") : 10
-                int intervalMs = (lt.interval_ms != null) ? _zwIntArg(lt.interval_ms, "link_test.interval_ms") : 1000
-                if (rounds < 1 || intervalMs < 0) throw new IllegalArgumentException("rounds must be at least 1 and interval_ms 0 or more.")
+                if (!nodeId) throw new IllegalArgumentException("link_test_start requires nodeId.")
+                def lt = _zwArgObject(args.linkTest, "linkTest", ["rounds", "intervalMs"])
+                int rounds = (lt.rounds != null) ? _zwIntArg(lt.rounds, "linkTest.rounds") : 10
+                int intervalMs = (lt.intervalMs != null) ? _zwIntArg(lt.intervalMs, "linkTest.intervalMs") : 1000
+                if (rounds < 1 || intervalMs < 0) throw new IllegalArgumentException("rounds must be at least 1 and intervalMs 0 or more.")
                 Integer ltNode = _zwNodeNumber(nodeId)
                 requireDestructiveConfirm(args.confirm)
                 resp = _radioPost("/hub/zwave2/linkReliability/start", groovy.json.JsonOutput.toJson([nodeId: ltNode, rounds: rounds, intervalMs: intervalMs]))
@@ -8112,62 +8180,62 @@ def toolCallZwave(args) {
                 return [success: true, action: action, nodeId: nodeId, rounds: rounds, intervalMs: intervalMs,
                         message: "Link reliability test started for node ${nodeId}.",
                         warning: "The test switches the device on and off and may leave it in a different state.",
-                        note: "Read results with hub_get_radio_details(radio='zwave', node_id=${nodeId}) (linkReliability). Z-Wave JS only.", response: resp]
+                        note: "Read results with hub_get_radio_details(radio='zwave', nodeId=${nodeId}) (linkReliability). Z-Wave JS only.", response: resp]
             case "link_test_stop":
-                if (!nodeId) throw new IllegalArgumentException("link_test_stop requires node_id.")
+                if (!nodeId) throw new IllegalArgumentException("link_test_stop requires nodeId.")
                 resp = _radioPost("/hub/zwave2/linkReliability/abort", groovy.json.JsonOutput.toJson([nodeId: _zwNodeNumber(nodeId)]))
                 if (_radioRefused(resp)) return [success: false, action: action, nodeId: nodeId, error: "The hub did not stop the link test: ${(resp instanceof Map && resp.status) ? resp.status : _radioReason(resp)}", response: resp]
                 return [success: true, action: action, nodeId: nodeId, message: "Link reliability test stop requested.", response: resp]
             case "cc_command":
-                if (!nodeId) throw new IllegalArgumentException("cc_command requires node_id.")
-                def cc = _zwArgObject(args.cc, "cc", ["command_class", "method_name", "endpoint", "args"])
-                if (cc.command_class == null || !cc.method_name) throw new IllegalArgumentException("cc_command requires cc={command_class (numeric id), method_name, endpoint?, args?}, from the node's commandClasses in hub_get_radio_details(radio='zwave', node_id=N).")
+                if (!nodeId) throw new IllegalArgumentException("cc_command requires nodeId.")
+                def cc = _zwArgObject(args.cc, "cc", ["commandClass", "methodName", "endpoint", "args"])
+                if (cc.commandClass == null || !cc.methodName) throw new IllegalArgumentException("cc_command requires cc={commandClass (numeric id), methodName, endpoint?, args?}, from the node's commandClasses in hub_get_radio_details(radio='zwave', nodeId=N).")
                 if (cc.args != null && !(cc.args instanceof List)) throw new IllegalArgumentException("cc.args must be an array of the method's arguments, in order (or a one-element array holding an object for object-style methods).")
                 def ccBody = [nodeId: _zwNodeNumber(nodeId), endpoint: (cc.endpoint != null ? _zwIntArg(cc.endpoint, "cc.endpoint") : 0),
-                              commandClass: _zwIntArg(cc.command_class, "cc.command_class"), methodName: cc.method_name.toString(), args: (cc.args ?: [])]
+                              commandClass: _zwIntArg(cc.commandClass, "cc.commandClass"), methodName: cc.methodName.toString(), args: (cc.args ?: [])]
                 requireDestructiveConfirm(args.confirm)
                 resp = _radioPost("/hub/zwave2/ccCommand", groovy.json.JsonOutput.toJson(ccBody))
                 if (_radioRefused(resp)) {
                     return [success: false, action: action, nodeId: nodeId, error: "Command failed: ${_radioReason(resp)}", response: resp]
                 }
-                return [success: true, action: action, nodeId: nodeId, message: "Command ${cc.method_name} sent to node ${nodeId}.", response: resp]
+                return [success: true, action: action, nodeId: nodeId, message: "Command ${cc.methodName} sent to node ${nodeId}.", response: resp]
             case "local_backup_create":
                 resp = _radioPost("/hub/zwave/localBackup/create")
                 if (!(resp instanceof Map) || resp.success != true) {
                     return [success: false, action: action, error: "The hub did not start a Z-Wave backup: ${_radioReason(resp)}",
-                            note: "Z-Wave local backup needs Z-Wave JS and the Full Local Backup subscription; status.zwaveLocalBackup in hub_get_radio_details(include_status=true) shows both."]
+                            note: "Z-Wave local backup needs Z-Wave JS and the Full Local Backup subscription; status.zwaveLocalBackup in hub_get_radio_details(includeStatus=true) shows both."]
                 }
                 return [success: true, action: action, jobId: resp.jobId, message: "Z-Wave network backup started.",
-                        note: "Poll hub_get_radio_details(backup_job_id='${resp.jobId}') until stage is DONE, then save it with action='local_backup_download'.", response: resp]
+                        note: "Poll hub_get_radio_details(backupJobId='${resp.jobId}') until stage is DONE, then save it with action='local_backup_download'.", response: resp]
             case "local_backup_download":
-                if (!args.job_id) throw new IllegalArgumentException("local_backup_download requires job_id (the jobId from local_backup_create).")
+                if (!args.jobId) throw new IllegalArgumentException("local_backup_download requires jobId (the jobId from local_backup_create).")
                 if (!args.confirm) throw new IllegalArgumentException("local_backup_download writes the network backup (with its security keys) to File Manager: pass confirm=true.")
-                return _zwaveBackupDownload(args.job_id.toString())
+                return _zwaveBackupDownload(args.jobId.toString())
             case "local_backup_import":
-                if (!args.backup_url) throw new IllegalArgumentException("local_backup_import requires backup_url: an http(s) URL to a Hubitat or Z-Wave JS UI backup, archive, or raw NVM file.")
-                if (!args.confirm) throw new IllegalArgumentException("local_backup_import fetches backup_url and uploads it to the hub: pass confirm=true.")
-                return _zwaveBackupImport(args.backup_url.toString())
+                if (!args.backupUrl) throw new IllegalArgumentException("local_backup_import requires backupUrl: an http(s) URL to a Hubitat or Z-Wave JS UI backup, archive, or raw NVM file.")
+                if (!args.confirm) throw new IllegalArgumentException("local_backup_import fetches backupUrl and uploads it to the hub: pass confirm=true.")
+                return _zwaveBackupImport(args.backupUrl.toString())
             case "local_backup_keys":
-                if (!args.import_id) throw new IllegalArgumentException("local_backup_keys requires import_id (the importId from local_backup_import).")
-                if (!(args.security_keys instanceof Map)) throw new IllegalArgumentException("local_backup_keys requires security_keys: {S0_Legacy, S2_Unauthenticated, S2_Authenticated, S2_AccessControl} as 32-hex-digit strings, plus optional long_range: {S2_Authenticated, S2_AccessControl}.")
-                if (args.security_keys.long_range != null && !(args.security_keys.long_range instanceof Map)) {
-                    throw new IllegalArgumentException("security_keys.long_range must be an object: {S2_Authenticated, S2_AccessControl}.")
+                if (!args.importId) throw new IllegalArgumentException("local_backup_keys requires importId (the importId from local_backup_import).")
+                if (!(args.securityKeys instanceof Map)) throw new IllegalArgumentException("local_backup_keys requires securityKeys: {S0_Legacy, S2_Unauthenticated, S2_Authenticated, S2_AccessControl} as 32-hex-digit strings, plus optional longRange: {S2_Authenticated, S2_AccessControl}.")
+                if (args.securityKeys.longRange != null && !(args.securityKeys.longRange instanceof Map)) {
+                    throw new IllegalArgumentException("securityKeys.longRange must be an object: {S2_Authenticated, S2_AccessControl}.")
                 }
-                def lrKeys = args.security_keys.long_range ?: [:]
-                def mainKeys = args.security_keys.findAll { k, v -> k != "long_range" }
-                _zwValidateNetworkKeys(mainKeys, ["S0_Legacy", "S2_Unauthenticated", "S2_Authenticated", "S2_AccessControl"], "security_keys")
-                _zwValidateNetworkKeys(lrKeys, ["S2_Authenticated", "S2_AccessControl"], "security_keys.long_range")
+                def lrKeys = args.securityKeys.longRange ?: [:]
+                def mainKeys = args.securityKeys.findAll { k, v -> k != "longRange" }
+                _zwValidateNetworkKeys(mainKeys, ["S0_Legacy", "S2_Unauthenticated", "S2_Authenticated", "S2_AccessControl"], "securityKeys", ["longRange"])
+                _zwValidateNetworkKeys(lrKeys, ["S2_Authenticated", "S2_AccessControl"], "securityKeys.longRange")
                 def keyBody = [securityKeys: _zwNormalizeKeys(mainKeys), securityKeysLongRange: _zwNormalizeKeys(lrKeys)]
-                resp = _radioPost("/hub/zwave/localBackup/securityKeys/${URLEncoder.encode(args.import_id.toString(), 'UTF-8')}", groovy.json.JsonOutput.toJson(keyBody))
+                resp = _radioPost("/hub/zwave/localBackup/securityKeys/${URLEncoder.encode(args.importId.toString(), 'UTF-8')}", groovy.json.JsonOutput.toJson(keyBody))
                 if (!(resp instanceof Map) || resp.success != true) {
                     return [success: false, action: action, error: "The hub did not accept the security keys: ${_radioReason(resp)}"]
                 }
-                return [success: true, action: action, importId: args.import_id.toString(), report: resp.report,
+                return [success: true, action: action, importId: args.importId.toString(), report: resp.report,
                         message: "Security keys saved for the imported backup.",
-                        note: "Restore it with hub_call_destructive_ops(target='zwave', action='local_backup_restore', import_id=...)."]
+                        note: "Restore it with hub_call_destructive_ops(target='zwave', action='local_backup_restore', importId=...)."]
             case "smartstart_delete":
-                if (!args.node_dsk) throw new IllegalArgumentException("smartstart_delete requires node_dsk (the DSK from hub_get_radio_details(include_smartstart=true)).")
-                resp = _radioPost("/mobileapi/zwave/smartstart/delete", groovy.json.JsonOutput.toJson([nodeDSK: args.node_dsk.toString()]))
+                if (!args.nodeDsk) throw new IllegalArgumentException("smartstart_delete requires nodeDsk (the DSK from hub_get_radio_details(includeSmartStart=true)).")
+                resp = _radioPost("/mobileapi/zwave/smartstart/delete", groovy.json.JsonOutput.toJson([nodeDSK: args.nodeDsk.toString()]))
                 return [success: true, action: action, message: "SmartStart entry deleted.", response: resp]
             default:
                 throw new IllegalArgumentException("Unknown action '${action}'. See hub_get_tool_guide for valid Z-Wave actions.")
@@ -8180,7 +8248,7 @@ def toolCallZwave(args) {
         def note = "Check Hub Security credentials and that the radio is enabled."
         if (zwJsOnly) {
             def details = _radioGetSafe("/hub/zwaveDetails/json")
-            if (details instanceof Map && details.zwaveJS == false) note = "This action needs the Z-Wave JS stack, and this hub runs the legacy stack (hub_set_zwave(zwave_js=true) switches it)."
+            if (details instanceof Map && details.zwaveJS == false) note = "This action needs the Z-Wave JS stack, and this hub runs the legacy stack (hub_set_zwave(zwaveJs=true) switches it)."
         }
         return [success: false, action: action, error: "Z-Wave action '${action}' failed: ${e.message}", note: note]
     }
@@ -8193,11 +8261,11 @@ private Map _zwFirmwareStartResult(String action, resp, nodeId) {
     return [success: true, target: "zwave", action: action, nodeId: nodeId?.toString(),
             message: "Z-Wave device firmware update started.",
             warning: "Do NOT power-cycle the devices or the hub during the flash; interruption can brick a device.",
-            note: "Poll hub_get_radio_details(include_firmware=true, node_id=${nodeId}) (firmware.node.progress) or include_status=true (status.zwaveFirmwareBatch) for a batch.",
+            note: "Poll hub_get_radio_details(includeFirmware=true, nodeId=${nodeId}) (firmware.node.progress) or includeStatus=true (status.zwaveFirmwareBatch) for a batch.",
             response: resp]
 }
 private Integer _zwNodeNumber(String nodeId) {
-    if (!(nodeId ==~ /\d+/)) throw new IllegalArgumentException("node_id must be a decimal Z-Wave node number, got '${nodeId}'.")
+    if (!(nodeId ==~ /\d+/)) throw new IllegalArgumentException("nodeId must be a decimal Z-Wave node number, got '${nodeId}'.")
     return nodeId as Integer
 }
 private Integer _zwIntArg(v, String name) {
@@ -8215,9 +8283,9 @@ private Map _zwArgObject(v, String name, List known) {
     if (unknown) throw new IllegalArgumentException("Unknown ${name} field(s): ${unknown.join(', ')}. Valid: ${known.join(', ')}.")
     return v
 }
-private void _zwValidateNetworkKeys(Map keys, List known, String label) {
+private void _zwValidateNetworkKeys(Map keys, List known, String label, List alsoValid = []) {
     def unknown = keys.keySet().findAll { !(it in known) }
-    if (unknown) throw new IllegalArgumentException("Unknown ${label} key(s): ${unknown.join(', ')}. Valid: ${known.join(', ')}.")
+    if (unknown) throw new IllegalArgumentException("Unknown ${label} key(s): ${unknown.join(', ')}. Valid: ${(known + alsoValid).join(', ')}.")
     keys.each { k, v ->
         if (!(v?.toString()?.trim() ==~ /(?i)(0x)?[0-9a-f]{32}/)) throw new IllegalArgumentException("${label}.${k} must be a 32-hex-digit network key.")
     }
@@ -8233,10 +8301,10 @@ private Map _matterPairAnswer(resp, String action, String wifiSsid) {
     def err = (resp instanceof Map) ? resp.error : null
     if (!(nodeId ==~ /[0-9A-Za-z_-]{1,40}/) || nodeId == "0" || err) {
         return [success: false, action: action, error: "Matter pairing did not start: ${err ?: 'the hub returned no node'}",
-                note: "Check the setup code and that the device is in pairing mode. A Wi-Fi device also needs the right wifi_ssid / wifi_password.", response: resp]
+                note: "Check the setup code and that the device is in pairing mode. A Wi-Fi device also needs the right wifiSsid / wifiPassword.", response: resp]
     }
     def out = [success: true, action: action, nodeId: nodeId, message: "Matter commissioning started (node ${nodeId}).",
-               note: "Poll hub_get_radio_details(radio='matter', node_id='${nodeId}') for progress; stop it with action='cancel_pair'.", response: resp]
+               note: "Poll hub_get_radio_details(radio='matter', nodeId='${nodeId}') for progress; stop it with action='cancel_pair'.", response: resp]
     if (wifiSsid != null) out.wifiSsid = wifiSsid
     return out
 }
@@ -8252,11 +8320,11 @@ private Map _zwaveBackupDownload(String jobId) {
         byte[] bytes = got.bytes
         if (!bytes || bytes.length == 0) {
             return [success: false, action: "local_backup_download", error: "The hub returned no backup data for job ${jobId}${got.error ? ': ' + got.error : '.'}",
-                    note: "The job must have finished (stage DONE in hub_get_radio_details(backup_job_id=...))."]
+                    note: "The job must have finished (stage DONE in hub_get_radio_details(backupJobId=...))."]
         }
         if (!_isGzip(bytes)) {
             return [success: false, action: "local_backup_download", error: "The hub did not return a backup archive for job ${jobId}: ${_bytesPreview(bytes)}",
-                    note: "Nothing was saved. The job must have finished (stage DONE in hub_get_radio_details(backup_job_id=...))."]
+                    note: "Nothing was saved. The job must have finished (stage DONE in hub_get_radio_details(backupJobId=...))."]
         }
         uploadHubFile(name, bytes)
         return [success: true, action: "local_backup_download", jobId: jobId, fileName: name, sizeBytes: bytes.length,
@@ -8270,10 +8338,10 @@ private Map _zwaveBackupDownload(String jobId) {
     }
 }
 private Map _zwaveBackupImport(String url) {
-    _requireBackupUrl(url, "backup_url")
+    _requireBackupUrl(url, "backupUrl")
     def got = _fetchCappedBackup(url, 8L * 1024 * 1024)
     if (got.error) {
-        return [success: false, action: "local_backup_import", error: "backup_url: ${got.error}",
+        return [success: false, action: "local_backup_import", error: "backupUrl: ${got.error}",
                 note: "Import it from Settings > Z-Wave Details > Z-Wave local backup in the Hubitat web UI. Nothing was imported."]
     }
     byte[] bytes = got.bytes
@@ -8286,7 +8354,7 @@ private Map _zwaveBackupImport(String url) {
         }
         return [success: true, action: "local_backup_import", importId: up.importId,
                 message: "Backup uploaded for inspection.",
-                note: "Poll hub_get_radio_details(backup_job_id='${up.importId}') until stage is READY and read its report. Supply any missing keys with action='local_backup_keys', then restore with hub_call_destructive_ops(target='zwave', action='local_backup_restore', import_id='${up.importId}')."]
+                note: "Poll hub_get_radio_details(backupJobId='${up.importId}') until stage is READY and read its report. Supply any missing keys with action='local_backup_keys', then restore with hub_call_destructive_ops(target='zwave', action='local_backup_restore', importId='${up.importId}')."]
     } catch (Exception e) {
         mcpLogError("hub-admin", "Z-Wave backup import failed", e)
         return [success: false, action: "local_backup_import", error: "Upload failed: ${e.message}"]
@@ -8304,7 +8372,7 @@ def toolCallZigbee(args) {
             case "radio_reboot":
                 resp = _radioGet("/hub/rebootZigbeeRadio")
                 return [success: true, action: action, message: "Zigbee radio reboot requested.",
-                        note: "Verify with hub_get_radio_details(radio='zigbee', include_status=true).", response: resp]
+                        note: "Verify with hub_get_radio_details(radio='zigbee', includeStatus=true).", response: resp]
             case "rebuild_network":
                 resp = _radioGet("/hub/rebuildZigbeeNetwork")
                 return [success: true, action: action, message: "Zigbee network rebuild started.",
@@ -8312,7 +8380,7 @@ def toolCallZigbee(args) {
             case "channel_scan":
                 resp = _radioGet("/hub/zigbeeChannelScan")
                 return [success: true, action: action, message: "Zigbee channel scan triggered.",
-                        note: "Read results with hub_get_radio_details(include_channel_scan=true).", response: resp]
+                        note: "Read results with hub_get_radio_details(includeChannelScan=true).", response: resp]
             default:
                 throw new IllegalArgumentException("Unknown action '${action}'. Valid: radio_reboot, rebuild_network, channel_scan.")
         }
@@ -8338,40 +8406,40 @@ def toolCallMatter(args) {
                         message: "Matter ${enable ? 'enable' : 'disable'} requested.",
                         warning: "Matter enable/disable requires a HUB REBOOT to take effect. Reboot via hub_reboot when ready.", response: resp]
             case "pair":
-                if (!args.setup_code) throw new IllegalArgumentException("pair requires setup_code (the 11- or 21-digit Matter setup code, or the MT: QR payload).")
-                if (args.wifi_password != null && args.wifi_ssid == null) throw new IllegalArgumentException("wifi_password needs wifi_ssid.")
+                if (!args.setupCode) throw new IllegalArgumentException("pair requires setupCode (the 11- or 21-digit Matter setup code, or the MT: QR payload).")
+                if (args.wifiPassword != null && args.wifiSsid == null) throw new IllegalArgumentException("wifiPassword needs wifiSsid.")
                 if (_hubFirmwareBefore("2.5.2")) {
-                    resp = _radioGet("/hub/matter/pair", [setupCode: args.setup_code.toString().trim()])
+                    resp = _radioGet("/hub/matter/pair", [setupCode: args.setupCode.toString().trim()])
                     def legacy = _matterPairAnswer(resp, action, null)
-                    if (legacy.success && args.wifi_ssid != null) legacy.note += " Firmware before 2.5.2 pairs with the setup code alone; wifi_ssid and wifi_password were not sent."
+                    if (legacy.success && args.wifiSsid != null) legacy.note += " Firmware before 2.5.2 pairs with the setup code alone; wifiSsid and wifiPassword were not sent."
                     return legacy
                 }
-                String ssid = args.wifi_ssid?.toString()
-                String password = args.wifi_password?.toString()
+                String ssid = args.wifiSsid?.toString()
+                String password = args.wifiPassword?.toString()
                 if (password == null) {
                     def creds = _radioGetSafe("/hub/matter/wifiCredentials")
                     if (!(creds instanceof Map) || creds.error) {
                         return [success: false, action: action, error: "Could not read the hub's Wi-Fi network for pairing: ${(creds instanceof Map) ? creds.error : creds}",
-                                note: "Retry, or pass wifi_ssid and wifi_password. Nothing was paired."]
+                                note: "Retry, or pass wifiSsid and wifiPassword. Nothing was paired."]
                     }
                     if (ssid == null) ssid = (creds.selectedSsid ?: creds.storedSsid ?: "").toString()
                     if (ssid && !(creds.hasStoredPassword == true && ssid == creds.storedSsid)) {
-                        throw new IllegalArgumentException("pair on network '${ssid}' needs wifi_password: the hub stores a password only for '${creds.storedSsid ?: 'no network'}'. Pass wifi_ssid='${ssid}' with wifi_password (\"\" for an open network).")
+                        throw new IllegalArgumentException("pair on network '${ssid}' needs wifiPassword: the hub stores a password only for '${creds.storedSsid ?: 'no network'}'. Pass wifiSsid='${ssid}' with wifiPassword (\"\" for an open network).")
                     }
                     password = ssid ? (creds.passwordPlaceholder ?: "") : ""
                 }
                 resp = _radioPost("/hub/matter/pairWithNetworkCredentials",
-                    groovy.json.JsonOutput.toJson([setupCode: args.setup_code.toString().trim(), ssid: ssid ?: "", password: password ?: ""]))
+                    groovy.json.JsonOutput.toJson([setupCode: args.setupCode.toString().trim(), ssid: ssid ?: "", password: password ?: ""]))
                 return _matterPairAnswer(resp, action, ssid ?: null)
             case "cancel_pair":
-                if (!args.node_id) throw new IllegalArgumentException("cancel_pair requires node_id (the nodeId pair returned).")
-                resp = _radioGet("/hub/matter/cancelPair", [nodeId: args.node_id.toString()])
-                if (_radioRefused(resp)) return [success: false, action: action, nodeId: args.node_id.toString(), error: "The hub did not cancel the pairing: ${_radioReason(resp)}", response: resp]
-                return [success: true, action: action, nodeId: args.node_id.toString(), message: "Matter pairing cancel requested.", response: resp]
+                if (!args.nodeId) throw new IllegalArgumentException("cancel_pair requires nodeId (the nodeId pair returned).")
+                resp = _radioGet("/hub/matter/cancelPair", [nodeId: args.nodeId.toString()])
+                if (_radioRefused(resp)) return [success: false, action: action, nodeId: args.nodeId.toString(), error: "The hub did not cancel the pairing: ${_radioReason(resp)}", response: resp]
+                return [success: true, action: action, nodeId: args.nodeId.toString(), message: "Matter pairing cancel requested.", response: resp]
             case "open_pairing_window":
-                if (!args.node_id) throw new IllegalArgumentException("open_pairing_window requires node_id (the commissioned Matter node to share).")
-                resp = _radioGet("/hub/matter/openPairingWindow", [node: args.node_id.toString()])
-                return [success: true, action: action, nodeId: args.node_id?.toString(),
+                if (!args.nodeId) throw new IllegalArgumentException("open_pairing_window requires nodeId (the commissioned Matter node to share).")
+                resp = _radioGet("/hub/matter/openPairingWindow", [node: args.nodeId.toString()])
+                return [success: true, action: action, nodeId: args.nodeId?.toString(),
                         message: "Matter pairing/share window opened.",
                         note: "The response carries the setup code for sharing this device to another fabric.", response: resp]
             default:
@@ -8413,45 +8481,45 @@ def toolCallDestructiveOps(args) {
         switch (action) {
             case "device_firmware_start":
                 if (radio != "zwave") throw new IllegalArgumentException("device_firmware_start is Z-Wave only.")
-                if (args.node_id == null || !args.file_name) throw new IllegalArgumentException("device_firmware_start requires node_id and file_name (from hub_get_radio_details(include_firmware=true)).")
-                def startBody = [nodeId: args.node_id, target: (args.target_index != null ? args.target_index : 0), fileName: args.file_name.toString()]
+                if (args.nodeId == null || !args.fileName) throw new IllegalArgumentException("device_firmware_start requires nodeId and fileName (from hub_get_radio_details(includeFirmware=true)).")
+                def startBody = [nodeId: args.nodeId, target: (args.targetIndex != null ? args.targetIndex : 0), fileName: args.fileName.toString()]
                 resp = _radioPost("/hub/zwave/deviceFirmware/start", groovy.json.JsonOutput.toJson(startBody))
-                return _zwFirmwareStartResult(action, resp, args.node_id)
+                return _zwFirmwareStartResult(action, resp, args.nodeId)
             case "device_firmware_abort":
                 if (radio != "zwave") throw new IllegalArgumentException("device_firmware_abort is Z-Wave only.")
-                if (args.node_id == null) throw new IllegalArgumentException("device_firmware_abort requires node_id.")
-                resp = _radioPost("/hub/zwave/deviceFirmware/abort", groovy.json.JsonOutput.toJson([nodeId: args.node_id]))
-                return [success: true, target: radio, action: action, message: "Z-Wave device firmware update aborted for node ${args.node_id}.", response: resp]
+                if (args.nodeId == null) throw new IllegalArgumentException("device_firmware_abort requires nodeId.")
+                resp = _radioPost("/hub/zwave/deviceFirmware/abort", groovy.json.JsonOutput.toJson([nodeId: args.nodeId]))
+                return [success: true, target: radio, action: action, message: "Z-Wave device firmware update aborted for node ${args.nodeId}.", response: resp]
             case "device_firmware_start_available":
                 if (radio != "zwave") throw new IllegalArgumentException("device_firmware_start_available is Z-Wave only.")
-                if (args.node_id == null || args.update_id == null) throw new IllegalArgumentException("device_firmware_start_available requires node_id and update_id (from hub_get_radio_details(include_firmware=true, node_id=N) firmware.node.available).")
+                if (args.nodeId == null || args.updateId == null) throw new IllegalArgumentException("device_firmware_start_available requires nodeId and updateId (from hub_get_radio_details(includeFirmware=true, nodeId=N) firmware.node.available).")
                 resp = _radioPost("/hub/zwave/deviceFirmware/startAvailable",
-                    groovy.json.JsonOutput.toJson([nodeId: _zwNodeNumber(args.node_id.toString()), updateId: args.update_id]))
-                return _zwFirmwareStartResult(action, resp, args.node_id)
+                    groovy.json.JsonOutput.toJson([nodeId: _zwNodeNumber(args.nodeId.toString()), updateId: args.updateId]))
+                return _zwFirmwareStartResult(action, resp, args.nodeId)
             case "device_firmware_batch_start":
             case "device_firmware_batch_start_available":
                 if (radio != "zwave") throw new IllegalArgumentException("${action} is Z-Wave only.")
-                def batch = _zwArgObject(args.batch, "batch", ["node_ids", "inactivity_timeout_seconds"])
-                if (args.node_id == null || !(batch.node_ids instanceof List) || batch.node_ids.isEmpty()) {
-                    throw new IllegalArgumentException("${action} requires node_id (the source node) and batch.node_ids (the nodes to update, from firmware.node.batchCandidates in hub_get_radio_details).")
+                def batch = _zwArgObject(args.batch, "batch", ["nodeIds", "inactivityTimeoutSeconds"])
+                if (args.nodeId == null || !(batch.nodeIds instanceof List) || batch.nodeIds.isEmpty()) {
+                    throw new IllegalArgumentException("${action} requires nodeId (the source node) and batch.nodeIds (the nodes to update, from firmware.node.batchCandidates in hub_get_radio_details).")
                 }
                 boolean fromService = (action == "device_firmware_batch_start_available")
-                if (fromService && args.update_id == null) throw new IllegalArgumentException("device_firmware_batch_start_available requires update_id.")
-                if (!fromService && !args.file_name) throw new IllegalArgumentException("device_firmware_batch_start requires file_name (a firmware file from hub_get_radio_details(include_firmware=true)).")
-                def batchBody = [sourceNodeId: _zwNodeNumber(args.node_id.toString()),
-                                 nodeIds: batch.node_ids.collect { _zwNodeNumber(it.toString()) },
-                                 inactivityTimeoutSeconds: (batch.inactivity_timeout_seconds != null ? _zwIntArg(batch.inactivity_timeout_seconds, "batch.inactivity_timeout_seconds") : 600)]
+                if (fromService && args.updateId == null) throw new IllegalArgumentException("device_firmware_batch_start_available requires updateId.")
+                if (!fromService && !args.fileName) throw new IllegalArgumentException("device_firmware_batch_start requires fileName (a firmware file from hub_get_radio_details(includeFirmware=true)).")
+                def batchBody = [sourceNodeId: _zwNodeNumber(args.nodeId.toString()),
+                                 nodeIds: batch.nodeIds.collect { _zwNodeNumber(it.toString()) },
+                                 inactivityTimeoutSeconds: (batch.inactivityTimeoutSeconds != null ? _zwIntArg(batch.inactivityTimeoutSeconds, "batch.inactivityTimeoutSeconds") : 600)]
                 String batchPath
                 if (fromService) {
-                    batchBody.updateId = args.update_id
+                    batchBody.updateId = args.updateId
                     batchPath = "/hub/zwave/deviceFirmware/startAvailableBatch"
                 } else {
-                    batchBody.target = (args.target_index != null ? args.target_index : 0)
-                    batchBody.fileName = args.file_name.toString()
+                    batchBody.target = (args.targetIndex != null ? args.targetIndex : 0)
+                    batchBody.fileName = args.fileName.toString()
                     batchPath = "/hub/zwave/deviceFirmware/startBatch"
                 }
                 resp = _radioPost(batchPath, groovy.json.JsonOutput.toJson(batchBody))
-                return _zwFirmwareStartResult(action, resp, args.node_id)
+                return _zwFirmwareStartResult(action, resp, args.nodeId)
             case "device_firmware_batch_abort":
                 if (radio != "zwave") throw new IllegalArgumentException("device_firmware_batch_abort is Z-Wave only.")
                 resp = _radioPost("/hub/zwave/deviceFirmware/abortBatch", "{}")
@@ -8461,17 +8529,17 @@ def toolCallDestructiveOps(args) {
                 return [success: true, target: radio, action: action, message: "Batch Z-Wave firmware update abort requested.", response: resp]
             case "local_backup_restore":
                 if (radio != "zwave") throw new IllegalArgumentException("local_backup_restore is Z-Wave only.")
-                if (!args.import_id) throw new IllegalArgumentException("local_backup_restore requires import_id (from hub_call_zwave(action='local_backup_import')).")
-                resp = _radioPost("/hub/zwave/localBackup/restore/${URLEncoder.encode(args.import_id.toString(), 'UTF-8')}", groovy.json.JsonOutput.toJson([confirmation: "RESTORE"]))
+                if (!args.importId) throw new IllegalArgumentException("local_backup_restore requires importId (from hub_call_zwave(action='local_backup_import')).")
+                resp = _radioPost("/hub/zwave/localBackup/restore/${URLEncoder.encode(args.importId.toString(), 'UTF-8')}", groovy.json.JsonOutput.toJson([confirmation: "RESTORE"]))
                 if (!(resp instanceof Map) || resp.success != true) {
                     return [success: false, target: radio, action: action, error: "The hub did not start the restore: ${_radioReason(resp)}",
-                            note: "The import must be READY with every security key supplied (hub_get_radio_details(backup_job_id=...))."]
+                            note: "The import must be READY with every security key supplied (hub_get_radio_details(backupJobId=...))."]
                 }
-                mcpLog("warn", "hub-admin", "DESTRUCTIVE: Z-Wave network restore from import ${args.import_id} via MCP")
+                mcpLog("warn", "hub-admin", "DESTRUCTIVE: Z-Wave network restore from import ${args.importId} via MCP")
                 return [success: true, target: radio, action: action, jobId: resp.jobId,
                         message: "Z-Wave network restore started. It replaces the hub's Z-Wave network with the imported one.",
                         warning: "Do not power off or reboot the hub during the restore. Z-Wave devices are unavailable while Z-Wave JS restarts.",
-                        note: "Poll hub_get_radio_details(backup_job_id='${resp.jobId}') until stage is DONE.", response: resp]
+                        note: "Poll hub_get_radio_details(backupJobId='${resp.jobId}') until stage is DONE.", response: resp]
             case "zwave_chip_firmware":
                 if (radio != "zwave") throw new IllegalArgumentException("zwave_chip_firmware is Z-Wave only.")
                 resp = _radioGet("/hub/zwave/startUpdateHubFirmware")
@@ -8672,16 +8740,16 @@ def _getAllToolDefinitions_partDiagnostics() {
             inputSchema: [
                 type: "object",
                 properties: [
-                    mode: [anyOf: [[type: "string", enum: _logsModeArgs().keySet() as List], [type: "array", items: [type: "string", enum: _logsModeArgs().keySet() as List]]], default: "past", description: "A Logs page tab, or a list of them. past = log history; devices/apps = runtime stats; locationEvents = mode, HSM and variable changes; hubEvents = reboots and low memory; mcp = this app's own log; status = its level."],
+                    mode: [anyOf: [[type: "string", enum: _logsModeArgs().keySet() as List], [type: "array", items: [type: "string", enum: _logsModeArgs().keySet() as List]]], default: "past", description: "A Logs page tab, or a list of them. past = log history; devices/apps = runtime stats; locationEvents = mode, HSM and variable changes; hubEvents = reboots and low memory; mcp = this app's own log; status = its level. A list takes only arguments every listed tab accepts."],
                     level: [type: "string", enum: ["trace", "debug", "info", "warn", "error", "all"], description: "past and mcp."],
                     deviceId: [type: "string", description: "Numeric device id to scope past logs, stats or jobs to."],
                     appId: [type: "string", description: "Numeric app id, the same way."],
-                    pattern: [type: "string", maxLength: 100, description: "Case-insensitive regex over the row's name, and its message, methodName, descriptionText or value where it has one."],
+                    pattern: [type: "string", maxLength: 100, description: "Case-insensitive regex over the row's name, and its message, methodName, descriptionText or value where it has one; mcp: component and message. No backreferences."],
                     patterns: [type: "array", items: [type: "string", maxLength: 100], description: "More regexes, combined by patternMode."],
                     patternMode: [type: "string", enum: ["any", "all"], description: "Default any."],
                     since: [type: ["string", "integer"], description: "past and events: rows after this time, so a returned time never repeats. '30m', '2h', '7d', a time as rows show it (no zone = hub time), ISO-8601 with a zone, or epoch ms."],
                     until: [type: ["string", "integer"], description: "Rows at or before this time."],
-                    sortBy: [type: "string", enum: ["pct", "count", "total", "stateSize", "name"], description: "devices and apps; default pct (% busy)."],
+                    sortBy: [type: "string", enum: ["pct", "count", "total", "stateSize", "name"], description: "devices and apps only: row order, default pct (% busy)."],
                     limit: [type: "integer", description: "Max rows; 0 = all."],
                     component: [type: "string", description: "mcp: component substring."],
                     ruleId: [type: "string", description: "mcp: custom rule id."],
@@ -8744,20 +8812,20 @@ def _getAllToolDefinitions_partDiagnostics() {
         ],
         [
             name: "hub_get_radio_details",
-            description: """Get Z-Wave/Zigbee/Matter radio info and the read-only radio surface. The include_* flags and node_id attach extra read blocks.[[FLAT_TRIM]] Requires Read master.[[/FLAT_TRIM]]""",
+            description: """Get Z-Wave/Zigbee/Matter radio info and the read-only radio surface. The include* flags and nodeId attach extra read blocks.[[FLAT_TRIM]] Requires Read master.[[/FLAT_TRIM]]""",
             inputSchema: [
                 type: "object",
                 properties: [
                     radio: [type: "string", enum: ["zwave", "zigbee", "matter"], description: "Which radio to query. Omit for both Z-Wave and Zigbee; 'matter' for the Matter fabric.[[FLAT_TRIM]] With radio='matter' it also returns the commissioned-device list and the Wi-Fi network the hub gives Matter devices when pairing (never the password).[[/FLAT_TRIM]]"],
-                    include_topology: [type: "boolean", description: "Also include the mesh route/topology map. Z-Wave/Zigbee only. Default false."],
-                    node_id: [type: "string", description: "Per-node status for this id (Z-Wave, or Matter commissioning with radio='matter').[[FLAT_TRIM]] On Z-Wave JS it adds the interview details and link-test status.[[/FLAT_TRIM]]"],
-                    include_status: [type: "boolean", description: "Attach lifecycle status pollers under result.status. Default false.[[FLAT_TRIM]] Repair, join, exclude, antenna test, node replace, Zigbee, Z-Wave JS readiness, Z-Wave local backup, batch firmware.[[/FLAT_TRIM]]"],
-                    include_logs: [type: "boolean", description: "Matter chip-tool logs under result.matterLogs.[[FLAT_TRIM]] Default false.[[/FLAT_TRIM]]"],
-                    include_channel_scan: [type: "boolean", description: "Zigbee channel-scan results under result.channelScan.[[FLAT_TRIM]] Default false.[[/FLAT_TRIM]]"],
-                    include_smartstart: [type: "boolean", description: "Z-Wave SmartStart list under result.smartStart.[[FLAT_TRIM]] Default false.[[/FLAT_TRIM]]"],
-                    include_firmware: [type: "boolean", description: "Attach firmware-eligible Z-Wave devices + files under result.firmware. Default false.[[FLAT_TRIM]] With node_id also that node's targets, offered updates (updateId), progress, and batch candidates.[[/FLAT_TRIM]]"],
-                    include_devices: [type: "boolean", description: "[[FLAT_TRIM]]Attach Zigbee devices with their last-message time under result.zigbeeDevices. Default false.[[/FLAT_TRIM]]"],
-                    backup_job_id: [type: "string", description: "[[FLAT_TRIM]]Z-Wave backup/import/restore job id to read under result.zwaveBackupJob.[[/FLAT_TRIM]]"]
+                    includeTopology: [type: "boolean", description: "Also include the mesh route/topology map. Z-Wave/Zigbee only. Default false."],
+                    nodeId: [type: "string", description: "Per-node status for this id (Z-Wave, or Matter commissioning with radio='matter').[[FLAT_TRIM]] On Z-Wave JS it adds the interview details and link-test status.[[/FLAT_TRIM]]"],
+                    includeStatus: [type: "boolean", description: "Attach lifecycle status pollers under result.status. Default false.[[FLAT_TRIM]] Repair, join, exclude, antenna test, node replace, Zigbee, Z-Wave JS readiness, Z-Wave local backup, batch firmware.[[/FLAT_TRIM]]"],
+                    includeLogs: [type: "boolean", description: "Matter chip-tool logs under result.matterLogs.[[FLAT_TRIM]] Default false.[[/FLAT_TRIM]]"],
+                    includeChannelScan: [type: "boolean", description: "Zigbee channel-scan results under result.channelScan.[[FLAT_TRIM]] Default false.[[/FLAT_TRIM]]"],
+                    includeSmartStart: [type: "boolean", description: "Z-Wave SmartStart list under result.smartStart.[[FLAT_TRIM]] Default false.[[/FLAT_TRIM]]"],
+                    includeFirmware: [type: "boolean", description: "Attach firmware-eligible Z-Wave devices + files under result.firmware. Default false.[[FLAT_TRIM]] With nodeId also that node's targets, offered updates (updateId), progress, and batch candidates.[[/FLAT_TRIM]]"],
+                    includeDevices: [type: "boolean", description: "[[FLAT_TRIM]]Attach Zigbee devices with their last-message time under result.zigbeeDevices. Default false.[[/FLAT_TRIM]]"],
+                    backupJobId: [type: "string", description: "[[FLAT_TRIM]]Z-Wave backup/import/restore job id to read under result.zwaveBackupJob.[[/FLAT_TRIM]]"]
                 ]
             ]
         ],
@@ -8777,8 +8845,8 @@ def _getAllToolDefinitions_partDiagnostics() {
                 properties: [
                     enabled: [type: "boolean", description: "Enable (true) or disable (false) the Z-Wave radio."],
                     region: [type: "string", description: "Z-Wave RF region (e.g. 'US', 'EU'). Must match a region your hub hardware supports."],
-                    long_range_channel: [type: "integer", enum: [0, 1, 255], description: "Z-Wave Long Range channel: 255=Auto, 0=Channel A, 1=Channel B (US_LR hubs)."],
-                    zwave_js: [type: "boolean", description: "true=Z-Wave JS, false=legacy stack. REBOOTS the hub.[[FLAT_TRIM]] Send alone with confirm=true.[[/FLAT_TRIM]]"],
+                    longRangeChannel: [type: "integer", enum: [0, 1, 255], description: "Z-Wave Long Range channel: 255=Auto, 0=Channel A, 1=Channel B (US_LR hubs)."],
+                    zwaveJs: [type: "boolean", description: "true=Z-Wave JS, false=legacy stack. REBOOTS the hub.[[FLAT_TRIM]] Send alone with confirm=true.[[/FLAT_TRIM]]"],
                     confirm: [type: "boolean", description: "Required true to DISABLE the radio or switch the stack (backup <24h also enforced)."]
                 ]
             ]
@@ -8790,11 +8858,11 @@ def _getAllToolDefinitions_partDiagnostics() {
                 type: "object",
                 properties: [
                     enabled: [type: "boolean", description: "Enable (true) or disable (false) the Zigbee radio. Disable requires confirm=true."],
-                    channel: [description: "Zigbee channel (typically 11-26). Set together with power_level."],
-                    power_level: [description: "Zigbee transmit power level (hub-dependent dBm scale). Set together with channel."],
-                    rebuild_on_reboot: [type: "boolean", description: "Radio setting: rebuild the Zigbee network on each hub reboot."],
-                    ping_inactive: [type: "boolean", description: "Radio setting: keep-alive ping inactive Zigbee devices."],
-                    ping_device: [type: "object", description: "Toggle keep-alive ping for one authorized device: {device_id: numeric Hubitat device ID, enabled}. Allowlist bypass permits unselected devices."],
+                    channel: [description: "Zigbee channel (typically 11-26). Set together with powerLevel."],
+                    powerLevel: [description: "Zigbee transmit power level (hub-dependent dBm scale). Set together with channel."],
+                    rebuildOnReboot: [type: "boolean", description: "Radio setting: rebuild the Zigbee network on each hub reboot."],
+                    pingInactive: [type: "boolean", description: "Radio setting: keep-alive ping inactive Zigbee devices."],
+                    pingDevice: [type: "object", description: "Toggle keep-alive ping for one authorized device: {deviceId: numeric Hubitat device ID, enabled}. Allowlist bypass permits unselected devices."],
                     confirm: [type: "boolean", description: "Required true to DISABLE the radio (backup <24h also enforced). Not needed for the other changes."]
                 ]
             ]
@@ -8806,15 +8874,15 @@ def _getAllToolDefinitions_partDiagnostics() {
                 type: "object",
                 properties: [
                     action: [type: "string", enum: ["repair_start", "repair_cancel", "repair_node", "inclusion_start", "inclusion_stop", "grant_keys", "grant_code", "exclusion_start", "exclusion_stop", "node_refresh", "node_rediscover", "node_reinitialize", "refresh_stats", "node_replace", "node_replace_stop", "node_remove", "antenna_test_start", "antenna_test_continue", "smartstart_delete", "reinterview", "link_test_start", "link_test_stop", "cc_command", "local_backup_create", "local_backup_download", "local_backup_import", "local_backup_keys"], description: "The Z-Wave operation.[[FLAT_TRIM]] reinterview, link_test_*, cc_command and local_backup_* need the Z-Wave JS stack.[[/FLAT_TRIM]]"],
-                    node_id: [type: "string", description: "Z-Wave node id for the per-node actions."],
-                    security_keys: [type: "object", description: "grant_keys: S2 grant booleans; local_backup_keys: the network keys as hex.[[FLAT_TRIM]] grant_keys e.g. {S2Authenticated:true}; local_backup_keys {S0_Legacy, S2_Unauthenticated, S2_Authenticated, S2_AccessControl, long_range: {S2_Authenticated, S2_AccessControl}}.[[/FLAT_TRIM]]"],
-                    security_code: [type: "object", description: "grant_code only: S2 DSK, e.g. {accept:true, securityCode:'12345'}."],
-                    node_dsk: [type: "string", description: "smartstart_delete only: the DSK from hub_get_radio_details(include_smartstart=true)."],
-                    backup_url: [type: "string", description: "[[FLAT_TRIM]]local_backup_import: http(s) URL of the backup (8 MB max).[[/FLAT_TRIM]]"],
-                    link_test: [type: "object", description: "[[FLAT_TRIM]]link_test_start (confirm=true): {rounds? (10), interval_ms? (1000)}.[[/FLAT_TRIM]]"],
-                    cc: [type: "object", description: "[[FLAT_TRIM]]cc_command: {command_class (decimal or 0x hex), method_name, endpoint?, args?}.[[/FLAT_TRIM]]"],
-                    job_id: [type: "string", description: "[[FLAT_TRIM]]local_backup_download: the jobId from local_backup_create.[[/FLAT_TRIM]]"],
-                    import_id: [type: "string", description: "[[FLAT_TRIM]]local_backup_keys: the importId from local_backup_import.[[/FLAT_TRIM]]"],
+                    nodeId: [type: "string", description: "Z-Wave node id for the per-node actions."],
+                    securityKeys: [type: "object", description: "grant_keys: S2 grant booleans; local_backup_keys: the network keys as hex.[[FLAT_TRIM]] grant_keys e.g. {S2Authenticated:true}; local_backup_keys {S0_Legacy, S2_Unauthenticated, S2_Authenticated, S2_AccessControl, longRange: {S2_Authenticated, S2_AccessControl}}.[[/FLAT_TRIM]]"],
+                    securityCode: [type: "object", description: "grant_code only: S2 DSK, e.g. {accept:true, securityCode:'12345'}."],
+                    nodeDsk: [type: "string", description: "smartstart_delete only: the DSK from hub_get_radio_details(includeSmartStart=true)."],
+                    backupUrl: [type: "string", description: "[[FLAT_TRIM]]local_backup_import: http(s) URL of the backup (8 MB max).[[/FLAT_TRIM]]"],
+                    linkTest: [type: "object", description: "[[FLAT_TRIM]]link_test_start (confirm=true): {rounds? (10), intervalMs? (1000)}.[[/FLAT_TRIM]]"],
+                    cc: [type: "object", description: "[[FLAT_TRIM]]cc_command: {commandClass (decimal or 0x hex), methodName, endpoint?, args?}.[[/FLAT_TRIM]]"],
+                    jobId: [type: "string", description: "[[FLAT_TRIM]]local_backup_download: the jobId from local_backup_create.[[/FLAT_TRIM]]"],
+                    importId: [type: "string", description: "[[FLAT_TRIM]]local_backup_keys: the importId from local_backup_import.[[/FLAT_TRIM]]"],
                     confirm: [type: "boolean", description: "Required true for exclusion_start, node_remove, link_test_start, cc_command, local_backup_download, local_backup_import.[[FLAT_TRIM]] A hub backup <24h is also enforced.[[/FLAT_TRIM]]"]
                 ],
                 required: ["action"]
@@ -8837,11 +8905,11 @@ def _getAllToolDefinitions_partDiagnostics() {
             inputSchema: [
                 type: "object",
                 properties: [
-                    action: [type: "string", enum: ["enable", "disable", "pair", "cancel_pair", "open_pairing_window"], description: "The Matter operation.[[FLAT_TRIM]] enable/disable (needs a hub reboot), pair by setup_code, cancel_pair, open_pairing_window to share a commissioned node.[[/FLAT_TRIM]]"],
-                    setup_code: [type: "string", description: "pair only: the 11- or 21-digit Matter setup code, or the MT: QR payload."],
-                    wifi_ssid: [type: "string", description: "[[FLAT_TRIM]]pair: Wi-Fi SSID (default: the hub's selected network). Thread devices ignore it; the stored network is in hub_get_radio_details(radio='matter') wifiCredentials.[[/FLAT_TRIM]]"],
-                    wifi_password: [type: "string", description: "[[FLAT_TRIM]]pair: Wi-Fi password; omit only for the network the hub stores a password for.[[/FLAT_TRIM]]"],
-                    node_id: [type: "string", description: "Node id (open_pairing_window, cancel_pair)."],
+                    action: [type: "string", enum: ["enable", "disable", "pair", "cancel_pair", "open_pairing_window"], description: "The Matter operation.[[FLAT_TRIM]] enable/disable (needs a hub reboot), pair by setupCode, cancel_pair, open_pairing_window to share a commissioned node.[[/FLAT_TRIM]]"],
+                    setupCode: [type: "string", description: "pair only: the 11- or 21-digit Matter setup code, or the MT: QR payload."],
+                    wifiSsid: [type: "string", description: "[[FLAT_TRIM]]pair: Wi-Fi SSID (default: the hub's selected network). Thread devices ignore it; the stored network is in hub_get_radio_details(radio='matter') wifiCredentials.[[/FLAT_TRIM]]"],
+                    wifiPassword: [type: "string", description: "[[FLAT_TRIM]]pair: Wi-Fi password; omit only for the network the hub stores a password for.[[/FLAT_TRIM]]"],
+                    nodeId: [type: "string", description: "Node id (open_pairing_window, cancel_pair)."],
                     confirm: [type: "boolean", description: "Required true to disable Matter (backup <24h also enforced)."]
                 ],
                 required: ["action"]
@@ -8858,12 +8926,12 @@ Requires Write master.""",
                 properties: [
                     target: [type: "string", enum: ["zwave", "zigbee", "matter", "network", "cloud"], description: "REQUIRED: what to act on."],
                     action: [type: "string", enum: ["reset", "device_firmware_start", "device_firmware_start_available", "device_firmware_batch_start", "device_firmware_batch_start_available", "device_firmware_batch_abort", "device_firmware_abort", "local_backup_restore", "zwave_chip_firmware", "zigbee_firmware", "disconnect_wifi", "disconnect_ethernet", "disable", "enable"], description: "REQUIRED: depends on target."],
-                    node_id: [description: "Z-Wave node id."],
-                    file_name: [type: "string", description: "Firmware file name (device_firmware_start, batch_start)."],
-                    target_index: [description: "Optional Z-Wave firmware target index."],
-                    update_id: [description: "[[FLAT_TRIM]]*_start_available: updateId from firmware.node.available.[[/FLAT_TRIM]]"],
-                    batch: [type: "object", description: "[[FLAT_TRIM]]Batch actions: {node_ids, inactivity_timeout_seconds? (600)}.[[/FLAT_TRIM]]"],
-                    import_id: [type: "string", description: "[[FLAT_TRIM]]local_backup_restore: importId.[[/FLAT_TRIM]]"],
+                    nodeId: [description: "Z-Wave node id."],
+                    fileName: [type: "string", description: "Firmware file name (device_firmware_start, batch_start)."],
+                    targetIndex: [description: "Optional Z-Wave firmware target index."],
+                    updateId: [description: "[[FLAT_TRIM]]*_start_available: updateId from firmware.node.available.[[/FLAT_TRIM]]"],
+                    batch: [type: "object", description: "[[FLAT_TRIM]]Batch actions: {nodeIds, inactivityTimeoutSeconds? (600)}.[[/FLAT_TRIM]]"],
+                    importId: [type: "string", description: "[[FLAT_TRIM]]local_backup_restore: importId.[[/FLAT_TRIM]]"],
                     confirm: [type: "boolean", description: "REQUIRED: must be true.[[FLAT_TRIM]] Confirms backup was created and the user approved this destructive op.[[/FLAT_TRIM]]"]
                 ],
                 required: ["target", "action", "confirm"]
@@ -9416,10 +9484,10 @@ private Map _meshLegFailure(List applied, String whatFailed, detail, String reco
 }
 def toolGetHubMesh(args = null) {
     args = args ?: [:]
-    if (args.containsKey("include_token") && !(args.include_token instanceof Boolean)) {
-        throw new IllegalArgumentException("include_token must be a boolean (true or false), got: ${args.include_token}")
+    if (args.containsKey("includeToken") && !(args.includeToken instanceof Boolean)) {
+        throw new IllegalArgumentException("includeToken must be a boolean (true or false), got: ${args.includeToken}")
     }
-    boolean includeToken = (args.include_token == true)
+    boolean includeToken = (args.includeToken == true)
     String raw
     try {
         raw = hubInternalGet("/hub2/hubMeshJson")
@@ -9504,7 +9572,7 @@ def toolGetHubMesh(args = null) {
     if (includeToken) {
         result.hubMeshToken = parsed.hubMeshToken?.toString()
         if (result.hubMeshToken == null) {
-            note += " include_token was set but the hub reported no mesh token (hubMeshToken is null)."
+            note += " includeToken was set but the hub reported no mesh token (hubMeshToken is null)."
         }
     }
     result.note = note
@@ -9512,7 +9580,7 @@ def toolGetHubMesh(args = null) {
 }
 def toolUpdateHubMesh(args) {
     args = args ?: [:]
-    def settable = ["enabled", "full_refresh_interval", "mode_hub_id", "peer_hub_id", "peer_token"]
+    def settable = ["enabled", "fullRefreshInterval", "modeHubId", "peerHubId", "peerToken"]
     if (!settable.any { args.containsKey(it) }) {
         throw new IllegalArgumentException(
             "Provide at least one field to change: ${settable.join(', ')}. All are optional; pass only what changes. " +
@@ -9522,12 +9590,12 @@ def toolUpdateHubMesh(args) {
         throw new IllegalArgumentException("enabled must be a boolean (true or false), got: ${args.enabled}")
     }
     Integer interval = null
-    if (args.containsKey("full_refresh_interval")) {
-        def raw = args.full_refresh_interval
+    if (args.containsKey("fullRefreshInterval")) {
+        def raw = args.fullRefreshInterval
         if (raw instanceof Number) {
             if (raw != raw.intValue()) {
                 throw new IllegalArgumentException(
-                    "full_refresh_interval must be one of ${_meshRefreshIntervals().join(', ')} seconds " +
+                    "fullRefreshInterval must be one of ${_meshRefreshIntervals().join(', ')} seconds " +
                     "(0 = never full-sync), got: ${raw}")
             }
             interval = raw.intValue()
@@ -9537,27 +9605,27 @@ def toolUpdateHubMesh(args) {
         }
         if (!(interval in _meshRefreshIntervals())) {
             throw new IllegalArgumentException(
-                "full_refresh_interval must be one of ${_meshRefreshIntervals().join(', ')} seconds " +
-                "(0 = never full-sync), got: ${args.full_refresh_interval}")
+                "fullRefreshInterval must be one of ${_meshRefreshIntervals().join(', ')} seconds " +
+                "(0 = never full-sync), got: ${args.fullRefreshInterval}")
         }
     }
-    boolean hasPeerId = args.containsKey("peer_hub_id")
-    boolean hasPeerToken = args.containsKey("peer_token")
+    boolean hasPeerId = args.containsKey("peerHubId")
+    boolean hasPeerToken = args.containsKey("peerToken")
     if (hasPeerId != hasPeerToken) {
         throw new IllegalArgumentException(
-            "peer_hub_id and peer_token must be provided TOGETHER (they store one peer hub's mesh auth token). " +
-            "Got only ${hasPeerId ? 'peer_hub_id' : 'peer_token'}.")
+            "peerHubId and peerToken must be provided TOGETHER (they store one peer hub's mesh auth token). " +
+            "Got only ${hasPeerId ? 'peerHubId' : 'peerToken'}.")
     }
-    String peerHubId = args.peer_hub_id?.toString()?.trim()
-    String peerToken = args.peer_token?.toString()?.trim()
+    String peerHubId = args.peerHubId?.toString()?.trim()
+    String peerToken = args.peerToken?.toString()?.trim()
     if (hasPeerId && (!peerHubId || !peerToken)) {
         throw new IllegalArgumentException(
-            "peer_hub_id and peer_token must both be non-empty. Read peer hub ids from hub_get_hub_mesh peers[].hubId.")
+            "peerHubId and peerToken must both be non-empty. Read peer hub ids from hub_get_hub_mesh peers[].hubId.")
     }
-    String modeHubId = args.mode_hub_id?.toString()?.trim()
-    if (args.containsKey("mode_hub_id") && !modeHubId) {
+    String modeHubId = args.modeHubId?.toString()?.trim()
+    if (args.containsKey("modeHubId") && !modeHubId) {
         throw new IllegalArgumentException(
-            "mode_hub_id must be a peer hubId from hub_get_hub_mesh peers[].hubId, or 'none' to go back to local modes.")
+            "modeHubId must be a peer hubId from hub_get_hub_mesh peers[].hubId, or 'none' to go back to local modes.")
     }
     def applied = []
     if (args.containsKey("enabled")) {
@@ -9574,17 +9642,17 @@ def toolUpdateHubMesh(args) {
     if (interval != null) {
         try {
             hubInternalGet("/device/setHubMeshFullRefreshInterval/${interval}")
-            applied << "full_refresh_interval"
+            applied << "fullRefreshInterval"
         } catch (Exception e) {
             mcpLogError("hub-admin", "hub_update_hub_mesh full-refresh interval failed", e)
             return _meshLegFailure(applied, "Failed to set the Hub Mesh full-refresh interval", e,
                     "The interval was not changed. Read the current state with hub_get_hub_mesh.")
         }
     }
-    if (args.containsKey("mode_hub_id")) {
+    if (args.containsKey("modeHubId")) {
         try {
             hubInternalGet("/device/followModes/${java.net.URLEncoder.encode(modeHubId, 'UTF-8')}")
-            applied << "mode_hub_id"
+            applied << "modeHubId"
         } catch (Exception e) {
             mcpLogError("hub-admin", "hub_update_hub_mesh followModes failed", e)
             return _meshLegFailure(applied, "Failed to set the mode-following hub", e,
@@ -9601,7 +9669,7 @@ def toolUpdateHubMesh(args) {
         } catch (Exception e) {
             mcpLogError("hub-admin", "hub_update_hub_mesh setHubMeshToken failed", e)
             return _meshLegFailure(applied, "Failed to store the peer hub's mesh token", e,
-                    "The peer token was not stored. Verify peer_hub_id against hub_get_hub_mesh peers[].hubId.")
+                    "The peer token was not stored. Verify peerHubId against hub_get_hub_mesh peers[].hubId.")
         }
         if (postResult == null) {
             mcpLogError("hub-admin", "hub_update_hub_mesh setHubMeshToken returned no body (dropped/unknown commit)", null)
@@ -9613,13 +9681,13 @@ def toolUpdateHubMesh(args) {
             mcpLogError("hub-admin", "hub_update_hub_mesh setHubMeshToken returned a non-JSON body (unconfirmed commit)", null)
             return _meshLegFailure(applied, "Failed to store the peer hub's mesh token",
                     "the hub returned a non-JSON response; whether the token was stored is unknown",
-                    "The hub returned an unexpected (non-JSON) body, so the store is unconfirmed. Read hub_get_hub_mesh peers[] to see whether the peer's warning cleared before retrying, and verify peer_hub_id against peers[].hubId.")
+                    "The hub returned an unexpected (non-JSON) body, so the store is unconfirmed. Read hub_get_hub_mesh peers[] to see whether the peer's warning cleared before retrying, and verify peerHubId against peers[].hubId.")
         }
         if (postResult instanceof Map && postResult.success == false) {
             mcpLogError("hub-admin", "hub_update_hub_mesh setHubMeshToken was rejected by the hub (success:false)", null)
             return _meshLegFailure(applied, "Failed to store the peer hub's mesh token",
                     "the hub rejected the request (success:false)",
-                    "The hub rejected the token store. Verify peer_hub_id against hub_get_hub_mesh peers[].hubId and that the token was read from that PEER via its own hub_get_hub_mesh(include_token=true).")
+                    "The hub rejected the token store. Verify peerHubId against hub_get_hub_mesh peers[].hubId and that the token was read from that PEER via its own hub_get_hub_mesh(includeToken=true).")
         }
         if (!(postResult instanceof Map)) {
             mcpLogError("hub-admin", "hub_update_hub_mesh setHubMeshToken returned an unexpected JSON shape (not a Map)", null)
@@ -9627,7 +9695,7 @@ def toolUpdateHubMesh(args) {
                     "the hub returned an unexpected JSON response shape; whether the token was stored is unknown",
                     "The response was not the expected object shape, so the store is unconfirmed. Read hub_get_hub_mesh peers[] to see whether the peer's warning cleared before retrying.")
         }
-        applied << "peer_token"
+        applied << "peerToken"
     }
     String note = "Each entry in `applied` was sent to the hub (accepted with a 2xx), not confirmed as " +
                   "changed -- read back the current values with hub_get_hub_mesh."
@@ -10201,7 +10269,7 @@ def _getAllToolDefinitions_partSystem() {
             inputSchema: [
                 type: "object",
                 properties: [
-                    include_token: [type: "boolean", description: "Also return this hub's mesh token (a credential; off by default).[[FLAT_TRIM]] A peer hub needs it to reach THIS hub when THIS hub has UI login security.[[/FLAT_TRIM]]"]
+                    includeToken: [type: "boolean", description: "Also return this hub's mesh token (a credential; off by default).[[FLAT_TRIM]] A peer hub needs it to reach THIS hub when THIS hub has UI login security.[[/FLAT_TRIM]]"]
                 ]
             ]
         ],
@@ -10212,10 +10280,10 @@ def _getAllToolDefinitions_partSystem() {
                 type: "object",
                 properties: [
                     enabled: [type: "boolean", description: "Hub Mesh on/off. ⚠️ Needs a hub reboot to take effect."],
-                    full_refresh_interval: [type: "integer", enum: _meshRefreshIntervals(), description: "Full-sync interval in seconds; 0 = never."],
-                    mode_hub_id: [type: "string", description: "Peer hubId whose modes to follow, or 'none' for local modes.[[FLAT_TRIM]] From hub_get_hub_mesh peers[].hubId.[[/FLAT_TRIM]]"],
-                    peer_hub_id: [type: "string", description: "Peer hubId whose mesh token is stored here; send with peer_token.[[FLAT_TRIM]] A UUID (or legacy numeric id) from hub_get_hub_mesh peers[].hubId.[[/FLAT_TRIM]]"],
-                    peer_token: [type: "string", description: "That peer's mesh token; send with peer_hub_id.[[FLAT_TRIM]] Read it on the peer via hub_get_hub_mesh(include_token=true); needed when the peer has UI login security.[[/FLAT_TRIM]]"]
+                    fullRefreshInterval: [type: "integer", enum: _meshRefreshIntervals(), description: "Full-sync interval in seconds; 0 = never."],
+                    modeHubId: [type: "string", description: "Peer hubId whose modes to follow, or 'none' for local modes.[[FLAT_TRIM]] From hub_get_hub_mesh peers[].hubId.[[/FLAT_TRIM]]"],
+                    peerHubId: [type: "string", description: "Peer hubId whose mesh token is stored here; send with peerToken.[[FLAT_TRIM]] A UUID (or legacy numeric id) from hub_get_hub_mesh peers[].hubId.[[/FLAT_TRIM]]"],
+                    peerToken: [type: "string", description: "That peer's mesh token; send with peerHubId.[[FLAT_TRIM]] Read it on the peer via hub_get_hub_mesh(includeToken=true); needed when the peer has UI login security.[[/FLAT_TRIM]]"]
                 ]
             ]
         ],
@@ -12572,7 +12640,7 @@ private void _checkDeviceEditValue(String field, Map spec, value) {
     else if (field == 'tags' && (!(value instanceof List) || value.any { !(it instanceof String) || it.contains(',') })) bad = 'must be an array of strings without commas'
     else if (field == 'dashboardIds' && (!(value instanceof List) || value.any { !_deviceEditInteger(it, [:]) })) bad = 'must be an array of dashboard IDs'
     else if (field == 'dataValues' && (!(value instanceof Map) || !value || value.any { k, v -> !k?.toString()?.trim() || !(v instanceof String) })) bad = 'must be a non-empty object of string values keyed by data name'
-    else if (field == 'dataValues' && value.any { k, v -> _isRedactionMarker(v) }) bad = 'cannot take the redaction marker as a value; omit the key to keep the stored one'
+    else if (field == 'dataValues' && value.any { k, v -> _isRedactionMarker(v) }) bad = 'cannot take a value containing a redaction marker; send the real value, or omit the key to keep the stored one'
     else if (field in ['name', 'deviceNetworkId'] && !value.trim()) bad = 'cannot be empty'
     if (bad) throw new IllegalArgumentException("${field} ${bad}")
 }
@@ -12580,7 +12648,7 @@ private _normalizedDevicePreferenceValue(Map entry, value) {
     if (value == null || (value instanceof String && !value.trim()) || (value instanceof List && value.isEmpty())) {
         throw new IllegalArgumentException("Preference '${entry.name}' cannot use a blank value; omit it to preserve the setting or use {clear:true} to remove an optional setting")
     }
-    if (_isRedactionMarker(value)) throw new IllegalArgumentException("Preference '${entry.name}' is the redaction marker, not a value; omit it to keep the stored one")
+    if (_isRedactionMarker(value)) throw new IllegalArgumentException("Preference '${entry.name}' contains a redaction marker, not its real value; send the real value, or omit it to keep the stored one")
     def type = entry.type?.toString()
     if (type in ["bool", "boolean"]) {
         if (value instanceof Boolean) return value
@@ -13025,30 +13093,30 @@ def toolCreateDevice(args) {
     if (args.confirm != true) {
         throw new IllegalArgumentException("confirm=true is required to create a device.")
     }
-    String meshHubId = args.mesh_source_hub_id?.toString()?.trim()
-    String meshDeviceId = args.mesh_source_device_id?.toString()?.trim()
+    String meshHubId = args.meshSourceHubId?.toString()?.trim()
+    String meshDeviceId = args.meshSourceDeviceId?.toString()?.trim()
     boolean wantsMeshLink = meshHubId || meshDeviceId
     boolean hasType = args.deviceTypeId != null && args.deviceTypeId.toString().trim() != ""
     if (wantsMeshLink) {
         if (hasType) {
             throw new IllegalArgumentException(
-                "Provide EITHER deviceTypeId (driver-based create) OR mesh_source_hub_id + mesh_source_device_id (Hub Mesh link) -- not both.")
+                "Provide EITHER deviceTypeId (driver-based create) OR meshSourceHubId + meshSourceDeviceId (Hub Mesh link) -- not both.")
         }
         def createOnly = ["label"].findAll { args.get(it) != null && args.get(it).toString().trim() != "" }
         if (createOnly) {
             throw new IllegalArgumentException(
-                "${createOnly.join(', ')} cannot be set when linking a Hub Mesh device -- a linked proxy mirrors the peer's source device. Drop it and pass only mesh_source_hub_id + mesh_source_device_id.")
+                "${createOnly.join(', ')} cannot be set when linking a Hub Mesh device -- a linked proxy mirrors the peer's source device. Drop it and pass only meshSourceHubId + meshSourceDeviceId.")
         }
         if (!meshHubId || !meshDeviceId) {
             throw new IllegalArgumentException(
-                "Linking a Hub Mesh device needs BOTH mesh_source_hub_id and mesh_source_device_id " +
+                "Linking a Hub Mesh device needs BOTH meshSourceHubId and meshSourceDeviceId " +
                 "(the hubId + deviceId of one hub_get_hub_mesh availableLinkedDevices[] row).")
         }
         return _createLinkedMeshDevice(meshHubId, meshDeviceId)
     }
     def typeId = args.deviceTypeId
     if (typeId == null || typeId.toString().trim() == "") {
-        throw new IllegalArgumentException("deviceTypeId is required -- the driver-type id from hub_list_drivers(include='all') (the 'id' field). To link a device shared by a peer hub instead, pass mesh_source_hub_id + mesh_source_device_id.")
+        throw new IllegalArgumentException("deviceTypeId is required -- the driver-type id from hub_list_drivers(include='all') (the 'id' field). To link a device shared by a peer hub instead, pass meshSourceHubId + meshSourceDeviceId.")
     }
     typeId = typeId.toString().trim()
     String driverType
@@ -13229,8 +13297,8 @@ private Map _createLinkedMeshDevice(String meshHubId, String meshDeviceId) {
                 note: "This is usually transient: Hub Mesh takes time to re-establish a peer connection after that peer " +
                       "reboots or updates, and a link briefly no-ops during that window before clearing itself. Wait a bit " +
                       "and retry. Check the peer in hub_get_hub_mesh peers[] (offline=false, warning=null). If it persists, " +
-                      "confirm this hub holds the peer's mesh token: get it from the peer's OWN hub_get_hub_mesh(include_token=true) " +
-                      "and store it with hub_update_hub_mesh(peer_hub_id, peer_token)."]
+                      "confirm this hub holds the peer's mesh token: get it from the peer's OWN hub_get_hub_mesh(includeToken=true) " +
+                      "and store it with hub_update_hub_mesh(peerHubId, peerToken)."]
     }
     if (linked == null && linkThrew != null) {
         return [success: false, isError: true,
@@ -13239,8 +13307,8 @@ private Map _createLinkedMeshDevice(String meshHubId, String meshDeviceId) {
                       "hub_get_hub_mesh before retrying. If it did not take, this is usually transient: Hub Mesh takes " +
                       "time to re-establish a peer connection after that peer reboots or updates. If it persists, confirm " +
                       "the peer in hub_get_hub_mesh peers[] (offline=false, warning=null) and that this hub holds its mesh " +
-                      "token (store it with hub_update_hub_mesh(peer_hub_id, peer_token), read from the peer's OWN " +
-                      "hub_get_hub_mesh(include_token=true))."]
+                      "token (store it with hub_update_hub_mesh(peerHubId, peerToken), read from the peer's OWN " +
+                      "hub_get_hub_mesh(includeToken=true))."]
     }
     def warnings = []
     if (linked == null) {
@@ -13524,11 +13592,11 @@ def toolDeleteDevice(args) {
 }
 def toolCallDeviceSwap(args) {
     requireDestructiveConfirm(args?.confirm as Boolean)
-    def fromId = args?.from_device_id?.toString()?.trim()
-    def toId = args?.to_device_id?.toString()?.trim()
-    if (!fromId) throw new IllegalArgumentException("from_device_id is required")
-    if (!toId) throw new IllegalArgumentException("to_device_id is required")
-    if (fromId == toId) throw new IllegalArgumentException("from_device_id and to_device_id must be different devices")
+    def fromId = args?.fromDeviceId?.toString()?.trim()
+    def toId = args?.toDeviceId?.toString()?.trim()
+    if (!fromId) throw new IllegalArgumentException("fromDeviceId is required")
+    if (!toId) throw new IllegalArgumentException("toDeviceId is required")
+    if (fromId == toId) throw new IllegalArgumentException("fromDeviceId and toDeviceId must be different devices")
     boolean fromListed = _requireDeviceToolAccess(fromId)
     boolean toListed = _requireDeviceToolAccess(toId)
     for (def entry in [[id: fromId, listed: fromListed], [id: toId, listed: toListed]]) {
@@ -13561,12 +13629,12 @@ def toolCallDeviceSwap(args) {
     try {
         def oldDevOptions = _deviceSwapEnumOptions(_deviceSwapFindInput(_rmFetchConfigJson(appId, "mainPage"), "oldDev"))
         if (!oldDevOptions.any { it.id == fromId }) {
-            mcpLog("warn", "device-swap", "from_device_id ${fromId} not among ${oldDevOptions.size()} swappable oldDev option(s) -- closing instance ${appId}")
+            mcpLog("warn", "device-swap", "fromDeviceId ${fromId} not among ${oldDevOptions.size()} swappable oldDev option(s) -- closing instance ${appId}")
             _deviceSwapCleanup(appId)
             return [success: false,
                     error: "The hub's Swap Device tool does not offer device ${fromId} as swappable.",
                     oldDevOptionCount: oldDevOptions.size(),
-                    note: "Swap Device only offers devices that are referenced by at least one app AND not owned as another app's child/component device. MCP-created virtual devices (hub_manage_virtual_device) are child devices and are always ineligible. Pick a free-standing from_device_id, or use hub_list_device_dependents(deviceId=${fromId}) to confirm it is referenced by an app. Nothing was swapped; the transient instance was closed."]
+                    note: "Swap Device only offers devices that are referenced by at least one app AND not owned as another app's child/component device. MCP-created virtual devices (hub_manage_virtual_device) are child devices and are always ineligible. Pick a free-standing fromDeviceId, or use hub_list_device_dependents(deviceId=${fromId}) to confirm it is referenced by an app. Nothing was swapped; the transient instance was closed."]
         }
         def applied = []
         def skipped = []
@@ -13582,7 +13650,7 @@ def toolCallDeviceSwap(args) {
         def cfg = _rmFetchConfigJson(appId, "mainPage")
         def options = _deviceSwapEnumOptions(_deviceSwapFindInput(cfg, "newDev"))
         if (!options.any { it.id == toId }) {
-            mcpLog("warn", "device-swap", "to_device_id ${toId} not among ${options.size()} compatible replacement(s) for ${fromId} -- closing instance ${appId}")
+            mcpLog("warn", "device-swap", "toDeviceId ${toId} not among ${options.size()} compatible replacement(s) for ${fromId} -- closing instance ${appId}")
             _deviceSwapCleanup(appId)
             return [success: false,
                     error: options.isEmpty()
@@ -13590,7 +13658,7 @@ def toolCallDeviceSwap(args) {
                         : "Device ${toId} is not a compatible replacement for ${fromId} -- the hub did not offer it.",
                     compatibleOptions: options.take(30),
                     compatibleOptionCount: options.size(),
-                    note: "The Swap Device tool only offers devices with compatible capabilities, and excludes devices owned as another app's child/component device -- to_device_id may be an app child device (every MCP-created virtual device is one). Pick a to_device_id from compatibleOptions${options.size() > 30 ? " (showing first 30 of ${options.size()})" : ""}, or choose free-standing replacement hardware of the same device class. Nothing was swapped."]
+                    note: "The Swap Device tool only offers devices with compatible capabilities, and excludes devices owned as another app's child/component device -- toDeviceId may be an app child device (every MCP-created virtual device is one). Pick a toDeviceId from compatibleOptions${options.size() > 30 ? " (showing first 30 of ${options.size()})" : ""}, or choose free-standing replacement hardware of the same device class. Nothing was swapped."]
         }
         _rmWriteSettingOnPage(appId, "mainPage", "newDev", toId, applied, null, skipped)
         def newDevSkip = skipped.find { it.key == "newDev" }
@@ -13675,12 +13743,12 @@ def toolCallDeviceSwap(args) {
     }
 }
 def toolCallDeviceReplace(args) {
-    def oldId = args?.old_device_id?.toString()?.trim()
-    if (!oldId) throw new IllegalArgumentException("old_device_id is required")
-    def newId = args?.new_device_id?.toString()?.trim()
-    if (args?.list_options != true) {
-        if (!newId) throw new IllegalArgumentException("new_device_id is required to replace (or pass list_options=true to list compatible candidates)")
-        if (oldId == newId) throw new IllegalArgumentException("old_device_id and new_device_id must be different devices")
+    def oldId = args?.oldDeviceId?.toString()?.trim()
+    if (!oldId) throw new IllegalArgumentException("oldDeviceId is required")
+    def newId = args?.newDeviceId?.toString()?.trim()
+    if (args?.listOptions != true) {
+        if (!newId) throw new IllegalArgumentException("newDeviceId is required to replace (or pass listOptions=true to list compatible candidates)")
+        if (oldId == newId) throw new IllegalArgumentException("oldDeviceId and newDeviceId must be different devices")
     }
     boolean oldListed = _requireDeviceToolAccess(oldId)
     boolean newListed = newId ? _requireDeviceToolAccess(newId) : true
@@ -13693,26 +13761,26 @@ def toolCallDeviceReplace(args) {
             }
         }
     }
-    if (args?.list_options == true) {
+    if (args?.listOptions == true) {
         try {
             def raw = hubInternalGet("/device/getReplacementOptions/${java.net.URLEncoder.encode(oldId, 'UTF-8')}")
             def parsed = raw?.trim() ? new groovy.json.JsonSlurper().parseText(raw) : null
             if (!(parsed instanceof List)) {
                 mcpLog("warn", "device-replace", "getReplacementOptions for ${oldId} returned a non-list response: ${raw?.take(200)}")
                 return [success: false, error: "Replacement-options read returned an unexpected (non-list) response.", response: raw?.take(300),
-                        note: "Verify old_device_id (from hub_list_devices) and Hub Security credentials; the hub did not return a candidate list."]
+                        note: "Verify oldDeviceId (from hub_list_devices) and Hub Security credentials; the hub did not return a candidate list."]
             }
             def allowedIds = _bypassEnabled() ? null : (((selectedDevices ?: []) + (getChildDevices() ?: [])).collect { it.id?.toString() } as Set)
             def candidates = allowedIds == null ? parsed : parsed.findAll { it instanceof Map && allowedIds.contains(it.id?.toString()) }
             def options = candidates.collect { [id: it?.id?.toString(), name: it?.name, deviceTypes: it?.deviceTypes] }
             def out = [success: true, listOptions: true, oldDeviceId: oldId, options: options, optionCount: options.size(),
-                    note: options ? "Pick an option's id as new_device_id, then call again with confirm=true to replace." : "No compatible replacement devices found within current MCP device access."]
+                    note: options ? "Pick an option's id as newDeviceId, then call again with confirm=true to replace." : "No compatible replacement devices found within current MCP device access."]
             if (newId) out.compatible = options.any { it.id == newId }
             return out
         } catch (Exception e) {
             mcpLogError("device-replace", "getReplacementOptions for ${oldId} failed", e)
             return [success: false, error: "Could not read replacement options: ${e.message}",
-                    note: "Verify old_device_id (from hub_list_devices) and Hub Security credentials."]
+                    note: "Verify oldDeviceId (from hub_list_devices) and Hub Security credentials."]
         }
     }
     requireDestructiveConfirm(args.confirm)
@@ -13728,7 +13796,7 @@ def toolCallDeviceReplace(args) {
         }
         def errText = (parsed instanceof Map) ? (parsed.message ?: parsed.error) : null
         return [success: false, error: errText ?: "/device/replace did not report success", response: raw?.take(300),
-                note: "Nothing was replaced. The hub answers \"Incompatible devices\" when the two share no device type, which list_options already checks (with new_device_id it reports compatible); \"Failed to replace device\" is its answer when its own swap of the two devices failed, with no reason given. Its Replace is built for newly paired hardware taking over an existing device."]
+                note: "Nothing was replaced. The hub answers \"Incompatible devices\" when the two share no device type, which listOptions already checks (with newDeviceId it reports compatible); \"Failed to replace device\" is its answer when its own swap of the two devices failed, with no reason given. Its Replace is built for newly paired hardware taking over an existing device."]
     } catch (Exception e) {
         mcpLogError("device-replace", "replace ${oldId} -> ${newId} failed", e)
         return [success: false, error: "Device replace failed: ${e.message}",
@@ -13953,17 +14021,17 @@ PRE-FLIGHT: 1) Backup <24h 2) hub_get_device to verify 3) Warn user 4) Z-Wave/Zi
         ],
         [
             name: "hub_call_device_swap",
-            description: """⚠️ DESTRUCTIVE: Swap a device — apps and rules using from_device_id run on to_device_id's hardware afterwards. Running it again swaps them back.[[FLAT_TRIM]] The hub exchanges the two devices' identities (name, label, network id, driver, room, current state; event history stays): app references stay on both ids, so from_device_id's apps run on the replacement and to_device_id's apps on the old device.[[/FLAT_TRIM]]
+            description: """⚠️ DESTRUCTIVE: Swap a device — apps and rules using fromDeviceId run on toDeviceId's hardware afterwards. Running it again swaps them back.[[FLAT_TRIM]] The hub exchanges the two devices' identities (name, label, network id, driver, room, current state; event history stays): app references stay on both ids, so fromDeviceId's apps run on the replacement and toDeviceId's apps on the old device.[[/FLAT_TRIM]]
 
-Pre-flight (mandatory): 1) hub backup <24h (hub_create_backup); 2) hub_list_device_dependents on both ids — from_device_id's apps move to the new hardware, to_device_id's to the old; 3) confirm with the user.""",
+Pre-flight (mandatory): 1) hub backup <24h (hub_create_backup); 2) hub_list_device_dependents on both ids — fromDeviceId's apps move to the new hardware, toDeviceId's to the old; 3) confirm with the user.""",
             inputSchema: [
                 type: "object",
                 properties: [
-                    from_device_id: [type: "string", description: "Device the apps use today (from hub_list_devices).[[FLAT_TRIM]] Its id keeps every app reference and takes on the replacement's identity.[[/FLAT_TRIM]]"],
-                    to_device_id: [type: "string", description: "Replacement device ID. Must be capability-compatible — on mismatch the error lists the compatible candidates."],
+                    fromDeviceId: [type: "string", description: "Device the apps use today (from hub_list_devices).[[FLAT_TRIM]] Its id keeps every app reference and takes on the replacement's identity.[[/FLAT_TRIM]]"],
+                    toDeviceId: [type: "string", description: "Replacement device ID. Must be capability-compatible — on mismatch the error lists the compatible candidates."],
                     confirm: [type: "boolean", description: "REQUIRED: Must be true. Confirms a hub backup exists (<24h) and the user approved the swap."]
                 ],
-                required: ["from_device_id", "to_device_id", "confirm"]
+                required: ["fromDeviceId", "toDeviceId", "confirm"]
             ]
         ],
         [
@@ -13971,30 +14039,30 @@ Pre-flight (mandatory): 1) hub backup <24h (hub_create_backup); 2) hub_list_devi
             description: """⚠️ DESTRUCTIVE: Replace a device's hardware, KEEPING its id + all app/rule references.
 
 [[FLAT_TRIM]]
-Two-step: list_options=true to list candidates (with new_device_id it also reports compatible), then apply with confirm=true. Built for newly paired hardware taking over an existing device.
+Two-step: listOptions=true to list candidates (with newDeviceId it also reports compatible), then apply with confirm=true. Built for newly paired hardware taking over an existing device.
 [[/FLAT_TRIM]]
 Pre-flight: backup <24h (hub_create_backup) + user OK.""",
             inputSchema: [
                 type: "object",
                 properties: [
-                    old_device_id: [type: "string", description: "Device to replace; its id is preserved."],
-                    new_device_id: [type: "string", description: "Compatible replacement device."],
-                    list_options: [type: "boolean", description: "Read-only: list compatible replacement candidates (no confirm)."],
-                    confirm: [type: "boolean", description: "REQUIRED to apply (omit for list_options): confirms backup <24h + user approval."]
+                    oldDeviceId: [type: "string", description: "Device to replace; its id is preserved."],
+                    newDeviceId: [type: "string", description: "Compatible replacement device."],
+                    listOptions: [type: "boolean", description: "Read-only: list compatible replacement candidates (no confirm)."],
+                    confirm: [type: "boolean", description: "REQUIRED to apply (omit for listOptions): confirms backup <24h + user approval."]
                 ],
-                required: ["old_device_id"]
+                required: ["oldDeviceId"]
             ]
         ],
         [
             name: "hub_create_device",
-            description: """Create a device from a driver TYPE id. Requires Write master + confirm.[[FLAT_TRIM]] For LAN/integration/software drivers, NOT radio pairing (Z-Wave/Zigbee/Matter); for virtual devices use hub_manage_virtual_device. Or LINK a peer hub's shared device over Hub Mesh: pass mesh_source_hub_id + mesh_source_device_id from hub_get_hub_mesh availableLinkedDevices[] instead of deviceTypeId; see hub_get_tool_guide(section='update_device').[[/FLAT_TRIM]]""",
+            description: """Create a device from a driver TYPE id. Requires Write master + confirm.[[FLAT_TRIM]] For LAN/integration/software drivers, NOT radio pairing (Z-Wave/Zigbee/Matter); for virtual devices use hub_manage_virtual_device. Or LINK a peer hub's shared device over Hub Mesh: pass meshSourceHubId + meshSourceDeviceId from hub_get_hub_mesh availableLinkedDevices[] instead of deviceTypeId; see hub_get_tool_guide(section='update_device').[[/FLAT_TRIM]]""",
             inputSchema: [
                 type: "object",
                 properties: [
                     deviceTypeId: [type: "string", description: "Driver-type id to instantiate (the 'id' from hub_list_drivers(include='all')).[[FLAT_TRIM]] Omit when linking a Hub Mesh device.[[/FLAT_TRIM]]"],
                     label: [type: "string", description: "Optional display label for the new device.[[FLAT_TRIM]] Driver-based create only.[[/FLAT_TRIM]]"],
-                    mesh_source_hub_id: [type: "string", description: "Hub Mesh: peer hubId.[[FLAT_TRIM]] From hub_get_hub_mesh availableLinkedDevices[]; send with mesh_source_device_id, omit deviceTypeId.[[/FLAT_TRIM]]"],
-                    mesh_source_device_id: [type: "string", description: "Hub Mesh: peer device id.[[FLAT_TRIM]] From the same availableLinkedDevices[] row.[[/FLAT_TRIM]]"],
+                    meshSourceHubId: [type: "string", description: "Hub Mesh: peer hubId.[[FLAT_TRIM]] From hub_get_hub_mesh availableLinkedDevices[]; send with meshSourceDeviceId, omit deviceTypeId.[[/FLAT_TRIM]]"],
+                    meshSourceDeviceId: [type: "string", description: "Hub Mesh: peer device id.[[FLAT_TRIM]] From the same availableLinkedDevices[] row.[[/FLAT_TRIM]]"],
                     confirm: [type: "boolean", description: "REQUIRED: must be true to create the device."]
                 ],
                 required: ["confirm"]
@@ -14660,8 +14728,8 @@ private Map _createLinkedMeshVariable(String meshHubId, String meshName) {
                 note: "This is usually transient: Hub Mesh takes time to re-establish a peer connection after that peer " +
                       "reboots or updates, and a link briefly no-ops during that window before clearing itself. Wait a bit " +
                       "and retry. Check the peer in hub_get_hub_mesh peers[] (offline=false, warning=null). If it persists, " +
-                      "confirm this hub holds the peer's mesh token: get it from the peer's OWN hub_get_hub_mesh(include_token=true) " +
-                      "and store it with hub_update_hub_mesh(peer_hub_id, peer_token)."]
+                      "confirm this hub holds the peer's mesh token: get it from the peer's OWN hub_get_hub_mesh(includeToken=true) " +
+                      "and store it with hub_update_hub_mesh(peerHubId, peerToken)."]
     }
     if (linked == null && linkThrew != null) {
         return [success: false, isError: true,
@@ -14670,8 +14738,8 @@ private Map _createLinkedMeshVariable(String meshHubId, String meshName) {
                       "hub_get_hub_mesh before retrying. If it did not take, this is usually transient: Hub Mesh takes " +
                       "time to re-establish a peer connection after that peer reboots or updates. If it persists, confirm " +
                       "the peer in hub_get_hub_mesh peers[] (offline=false, warning=null) and that this hub holds its mesh " +
-                      "token (store it with hub_update_hub_mesh(peer_hub_id, peer_token), read from the peer's OWN " +
-                      "hub_get_hub_mesh(include_token=true))."]
+                      "token (store it with hub_update_hub_mesh(peerHubId, peerToken), read from the peer's OWN " +
+                      "hub_get_hub_mesh(includeToken=true))."]
     }
     def warnings = []
     if (linked == null) {
@@ -14804,7 +14872,7 @@ private Map _createOneVariable(String name, String type, value) {
     def expectedType = [Number: "integer", Decimal: "bigdecimal", String: "string", Boolean: "boolean", DateTime: "datetime"][type]
     Map dt = (expectedType == "datetime") ? _dateTimeInput(name, value) : null
     def typed = (dt != null) ? dt.stored : _hubVariableValueFor(name, expectedType, value)
-    def body = [name: name, type: expectedType, value: (typed instanceof BigDecimal) ? typed.toPlainString() : typed.toString()]
+    def body = [name: name, type: expectedType, value: (typed instanceof BigDecimal && typed.scale() >= 0) ? typed.toPlainString() : typed.toString()]
     if (dt != null) {
         body.mode = dt.kind
         if (dt.date != null) body.date = dt.date
@@ -15125,13 +15193,17 @@ private _hubVariableValueFor(String name, String type, value, current = null) {
     String text = value?.toString()?.trim()
     switch (type) {
         case "integer":
-            try {
-                if (text ==~ /[+-]?\d+/) return new BigDecimal(text).longValueExact()
-                if (value instanceof Number) return new BigDecimal(value.toString()).longValueExact()
-            } catch (ArithmeticException ignored) { }
+            try { if (text) return new BigDecimal(text).longValueExact() }
+            catch (ArithmeticException ignored) { }
+            catch (NumberFormatException ignored) { }
             throw new IllegalArgumentException("Hub variable '${name}' is a Number (integer): value must be a whole number in the Java Long range (-9223372036854775808..9223372036854775807) such as 42, got: ${value}")
         case "bigdecimal":
-            try { if (text) return new BigDecimal(text) } catch (NumberFormatException ignored) { }
+            try {
+                if (text) {
+                    BigDecimal decimal = new BigDecimal(text)
+                    return (decimal.scale() < 0 && decimal.scale() >= -1024) ? decimal.setScale(0) : decimal
+                }
+            } catch (NumberFormatException ignored) { }
             throw new IllegalArgumentException("Hub variable '${name}' is a Decimal (bigdecimal): value must be a number such as 1.5, got: ${value}")
         case "boolean":
             if (text?.equalsIgnoreCase("true")) return true
@@ -15268,6 +15340,11 @@ def toolDeleteHubVariable(args) {
         try { stillThere = getGlobalVar(varName) }
         catch (Exception e) { return _hubVarsNativeFailure("hub_delete_variable", "could not verify whether '${varName}' was deleted: ${e.message}") }
         if (stillThere != null) return _hubVarsNativeFailure("hub_delete_variable", "the hub accepted the delete, but '${varName}' still exists in getGlobalVar.")
+        boolean ruleEngineCopyDeleted = false
+        if (isRuleVar) {
+            state.ruleVariables = state.ruleVariables.findAll { k, v -> k != varName }
+            ruleEngineCopyDeleted = true
+        }
         def prevStr = previousValue?.toString()
         def auditValue = prevStr == null ? "null" : (prevStr.length() > 80 ? "${prevStr.take(80)} [truncated, original length: ${prevStr.length()}]" : prevStr)
         def connectorNote = hadConnector ? " (connector deviceId=${hubVar.deviceId} also deleted)" : ""
@@ -15287,7 +15364,7 @@ def toolDeleteHubVariable(args) {
         String registryState = platformInUse == null ? "unreadable${registryError ? ": ${registryError}" : ''}" :
             _hubVarsConsumerText(registryApps)
         def registryNote = (platformInUse != false && !unlinked) ? " (forced; hub in-use registry: ${registryState})" : ""
-        mcpLog("warn", "developer-mode", "hub_delete_variable: removed hub var '${varName}' (type=${previousType}, previous value: ${auditValue})${connectorNote}${registryNote}${consumerNote}${meshNote}")
+        mcpLog("warn", "developer-mode", "hub_delete_variable: removed hub var '${varName}' (type=${previousType}, previous value: ${auditValue})${connectorNote}${registryNote}${consumerNote}${meshNote}${ruleEngineCopyDeleted ? ' (same-name rule-engine variable also deleted)' : ''}")
         return [
             success: true,
             name: varName,
@@ -15297,6 +15374,7 @@ def toolDeleteHubVariable(args) {
             type: previousType,
             previousValue: previousValue,
             connectorDeleted: hadConnector,
+            ruleEngineCopyDeleted: ruleEngineCopyDeleted,
             brokenConsumers: consumers ?: null,
             platformInUse: platformInUse,
             platformInUseError: registryError,
@@ -15338,7 +15416,7 @@ def _getAllToolDefinitions_partVariables() {
         ],
         [
             name: "hub_get_variable",
-            description: "Get one variable's current value by name; includeDependents=true also lists the apps referencing a hub variable. For when it changed and its earlier values, use hub_get_logs(mode='locationEvents', pattern='^variable:<name>\$').[[FLAT_TRIM]] Searches the hub-variable namespace first, then falls back to rule-engine variables; use hub_list_variables to enumerate. includeDependents reads the hub's Hub Variables page, returning appsUsing as {id, label} (including apps that use the connector device, also listed in connectorAppsUsing), coverageNote, and the connector/Hub Mesh details connectorType/connectorLabel, meshShared and linked/sourceHubName — apps that never register their use (e.g. webCoRE) are not covered, and a failed registry read is reported via dependentsError without failing the call. See hub_get_tool_guide(section='variables').[[/FLAT_TRIM]]",
+            description: "Get one variable's current value by name; includeDependents=true also lists the apps referencing a hub variable. For when it changed and its earlier values, use hub_get_logs(mode='locationEvents', pattern='^variable:\\Q<name>\\E\$').[[FLAT_TRIM]] Searches the hub-variable namespace first, then falls back to rule-engine variables; use hub_list_variables to enumerate. includeDependents reads the hub's Hub Variables page, returning appsUsing as {id, label} (including apps that use the connector device, also listed in connectorAppsUsing), coverageNote, and the connector/Hub Mesh details connectorType/connectorLabel, meshShared and linked/sourceHubName — apps that never register their use (e.g. webCoRE) are not covered, and a failed registry read is reported via dependentsError without failing the call. See hub_get_tool_guide(section='variables').[[/FLAT_TRIM]]",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -15355,7 +15433,7 @@ def _getAllToolDefinitions_partVariables() {
                 type: "object",
                 properties: [
                     name: [type: "string", description: "Variable name"],
-                    value: [type: "string", description: "Variable value (string, number, or boolean as string).[[FLAT_TRIM]] Optional when meshShared is given.[[/FLAT_TRIM]]"],
+                    value: [description: "New value: text, a number, true/false, or a DateTime value.[[FLAT_TRIM]] A DateTime takes text such as 2026-02-04T14:00 or a {date, time} map. Optional when meshShared is given.[[/FLAT_TRIM]]"],
                     increment: [type: "number", description: "[[FLAT_TRIM]]Add this amount atomically to a Number/Decimal hub variable (instead of value; send alone).[[/FLAT_TRIM]]"],
                     meshShared: [type: "boolean", description: "Hub Mesh: share/unshare this hub variable.[[FLAT_TRIM]] true shares into the mesh, false unshares; hub variables only; may accompany value or stand alone.[[/FLAT_TRIM]]"]
                 ],
@@ -15389,7 +15467,7 @@ def _getAllToolDefinitions_partVariables() {
         ],
         [
             name: "hub_delete_variable",
-            description: "Permanently delete a variable (DESTRUCTIVE — no undo). Auto-detects whether the target is a hub variable (also deletes its connector device when one exists) or a rule_engine variable. Gated on the Write master + confirm=true + a recent backup.[[FLAT_TRIM]]\n\n**Reference safety:** for a hub variable the tool first reads the hub's own in-use registry (what Settings > Hub Variables shows in orange, covering Rule Machine and other registering apps) and refuses when it is in use or when the registry cannot be read. It also scans this server's child rules for the name, quoted or as a %name% substitution. Apps that never register use, such as webCoRE pistons, are not covered (see `coverageNote`). To proceed anyway, pass `force=true` after acknowledging the breakage; `brokenConsumers` then lists the affected child rules.\n\nIf the transport drops, verify whether the variable still exists before retrying.[[/FLAT_TRIM]]",
+            description: "Permanently delete a variable (DESTRUCTIVE — no undo). Auto-detects whether the target is a hub variable (also deletes its connector device when one exists, and a rule_engine variable of the same name) or a rule_engine variable. Gated on the Write master + confirm=true + a recent backup.[[FLAT_TRIM]]\n\n**Reference safety:** for a hub variable the tool first reads the hub's own in-use registry (what Settings > Hub Variables shows in orange, covering Rule Machine and other registering apps) and refuses when it is in use or when the registry cannot be read. It also scans this server's child rules for the name, quoted or as a %name% substitution. Apps that never register use, such as webCoRE pistons, are not covered (see `coverageNote`). To proceed anyway, pass `force=true` after acknowledging the breakage; `brokenConsumers` then lists the affected child rules.\n\nIf the transport drops, verify whether the variable still exists before retrying.[[/FLAT_TRIM]]",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -15734,9 +15812,9 @@ private String findRuleAppRedirect(ruleId, String verb) {
         } else if (verb == "test") {
             if (isRmRule) {
                 return "Rule ${idStr} is a Hubitat built-in ${appTypeName} app. " +
-                    "Use `hub_read_apps_code -> hub_get_app_config(appId=${idStr})` for read-only inspection. " +
-                    "`hub_test_custom_rule` only handles MCP's own rule engine, not Hubitat built-in apps. " +
-                    "Use `hub_manage_native_rules_and_apps -> hub_call_rule(ruleId=${idStr})` to trigger it " +
+                    "Use `hub_read_rules -> hub_get_rule(ruleId=${idStr})` for read-only inspection. " +
+                    "`hub_test_custom_rule` only handles MCP's own rule engine, not Hubitat built-in apps, and Rule Machine has no dry run: " +
+                    "`hub_call_rule(ruleId=${idStr}, action='actions')` runs the rule's actions at once, without its triggers or Required Expression " +
                     "(requires the Write master)."
             } else {
                 return "Rule ${idStr} is a Hubitat built-in ${appTypeName} app. " +
@@ -15747,9 +15825,9 @@ private String findRuleAppRedirect(ruleId, String verb) {
             if (verb != "write") {
                 mcpLog("debug", "rules", "findRuleAppRedirect: unrecognized verb '${verb}', defaulting to write-verb message")
             }
-            String editor = isRmRule ? "hub_manage_rule_machine -> hub_set_rule(rule_id=${idStr})" :
+            String editor = isRmRule ? "hub_manage_rule_machine -> hub_set_rule(ruleId=${idStr})" :
                 (appTypeNameLower.contains('visual rule') ? "hub_manage_rule_machine -> hub_set_visual_rule(appId=${idStr})" :
-                    "hub_manage_native_rules_and_apps -> hub_set_native_app(operation='update', app_id=${idStr})")
+                    "hub_manage_native_rules_and_apps -> hub_set_native_app(operation='update', appId=${idStr})")
             return "Rule ${idStr} is a Hubitat built-in ${appTypeName} app. " +
                 "Use `hub_read_apps_code -> hub_get_app_config(appId=${idStr})` for read-only inspection. " +
                 "`hub_update_custom_rule` only handles MCP's own rule engine, not Hubitat built-in apps. " +
@@ -16266,10 +16344,10 @@ def _projectAppType(Map t, boolean builtIn, Map enrich) {
     }
     return out
 }
-private List _nameFiltered(List rows, filter) {
+private List _nameFiltered(List rows, filter, boolean matchType = false) {
     String f = filter?.toString()?.trim()?.toLowerCase()
     if (!f) return rows
-    return rows.findAll { it instanceof Map && (stripAppConfigHtml(it.name) ?: "").toLowerCase().contains(f) }
+    return rows.findAll { row -> row instanceof Map && (matchType ? [row.name, row.type] : [row.name]).any { (stripAppConfigHtml(it) ?: "").toLowerCase().contains(f) } }
 }
 def toolListHubDrivers(args) {
     def cursor = args?.cursor
@@ -16463,10 +16541,7 @@ def toolGetItemSource(String type, String idParam, args) {
 }
 String stripAppConfigHtml(value) {
     if (value == null) return null
-    def s = value.toString()
-    if (s.contains("<")) {
-        s = s.replaceAll(/<\/?[A-Za-z!][^>]*>/, "").replaceAll(/[^{}]*\{[^{}]*[;:][^{}]*\}/, "")
-    }
+    def s = stripHtmlTags(value.toString())
     if (s.contains("&")) {
         s = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
              .replace("&#39;", "'").replace("&apos;", "'").replace("&nbsp;", " ")
@@ -16495,9 +16570,6 @@ private stripOptionsHtml(options) {
     }
     return options
 }
-private boolean _rmIsRuleAppType(String name) {
-    return name != null && name ==~ /(Button )?Rule-\d.*/
-}
 private Map _appConfigNotFound(Exception e, String path, String appIdStr) {
     Integer st = null
     try { st = e.response?.status as Integer } catch (Exception ignored) { st = null }
@@ -16509,230 +16581,372 @@ private String _appConfigNote(String step) {
     return "${step}; see hub_get_tool_guide(section='builtin_app_tools_apps').".toString()
 }
 def toolGetAppConfig(args) {
-    if (args?.appId == null || args.appId.toString().trim() == "") {
-        throw new IllegalArgumentException("appId is required")
-    }
-    def appIdStr = args.appId.toString().trim()
-    if (!appIdStr.isInteger()) {
-        throw new IllegalArgumentException("appId must be numeric: ${appIdStr}")
-    }
-    def pageName = args?.pageName?.toString()?.trim()
-    if (pageName && !pageName.matches(/[A-Za-z0-9_]+/)) {
-        throw new IllegalArgumentException("pageName must be alphanumeric/underscore only: ${pageName}")
-    }
-    boolean includeSettings = args?.includeSettings == true
-    if (args?.summary == true) {
-        def summaryPath = "/installedapp/json/${appIdStr}"
-        mcpLog("info", "hub-admin", "hub_get_app_config appId=${appIdStr} summary mode")
-        def summaryText
+    return { wrapped ->
+        if (args?.appId == null || args.appId.toString().trim() == "") {
+            throw new IllegalArgumentException("appId is required")
+        }
+        def appIdStr = args.appId.toString().trim()
+        if (!appIdStr.isInteger()) {
+            throw new IllegalArgumentException("appId must be numeric: ${appIdStr}")
+        }
+        def pageName = args?.pageName?.toString()?.trim()
+        if (pageName && !pageName.matches(/[A-Za-z0-9_]+/)) {
+            throw new IllegalArgumentException("pageName must be alphanumeric/underscore only: ${pageName}")
+        }
+        boolean includeSettings = args?.includeSettings == true
+        boolean includeStatus = args?.includeStatus == true
+        if (args?.summary == true) {
+            def summaryPath = "/installedapp/json/${appIdStr}"
+            mcpLog("info", "hub-admin", "hub_get_app_config appId=${appIdStr} summary mode")
+            def summaryText
+            try {
+                summaryText = hubInternalGet(summaryPath, null, 30)
+            } catch (Exception e) {
+                Map gone = _appConfigNotFound(e, summaryPath, appIdStr)
+                if (gone) return gone
+                mcpLogError("hub-admin", "hub_get_app_config summary fetch failed", e)
+                return [success: false, error: "Failed to fetch app summary [${e.class.simpleName}]: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the hub answers with hub_get_info'), appId: appIdStr as Integer]
+            }
+            if (!summaryText) {
+                return [success: false, error: "Empty response from ${summaryPath}.", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer]
+            }
+            def summaryParsed
+            try {
+                summaryParsed = new groovy.json.JsonSlurper().parseText(summaryText)
+            } catch (Exception e) {
+                mcpLogError("hub-admin", "hub_get_app_config summary JSON parse failed", e)
+                return [success: false, error: "Failed to parse app summary JSON: ${e.message}", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer]
+            }
+            if (!(summaryParsed instanceof Map)) {
+                return [success: false, error: "Unexpected response shape: the app summary is not a JSON object.", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer, fingerprint: "top-level not a Map"]
+            }
+            def summaryResult = [:]
+            summaryResult.putAll(summaryParsed)
+            try { summaryResult.namespace = getAppByAppId(appIdStr as Long)?.appType?.namespace?.toString() }
+            catch (Exception lookup) { mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: type namespace unreadable: ${lookup.message}") }
+            summaryResult.success = true
+            summaryResult.endpoint = summaryPath
+            if (includeStatus) _appConfigAttachStatus(summaryResult, appIdStr as Integer)
+            return summaryResult
+        }
+        def path = "/installedapp/configure/json/${appIdStr}"
+        if (pageName) path += "/${pageName}"
+        mcpLog("info", "hub-admin", "hub_get_app_config appId=${appIdStr} page=${pageName ?: 'main'} includeSettings=${includeSettings}")
+        def responseText
         try {
-            summaryText = hubInternalGet(summaryPath, null, 30)
+            responseText = hubInternalGet(path, null, 30)
         } catch (Exception e) {
-            Map gone = _appConfigNotFound(e, summaryPath, appIdStr)
+            Map gone = _appConfigNotFound(e, path, appIdStr)
             if (gone) return gone
-            mcpLogError("hub-admin", "hub_get_app_config summary fetch failed", e)
-            return [success: false, error: "Failed to fetch app summary [${e.class.simpleName}]: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the hub answers with hub_get_info'), appId: appIdStr as Integer]
+            mcpLogError("hub-admin", "hub_get_app_config fetch failed", e)
+            return [success: false, error: "Failed to fetch app config [${e.class.simpleName}]: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the hub answers with hub_get_info'), appId: appIdStr as Integer]
         }
-        if (!summaryText) {
-            return [success: false, error: "Empty response from ${summaryPath}.", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer]
+        if (!responseText) {
+            return [success: false, error: "Empty response from ${path}.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer]
         }
-        def summaryParsed
+        def parsed
         try {
-            summaryParsed = new groovy.json.JsonSlurper().parseText(summaryText)
+            parsed = new groovy.json.JsonSlurper().parseText(responseText)
         } catch (Exception e) {
-            mcpLogError("hub-admin", "hub_get_app_config summary JSON parse failed", e)
-            return [success: false, error: "Failed to parse app summary JSON: ${e.message}", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer]
+            mcpLogError("hub-admin", "hub_get_app_config JSON parse failed", e)
+            return [success: false, error: "Failed to parse app config JSON: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer]
         }
-        if (!(summaryParsed instanceof Map)) {
-            return [success: false, error: "Unexpected response shape: the app summary is not a JSON object.", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer, fingerprint: "top-level not a Map"]
+        if (!(parsed instanceof Map)) {
+            return [success: false, error: "Unexpected response shape: the page is not a JSON object.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer, fingerprint: "top-level not a Map"]
         }
-        def summaryResult = [:]
-        summaryResult.putAll(summaryParsed)
-        try { summaryResult.namespace = getAppByAppId(appIdStr as Long)?.appType?.namespace?.toString() }
-        catch (Exception lookup) { mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: type namespace unreadable: ${lookup.message}") }
-        summaryResult.success = true
-        summaryResult.endpoint = summaryPath
-        return summaryResult
-    }
-    def path = "/installedapp/configure/json/${appIdStr}"
-    if (pageName) path += "/${pageName}"
-    mcpLog("info", "hub-admin", "hub_get_app_config appId=${appIdStr} page=${pageName ?: 'main'} includeSettings=${includeSettings}")
-    def responseText
-    try {
-        responseText = hubInternalGet(path, null, 30)
-    } catch (Exception e) {
-        Map gone = _appConfigNotFound(e, path, appIdStr)
-        if (gone) return gone
-        mcpLogError("hub-admin", "hub_get_app_config fetch failed", e)
-        return [success: false, error: "Failed to fetch app config [${e.class.simpleName}]: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the hub answers with hub_get_info'), appId: appIdStr as Integer]
-    }
-    if (!responseText) {
-        return [success: false, error: "Empty response from ${path}.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer]
-    }
-    def parsed
-    try {
-        parsed = new groovy.json.JsonSlurper().parseText(responseText)
-    } catch (Exception e) {
-        mcpLogError("hub-admin", "hub_get_app_config JSON parse failed", e)
-        return [success: false, error: "Failed to parse app config JSON: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer]
-    }
-    if (!(parsed instanceof Map)) {
-        return [success: false, error: "Unexpected response shape: the page is not a JSON object.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer, fingerprint: "top-level not a Map"]
-    }
-    if (!(parsed.app instanceof Map)) {
-        return [success: false, error: "Unexpected response shape: the page names no app.", note: _appConfigNote("Check the id with hub_list_apps(scope='instances')"), appId: appIdStr as Integer, fingerprint: "missing app"]
-    }
-    if (!(parsed.configPage instanceof Map)) {
-        return [success: false, error: "Unexpected response shape: the page has no configPage.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer, fingerprint: "missing configPage"]
-    }
-    if (!(parsed.configPage.sections instanceof List)) {
-        return [success: false, error: "This page has no sections to read.", note: _appConfigNote("Read the app's default page (omit pageName) and read another page from its page.hrefs"), appId: appIdStr as Integer, fingerprint: "sections not a list"] +
-            (parsed.configPage.error ? [configPageError: parsed.configPage.error] : [:])
-    }
-    def appTypeRaw = parsed.app.appType
-    def appObj = [
-        id: parsed.app.id,
-        label: stripAppConfigHtml(parsed.app.trueLabel ?: parsed.app.label),
-        name: parsed.app.name,
-        appType: appTypeRaw instanceof Map ? [namespace: appTypeRaw.namespace, name: appTypeRaw.name, system: appTypeRaw.system == true, menu: appTypeRaw.menu] : null,
-        disabled: parsed.app.disabled == true,
-        parentAppId: parsed.app.parentAppId,
-        installed: parsed.app.installed == true
-    ]
-    boolean isRmRule = _rmIsRuleAppType((appTypeRaw instanceof Map ? appTypeRaw.name : null)?.toString()) ||
-        _rmIsRuleAppType(parsed.app.name?.toString())
-    boolean rmHasDisabled = isRmRule
-    if (isRmRule && [appTypeRaw instanceof Map ? appTypeRaw.name : null, parsed.app.name].any { it?.toString() in ['Rule-5.1', 'Button Rule-5.1'] }) {
+        if (!(parsed.app instanceof Map)) {
+            return [success: false, error: "Unexpected response shape: the page names no app.", note: _appConfigNote("Check the id with hub_list_apps(scope='instances')"), appId: appIdStr as Integer, fingerprint: "missing app"]
+        }
+        if (!(parsed.configPage instanceof Map)) {
+            return [success: false, error: "Unexpected response shape: the page has no configPage.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer, fingerprint: "missing configPage"]
+        }
+        if (!(parsed.configPage.sections instanceof List)) {
+            return [success: false, error: "This page has no sections to read.", note: _appConfigNote("Read the app's default page (omit pageName) and read another page from its page.hrefs"), appId: appIdStr as Integer, fingerprint: "sections not a list"] +
+                (parsed.configPage.error ? _appConfigErrorMasked(appIdStr as Integer, parsed.configPage.error, parsed.settings instanceof Map ? parsed.settings : [:], [:],
+                    [:], _rmIsEditableRuleType(parsed.app.appType instanceof Map ? parsed.app.appType.namespace : null, parsed.app.appType instanceof Map ? parsed.app.appType.name : null)) : [:])
+        }
+        def appTypeRaw = parsed.app.appType
+        def appObj = [
+            id: parsed.app.id,
+            label: stripAppConfigHtml(parsed.app.trueLabel ?: parsed.app.label),
+            name: parsed.app.name,
+            appType: appTypeRaw instanceof Map ? [namespace: appTypeRaw.namespace, name: appTypeRaw.name, system: appTypeRaw.system == true, menu: appTypeRaw.menu] : null,
+            disabled: parsed.app.disabled == true,
+            parentAppId: parsed.app.parentAppId,
+            installed: parsed.app.installed == true
+        ]
+        def appTypeNamespace = appTypeRaw instanceof Map ? appTypeRaw.namespace : null
+        List typeNames = [appTypeRaw instanceof Map ? appTypeRaw.name : null, parsed.app.name]
+        boolean isRmRule = typeNames.any { _rmIsRuleAppType(appTypeNamespace, it) }
+        boolean rmHasDisabled = isRmRule
+        if (isRmRule && typeNames.any { _rmIsEditableRuleType(appTypeNamespace, it) }) {
+            try {
+                Map rmState = _nrState(appIdStr as Long)
+                rmHasDisabled = [rmState.disabledActions, rmState.disabledTriggers].any { it instanceof Collection && !it.isEmpty() }
+            } catch (Exception unreadable) {
+                mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: rule state unreadable (${unreadable.class.simpleName}: ${unreadable.message}); disabled rows read from the page")
+            }
+        }
+        Map formFields = null
+        Map form = null
+        String formError = null
         try {
-            Map rmState = _nrState(appIdStr as Long)
-            rmHasDisabled = [rmState.disabledActions, rmState.disabledTriggers].any { it instanceof Collection && !it.isEmpty() }
-        } catch (Exception unreadable) {
-            mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: rule state unreadable (${unreadable.class.simpleName}: ${unreadable.message}); disabled rows read from the page")
+            form = _nfPublic(_nfContext(appIdStr as Long, parsed as Map), [])
+            formFields = form.get('fields').collectEntries { [(it.name): it] }
+        } catch (IllegalStateException unmodelled) {
+            mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: page form unreadable: ${unmodelled.message}")
+            formError = unmodelled.message
+        } catch (Exception unexpected) {
+            mcpLogError("hub-admin", "hub_get_app_config app ${appIdStr}: page form read failed", unexpected)
+            formError = "${unexpected.class.simpleName}: ${unexpected.message}".toString()
         }
-    }
-    Map formFields = null
-    Map form = null
-    String formError = null
-    try {
-        form = _nfPublic(_nfContext(appIdStr as Long, parsed as Map), [])
-        formFields = form.get('fields').collectEntries { [(it.name): it] }
-    } catch (IllegalStateException unmodelled) {
-        mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: page form unreadable: ${unmodelled.message}")
-        formError = unmodelled.message
-    } catch (Exception unexpected) {
-        mcpLogError("hub-admin", "hub_get_app_config app ${appIdStr}: page form read failed", unexpected)
-        formError = "${unexpected.class.simpleName}: ${unexpected.message}".toString()
-    }
-    def passwordInputNames = [] as Set
-    def sections = []
-    def pageHrefs = []
-    for (s in parsed.configPage.sections) {
-        if (!(s instanceof Map)) continue
-        def section = [title: stripAppConfigHtml(s.title), inputs: []]
-        def paragraphs = []
-        def components = []
-        List elements = (s.body instanceof List ? s.body : []) + (s.input instanceof List ? s.input.findAll { it instanceof Map && (it.element ?: 'input') == 'input' } : [])
-        Set seen = [] as Set
-        for (b in elements) {
-            if (!(b instanceof Map)) continue
-            String element = b.element?.toString() ?: 'input'
-            if (element == 'input' && b.name && b.type != 'button') {
-                if (!seen.add(b.name.toString())) continue
-                if (b.type == 'password') passwordInputNames << b.name.toString()
-                section.inputs << _appConfigInput(b, formFields?.get(b.name.toString()), parsed.settings)
-            } else if (element in ['label', 'mode']) {
-                Map appField = formFields?.get(element == 'mode' ? 'mode[mode]' : 'label')
-                if (appField) section.inputs << appField
-            } else if (element == 'component' && b.name) {
-                components << [name: b.name, title: stripAppConfigHtml(b.title), description: stripAppConfigHtml(b.description)].findAll { k, v -> v }
-            } else if (element == 'href' && (b.page || b.url)) {
-                Map link = b.url ? [url: b.url.toString()] : [page: b.page.toString()]
-                link.title = _uiPlainTitle(b.title)
-                def description = _appConfigShownText(b.description)
-                if (description) link.description = description
-                List disabled = rmHasDisabled ? _appConfigDisabledRows(b.description) : []
-                if (disabled) link.disabled = disabled
-                pageHrefs << link
-            } else if (element == 'paragraph') {
-                def rawHtml = (b.description ?: b.title)?.toString()
-                def text = _appConfigShownText(rawHtml)
-                if (!text) continue
-                List disabled = rmHasDisabled ? _appConfigDisabledRows(rawHtml) : []
-                paragraphs << (disabled ? [text: text, disabled: disabled] : text)
-            }
-        }
-        if (paragraphs) section.paragraphs = paragraphs
-        if (components) section.components = components
-        sections << section
-    }
-    def children = (parsed.childApps instanceof List ? parsed.childApps : []).findAll { it instanceof Map }.collect { c ->
-        [id: c.id, label: stripAppConfigHtml(c.label ?: c.name), name: c.name]
-    }
-    def childDevices = (parsed.childDevices instanceof List ? parsed.childDevices : []).findAll { it instanceof Map }.collect { d ->
-        [id: d.id, name: stripAppConfigHtml(d.label ?: d.name)]
-    }
-    Map modeNames = parsed.modeMap instanceof Map ? parsed.modeMap : [:]
-    appObj.restrictedModes = _nfAppValue(parsed as Map, true).collect { id -> [value: id, label: modeNames.get(id)?.toString()] }
-    def result = [
-        success: true,
-        app: appObj,
-        page: [
-            name: parsed.configPage.name,
-            title: stripAppConfigHtml(parsed.configPage.title),
-            install: parsed.configPage.install == true,
-            refreshInterval: parsed.configPage.refreshInterval,
-            sections: sections
-        ],
-        childApps: children,
-        childDevices: childDevices,
-        endpoint: path
-    ]
-    if (parsed.configPage.error) result.configPageError = parsed.configPage.error
-    if (pageHrefs) result.page.hrefs = pageHrefs
-    if (pageName && parsed.configPage.name != null && parsed.configPage.name.toString() != pageName) {
-        String formTool = isRmRule ? "hub_set_rule" : "hub_set_native_app"
-        result.pageNote = "The hub rendered '${parsed.configPage.name}' instead of '${pageName}'; this app reaches that page only through its own link: open it with ${formTool}(operation:'form') and activate the href.".toString()
-    }
-    if (form != null) {
-        result.controls = form.get('controls')
-        if (form.get('unsupported')) result.unsupported = form.get('unsupported')
-    } else {
-        result.formError = formError
-        result.note = _appConfigNote("Input values and controls are withheld: ${formError}. Read the stored values with includeSettings=true")
-    }
-    int settingsCount = (parsed.settings instanceof Map) ? parsed.settings.size() : 0
-    result.settingsKeyCount = settingsCount
-    if (includeSettings) {
-        def rawSettings = (parsed.settings instanceof Map) ? parsed.settings : [:]
-        if (!rawSettings || !_redactsCredentials()) {
-            result.settings = rawSettings
-        } else {
-            Map settingTypes = _appConfigSettingTypes(appIdStr as Integer)
-            List untyped = settingTypes == null ? [] : rawSettings.findAll { k, v ->
-                String key = k?.toString()
-                !passwordInputNames.contains(key) && !settingTypes.containsKey(key) && !_appConfigEmptyValue(v) && !(v instanceof Boolean) && !_appConfigSecretName(key)
-            }.keySet().collect { it.toString() }
-            if (settingTypes == null) {
-                result.settingsNote = "Raw settings withheld: the app's setting types could not be read from /installedapp/statusJson/${appIdStr}, so password values could not be identified for redaction. Retry; the config page above is unaffected.".toString()
-            } else if (untyped) {
-                mcpLog("warn", "hub-admin", "hub_get_app_config: statusJson for app ${appIdStr} types none of ${untyped}; raw settings withheld")
-                result.settingsNote = "Raw settings withheld: /installedapp/statusJson/${appIdStr} carries no type for ${untyped.take(5).join(', ')}${untyped.size() > 5 ? " and ${untyped.size() - 5} more" : ''}, so a password among them could not be told apart. Retry; the config page above is unaffected.".toString()
-            } else {
-                def redactedPw = _appConfigRedactedMarker()
-                def redacted = [:]
-                rawSettings.each { k, v ->
-                    String key = k?.toString()
-                    String type = passwordInputNames.contains(key) ? "password" : settingTypes.get(key)
-                    redacted.put(k, _appConfigIsSecretSetting(key, type, v) ? redactedPw : v)
+        def passwordInputNames = [] as Set
+        def sections = []
+        def pageHrefs = []
+        for (s in parsed.configPage.sections) {
+            if (!(s instanceof Map)) continue
+            def section = [title: stripAppConfigHtml(s.title), inputs: []]
+            def paragraphs = []
+            def components = []
+            List elements = (s.body instanceof List ? s.body : []) + (s.input instanceof List ? s.input.findAll { it instanceof Map && (it.element ?: 'input') == 'input' } : [])
+            Set seen = [] as Set
+            for (b in elements) {
+                if (!(b instanceof Map)) continue
+                String element = b.element?.toString() ?: 'input'
+                if (element == 'input' && b.name && b.type != 'button') {
+                    if (!seen.add(b.name.toString())) continue
+                    if (b.type == 'password') passwordInputNames << b.name.toString()
+                    section.inputs << _appConfigInput(b, formFields?.get(b.name.toString()), parsed.settings)
+                } else if (element in ['label', 'mode']) {
+                    Map appField = formFields?.get(element == 'mode' ? 'mode[mode]' : 'label')
+                    if (appField) section.inputs << appField
+                } else if (element == 'component' && b.name) {
+                    components << [name: b.name, title: stripAppConfigHtml(b.title), description: stripAppConfigHtml(b.description)].findAll { k, v -> v }
+                } else if (element == 'href' && (b.page || b.url)) {
+                    Map link = b.url ? [url: b.url.toString()] : [page: b.page.toString()]
+                    link.title = _uiPlainTitle(b.title)
+                    def description = _appConfigShownText(b.description)
+                    if (description) link.description = description
+                    List disabled = rmHasDisabled ? _appConfigDisabledRows(b.description) : []
+                    if (disabled) link.disabled = disabled
+                    pageHrefs << link
+                } else if (element == 'paragraph') {
+                    def rawHtml = (b.description ?: b.title)?.toString()
+                    def text = _appConfigShownText(rawHtml)
+                    if (!text) continue
+                    List disabled = rmHasDisabled ? _appConfigDisabledRows(rawHtml) : []
+                    paragraphs << (disabled ? [text: text, disabled: disabled] : text)
                 }
-                result.settings = redacted
-                result.settingsRedactionNote = "Secret values read ${redactedPw}: every setting the hub types as a password, on any page of the app, plus free-text settings whose names look like credentials (password, passwd, pwd, pass, passphrase, passcode, secret, token, API/access/private key, credential, psk, a PIN, or a code named for a lock, user, alarm, keypad, installer or similar). OAuth accessToken settings follow the Hide access tokens setting instead. Empty values are shown as-is. Turn off Hide passwords and credentials in the MCP app's settings to read them.".toString()
             }
+            if (paragraphs) section.paragraphs = paragraphs
+            if (components) section.components = components
+            sections << section
         }
-    } else if (settingsCount > 0) {
-        result.settingsNote = "Raw settings omitted; pass includeSettings=true to include them."
+        def children = (parsed.childApps instanceof List ? parsed.childApps : []).findAll { it instanceof Map }.collect { c ->
+            [id: c.id, label: stripAppConfigHtml(c.label ?: c.name), name: c.name]
+        }
+        def childDevices = (parsed.childDevices instanceof List ? parsed.childDevices : []).findAll { it instanceof Map }.collect { d ->
+            [id: d.id, name: stripAppConfigHtml(d.label ?: d.name)]
+        }
+        Map modeNames = parsed.modeMap instanceof Map ? parsed.modeMap : [:]
+        appObj.restrictedModes = _nfAppValue(parsed as Map, true).collect { id -> [value: id, label: modeNames.get(id)?.toString()] }
+        def result = [
+            success: true,
+            app: appObj,
+            page: [
+                name: parsed.configPage.name,
+                title: stripAppConfigHtml(parsed.configPage.title),
+                install: parsed.configPage.install == true,
+                refreshInterval: parsed.configPage.refreshInterval,
+                sections: sections
+            ],
+            childApps: children,
+            childDevices: childDevices,
+            endpoint: path
+        ]
+        if (parsed.configPage.error) result.configPageError = parsed.configPage.error
+        if (pageHrefs) result.page.hrefs = pageHrefs
+        if (pageName && parsed.configPage.name != null && parsed.configPage.name.toString() != pageName) {
+            String formTool = isRmRule ? "hub_set_rule" : "hub_set_native_app"
+            result.pageNote = "The hub rendered '${parsed.configPage.name}' instead of '${pageName}'; this app reaches that page only through its own link: open it with ${formTool}(operation:'form') and activate the href.".toString()
+        }
+        if (form != null) {
+            result.controls = form.get('controls')
+            if (form.get('unsupported')) result.unsupported = form.get('unsupported')
+        } else {
+            result.formError = formError
+            result.note = _appConfigNote("Input values and controls are withheld: ${formError}. Read the stored values with includeSettings=true")
+        }
+        Map lock = _ruleLockParams(parsed.settings instanceof Map ? parsed.settings : [:])
+        result.page = _ruleSecretsMasked(result.page, lock)
+        if (result.controls != null) result.controls = _ruleSecretsMasked(result.controls, lock)
+        Map fetched = [:]
+        int settingsCount = (parsed.settings instanceof Map) ? parsed.settings.size() : 0
+        result.settingsKeyCount = settingsCount
+        if (includeSettings) {
+            def rawSettings = (parsed.settings instanceof Map) ? parsed.settings : [:]
+            if (!rawSettings || !_redactsCredentials()) {
+                result.settings = rawSettings
+            } else {
+                Map settingTypes = _appConfigSettingTypes(appIdStr as Integer, fetched)
+                List untyped = settingTypes == null ? [] : rawSettings.findAll { k, v ->
+                    String key = k?.toString()
+                    !passwordInputNames.contains(key) && !settingTypes.containsKey(key) && !_appConfigEmptyValue(v) && !(v instanceof Boolean) && !_appConfigSecretName(key)
+                }.keySet().collect { it.toString() }
+                if (settingTypes == null) {
+                    result.settingsNote = "Raw settings withheld: the app's setting types could not be read from /installedapp/statusJson/${appIdStr}, so password values could not be identified for redaction. Retry; the config page above is unaffected.".toString()
+                } else if (untyped) {
+                    mcpLog("warn", "hub-admin", "hub_get_app_config: statusJson for app ${appIdStr} types none of ${untyped}; raw settings withheld")
+                    result.settingsNote = "Raw settings withheld: /installedapp/statusJson/${appIdStr} carries no type for ${untyped.take(5).join(', ')}${untyped.size() > 5 ? " and ${untyped.size() - 5} more" : ''}, so a password among them could not be told apart. Retry; the config page above is unaffected.".toString()
+                } else {
+                    def redactedPw = _appConfigRedactedMarker()
+                    def redacted = [:]
+                    rawSettings.each { k, v ->
+                        String key = k?.toString()
+                        String type = passwordInputNames.contains(key) ? "password" : settingTypes.get(key)
+                        redacted.put(k, _appConfigIsSecretSetting(key, type, v) ? redactedPw : v)
+                    }
+                    result.settings = _ruleSecretsMasked(redacted, lock)
+                    result.settingsRedactionNote = "Secret values read ${redactedPw}: every setting the hub types as a password, on any page of the app, plus free-text settings whose names look like credentials (password, passwd, pwd, psw, pass, passphrase, passcode, secret, token, API/access/private key, credential, psk, cookie, session, bearer, a PIN, or a code named for a lock, user, alarm, keypad, installer or similar), the value of a URL query parameter named like one or by a short URL name (key, auth, sig, signature, pin; an HTTP action's apikey= or token=), the password in a URL's user:password@, and every parameter of a lock-code custom action (setCode), here and in the page text. Other free-text values are not recognised. OAuth accessToken settings follow the Hide access tokens setting instead. Empty values are shown as-is. Turn off Hide passwords and credentials in the MCP app's settings to read them.".toString()
+                }
+            }
+        } else if (settingsCount > 0) {
+            result.settingsNote = "Raw settings omitted; pass includeSettings=true to include them."
+        }
+        if (includeStatus && fetched.status == null && fetched.statusError == null) {
+            try { fetched.status = _rmFetchStatusJson(appIdStr as Integer) }
+            catch (Exception unread) { fetched.statusError = unread }
+        }
+        if (includeStatus) _appConfigAttachStatus(result, appIdStr as Integer, fetched.statusError ?: fetched.status)
+        Map hidden = [:]
+        boolean maskTokens = _redactsAccessTokens()
+        _appConfigMaskedLeaves(parsed.settings, result.settings, hidden)
+        Map pageTypes = (formFields ?: [:]).collectEntries { k, f -> [(k): f.type] } + passwordInputNames.collectEntries { [(it): 'password'] }
+        if (parsed.settings instanceof Map) _appConfigStoredSecrets(parsed.settings.findAll { k, v -> pageTypes.containsKey(k?.toString()) || v instanceof CharSequence }, pageTypes, hidden)
+        if (maskTokens && parsed.settings instanceof Map) _appConfigMaskedLeaves(parsed.settings, _redactAccessTokens(parsed.settings), hidden)
+        def rawState = fetched.status instanceof Map ? fetched.status.appState : null
+        Map rawRows = rawState instanceof Map ? rawState : (rawState instanceof List ? rawState.findAll { it instanceof Map }.collectEntries { [(it.name?.toString()): it.value] } : [:])
+        if (includeStatus) rawRows.each { name, raw ->
+            def masked = _appStateMasked(name?.toString(), raw)
+            _appConfigMaskedLeaves(raw, maskTokens ? _redactAccessTokens([(name): masked]).get(name) : masked, hidden)
+        }
+        if (typeNames.any { _rmIsEditableRuleType(appTypeNamespace, it) }) {
+            try { _nfLocalSecrets(appIdStr as Long, hidden) }
+            catch (Exception unread) { mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: local variables unreadable (${unread.message}); page text not checked for them") }
+        }
+        if (result.configPageError) result.putAll(_appConfigErrorMasked(appIdStr as Integer, result.configPageError, parsed.settings instanceof Map ? parsed.settings : [:], fetched, hidden))
+        else if (fetched.status instanceof Map) _appStatusSecrets(appIdStr as Integer, fetched, hidden, parsed.settings)
+        if (hidden) result.putAll(_appConfigDisplayMasked(result.findAll { k, v -> !(k in ['settings', 'appState']) }, [names: [], codes: [], texts: hidden], null))
+        return result
+    }.call(null)
+}
+private Object _appConfigDisplayMasked(Object node, Map mask, String key, boolean choice = false) {
+    if (!(node instanceof Map) && (key in ['id', 'controlId', 'name', 'type', 'kind', 'page', 'stateAttribute', 'endpoint', 'namespace'] || (choice && key == 'value'))) return node
+    if (node instanceof Map) {
+        boolean picks = key in ['options', 'selected', 'restrictedModes', 'controls'] || _appConfigChoiceInput(node)
+        return node.collectEntries { k, v -> [(k): _appConfigDisplayMasked(v, mask, k?.toString(), picks)] }
     }
-    return result
+    if (node instanceof List) return node.collect { _appConfigDisplayMasked(it, mask, key, choice) }
+    node instanceof CharSequence ? _ruleSecretsMasked(node, mask) : node
+}
+boolean _appConfigChoiceInput(Map field) {
+    String type = field.type?.toString()
+    def options = field.options
+    ((options instanceof Collection || options instanceof Map) && !options.isEmpty()) || _nrIsDeviceType(type) || type == 'mode' || field.selected != null
+}
+private void _appConfigMaskedLeaves(Object raw, Object masked, Map out, int minLength = 4) {
+    if (raw == null || masked == null) return
+    List markers = [_appConfigRedactedMarker(), _accessTokenRedactedMarker()]
+    if (masked instanceof CharSequence && masked.toString() in markers) {
+        Closure leaves
+        leaves = { node -> node instanceof Map ? (node.containsKey('value') ? leaves.call(node.value) : node.each { k, v -> if (!(k in ['name', 'type'])) leaves.call(v) }) : (node instanceof List ? node.each { leaves.call(it) } : (node instanceof CharSequence || node instanceof Number ? (node.toString().trim().size() >= minLength && !(node.toString() in markers) ? out.put(node.toString(), masked.toString()) : null) : null)) }
+        leaves.call(raw)
+    } else if (raw instanceof Map && masked instanceof Map) masked.each { k, v -> _appConfigMaskedLeaves(raw.get(k), v, out, minLength) }
+    else if (raw instanceof List && masked instanceof List && raw.size() == masked.size()) for (i in 0..<raw.size()) _appConfigMaskedLeaves(raw.get(i), masked.get(i), out, minLength)
+}
+void _appConfigStoredSecrets(Map stored, Map types, Map hidden) {
+    if (!_redactsCredentials()) return
+    stored?.each { k, v -> if (_appConfigIsSecretSetting(k?.toString(), types.get(k?.toString()), v)) _appConfigMaskedLeaves(v, _appConfigRedactedMarker(), hidden, 1) }
+}
+String _appStatusSecrets(Integer appId, Map fetched, Map hidden, Map known = null) {
+    if (!_redactsCredentials()) return null
+    if (fetched.status == null && fetched.statusError == null) {
+        try { fetched.status = _rmFetchStatusJson(appId) }
+        catch (Exception unread) { fetched.statusError = unread }
+    }
+    if (fetched.statusError != null) return (fetched.statusError.message ?: fetched.statusError.toString()).toString()
+    def rows = fetched.status instanceof Map ? fetched.status.appSettings : null
+    if (!(rows instanceof List)) return 'its App Status page carried no settings'
+    rows = rows.findAll { it instanceof Map && it.name != null }
+    _appConfigStoredSecrets(rows.collectEntries { [(it.name.toString()): it.value != null ? it.value : known?.get(it.name.toString())] },
+        rows.collectEntries { [(it.name.toString()): it.type?.toString()] }, hidden)
+    null
+}
+private Map _appConfigErrorMasked(Integer appId, Object error, Map known, Map fetched, Map hidden, boolean rule = false) {
+    if (rule) {
+        try { _nfLocalSecrets(appId as Long, hidden) }
+        catch (Exception unreadLocals) { mcpLog("warn", "hub-admin", "hub_get_app_config app ${appId}: local variables unreadable (${unreadLocals.message}); the page error not checked for them") }
+    }
+    String unread = _appStatusSecrets(appId, fetched, hidden, known)
+    if (unread) mcpLog("warn", "hub-admin", "hub_get_app_config app ${appId}: stored secrets could not be checked against the page error (${unread})")
+    [configPageError: _ruleSecretsMasked(error, _ruleLockParams(known) + [texts: hidden])] + (unread ? [configPageErrorNote: _nfUncheckedNote(unread)] : [:])
+}
+private void _appConfigAttachStatus(Map result, Integer appId, Object fetched = null) {
+    try {
+        if (fetched instanceof Exception) throw fetched
+        Map status = _appStatusRead(appId, fetched)
+        result.appState = status.appState
+        result.eventSubscriptions = status.eventSubscriptions
+        result.scheduledJobs = status.scheduledJobs
+        if (status.appStateMissing) result.appStateMissing = true
+        List redaction = []
+        if (callerClient != null) redaction << "This client's token always reads credential-named appState values, URL secrets inside appState strings and access tokens as redacted, whatever the MCP app's settings say."
+        else if (_redactsCredentials()) redaction << "appState values whose names look like credentials, at any depth, read ${_appConfigRedactedMarker()}, as settings do, and so does a secret-named URL query value or a URL's user:password@ password inside any appState string (every appState row carrying a marker has redacted: true; do not write its value back); turn off Hide passwords and credentials in the MCP app's settings to read them.".toString()
+        List held = callerClient == null ? status.appState.findAll { it.name?.toString() in ['accessToken', 'clientTokens'] }*.name*.toString() : []
+        if (held && _redactsAccessTokens()) redaction << "The app's access tokens read as redacted (Hide access tokens is on)."
+        else if (held) {
+            List shown = _redactsCredentials() ? held - ['clientTokens'] : held
+            if (shown) redaction << "The app's ${shown.join(' and ')} ${shown.size() > 1 ? 'are' : 'is'} shown, because Hide access tokens is off in the MCP app's settings.".toString()
+            if (shown.size() < held.size()) redaction << "Its clientTokens read as redacted under Hide passwords and credentials."
+        }
+        if (redaction) result.statusRedactionNote = redaction.join(' ')
+        _appConfigFitStatus(result)
+    } catch (Exception e) {
+        mcpLog("warn", "hub-admin", "hub_get_app_config app ${appId}: status read failed (${e.message})")
+        result.statusNote = "The app's status page could not be read (${e.message ?: e.toString()}), so appState, eventSubscriptions and scheduledJobs are omitted. Retry; the rest of this read is unaffected.".toString()
+    }
+}
+private void _appConfigFitStatus(Map result) {
+    int budget = _responseSizeLimitBytes() - 1024
+    if (_appConfigResultBytes(result) <= budget) return
+    result.appState = result.appState.collect { row -> [name: row?.name] }
+    result.statusTruncated = true
+    List cut = []
+    ['eventSubscriptions', 'scheduledJobs'].each { key ->
+        List full = result.get(key)
+        int keep = full.size()
+        while (keep > 0 && _appConfigResultBytes(result) > budget) {
+            keep = keep.intdiv(2)
+            result.put(key, full.take(keep))
+        }
+        if (keep < full.size()) {
+            result.put("${key}Total".toString(), full.size())
+            cut << "${key} lists the first ${keep} of ${full.size()}".toString()
+        }
+    }
+    String stateText = "appState lists names only, its values omitted"
+    if (_appConfigResultBytes(result) > budget) {
+        result.appStateTotal = result.appState.size()
+        result.remove('appState')
+        stateText = "appState is omitted (${result.appStateTotal} entries)".toString()
+    }
+    result.statusTruncatedNote = ("The status lists were too large for one response, so ${stateText}" +
+        (cut ? "; ${cut.join('; ')}" : "") + ". The app's App Status page in the Hubitat UI shows the values. " +
+        "See hub_get_tool_guide(section='builtin_app_tools_apps').").toString()
+}
+private int _appConfigResultBytes(Map result) {
+    def envelope = jsonRpcResult(0, [content: [[type: 'text', text: groovy.json.JsonOutput.toJson(result)]]])
+    groovy.json.JsonOutput.toJson(envelope).getBytes('UTF-8').length
 }
 private List _appConfigDisabledRows(Object html) {
     List disabled = []
@@ -16758,11 +16972,13 @@ private Map _appConfigInput(Map element, Map field, Object storedSettings) {
     if (_nrIsDeviceType(field.type?.toString()) && stored instanceof Map) input.selected = stored.collect { id, label -> [value: id.toString(), label: stripAppConfigHtml(label)] }
     return input
 }
-private Map _appConfigSettingTypes(Integer appId) {
+private Map _appConfigSettingTypes(Integer appId, Map fetched = [:]) {
     def status
     try {
         status = _rmFetchStatusJson(appId)
+        fetched.status = status
     } catch (Exception e) {
+        fetched.statusError = e
         mcpLog("warn", "hub-admin", "hub_get_app_config: statusJson read for app ${appId} failed (${e.message}); raw settings withheld")
         return null
     }
@@ -16857,7 +17073,7 @@ private Map _createUserAppInstance(Integer codeAppId) {
     if (commit?.uiBlocked) {
         return [
             success: false,
-            error: "Instance ${newId} was created but not installed: ${commit.error} Keep it -- write the listed settings with hub_set_native_app(operation:'update', app_id:${newId}, args:{fields:{...}}, confirm:true), which presses the first page's Done and so installs it; a page that needs more than one step is finished with operation:'form'.".toString(),
+            error: "Instance ${newId} was created but not installed: ${commit.error} Keep it -- write the listed settings with hub_set_native_app(operation:'update', appId:${newId}, args:{fields:{...}}, confirm:true), which presses the first page's Done and so installs it; a page that needs more than one step is finished with operation:'form'.".toString(),
             codeAppId: codeAppId,
             instanceAppId: newId,
             committed: false
@@ -16987,7 +17203,7 @@ private Map _commitUserAppInstall(Integer instanceId, String pageName) {
             success: false,
             uiBlocked: true,
             error: submit.uiReason,
-            note: "No Done was submitted, so the instance is not installed yet. Write the listed settings with hub_set_native_app(operation:'update', app_id:${instanceId}, args:{fields:{...}}, confirm:true), which presses the first page's Done and so installs it; a page that needs more than one step is finished with operation:'form'.".toString(),
+            note: "No Done was submitted, so the instance is not installed yet. Write the listed settings with hub_set_native_app(operation:'update', appId:${instanceId}, args:{fields:{...}}, confirm:true), which presses the first page's Done and so installs it; a page that needs more than one step is finished with operation:'form'.".toString(),
             scheduledJobCount: 0,
             eventSubscriptionCount: 0
         ]
@@ -17079,9 +17295,7 @@ private String _codeCreateUnknownOutcomeNote(String type) {
     return "Whether the ${type} was saved is unknown. Check ${_codeListCall(type)} before retrying: a retry can create a duplicate at a new id.".toString()
 }
 private String _hubMessageText(msg) {
-    String text = msg?.toString()
-    if (text == null) return null
-    return text.replaceAll(/<\/?[A-Za-z!][^>]*>/, "").trim()
+    return stripHtmlTags(msg?.toString())?.trim()
 }
 private Map _createCodeItem(String type, args) {
     Map resolved = _resolveCodeSource(args)
@@ -17639,6 +17853,7 @@ def _toolUpdateAppCode(args, Map packageWorkerContext) {
     if (args.updates != null) {
         throw new IllegalArgumentException("Bulk mode ('updates' array) is not supported for hub_update_app. Apps do not cluster the way drivers do; update each app individually.")
     }
+    if (args.oauth != null) _validateOAuthArg(args.oauth)
     if (args.oauth == null) {
         requireDestructiveConfirm(args.confirm)
         return toolUpdateItemCodeInner("app", "appId", args, packageWorkerContext)
@@ -17661,10 +17876,14 @@ def _toolUpdateAppCode(args, Map packageWorkerContext) {
     }
     return result
 }
-private Map _updateAppOAuth(appId, oauth) {
+private void _validateOAuthArg(oauth) {
     if (!(oauth instanceof Map)) {
-        throw new IllegalArgumentException("oauth must be an object, e.g. {enabled: true} (optionally client_id, client_secret, refresh_secret).")
+        throw new IllegalArgumentException("oauth must be an object, e.g. {enabled: true} (optionally clientId, clientSecret, refreshSecret).")
     }
+    List unknown = ((oauth as Map).keySet().collect { it.toString() } - ['enabled', 'clientId', 'clientSecret', 'refreshSecret']).sort()
+    if (unknown) throw new IllegalArgumentException("Unknown oauth field${unknown.size() == 1 ? '' : 's'}: ${unknown.join(', ')}. Valid: enabled, clientId, clientSecret, refreshSecret. Nothing was changed.".toString())
+}
+private Map _updateAppOAuth(appId, oauth) {
     boolean isSelf = false
     def selfInstanceId = app?.id?.toString()
     if (selfInstanceId != null && appId?.toString() == selfInstanceId) {
@@ -17678,14 +17897,14 @@ private Map _updateAppOAuth(appId, oauth) {
         throw new IllegalArgumentException("hub_update_app refuses to change the MCP server's own OAuth (appId=${appId}) while Developer Mode is off -- its client id/secret back the live /mcp access token and changing them would break this connection. Enable Developer Mode to override.")
     }
     boolean enabled = (oauth.enabled != null) ? (oauth.enabled == true) : true
-    boolean refreshSecret = (oauth.refresh_secret == true)
-    String clientId = (oauth.client_id != null) ? oauth.client_id.toString() : null
-    String clientSecret = (oauth.client_secret != null) ? oauth.client_secret.toString() : null
+    boolean refreshSecret = (oauth.refreshSecret == true)
+    String clientId = (oauth.clientId != null) ? oauth.clientId.toString() : null
+    String clientSecret = (oauth.clientSecret != null) ? oauth.clientSecret.toString() : null
     if (clientId == null || clientSecret == null) {
         def cur = _readAppOAuthCreds(appId)
         if (cur == null) {
             return [success: false, error: "Could not read the app's current OAuth credentials to preserve them.",
-                    note: "Refusing to submit empty credentials (would clobber an already-enabled app's live creds). Pass client_id + client_secret explicitly, or retry."]
+                    note: "Refusing to submit empty credentials (would clobber an already-enabled app's live creds). Pass clientId + clientSecret explicitly, or retry."]
         }
         if (clientId == null) clientId = cur.clientId?.toString() ?: ""
         if (clientSecret == null) clientSecret = cur.clientSecret?.toString() ?: ""
@@ -17852,7 +18071,7 @@ private Integer _deleteIdArg(rawId) {
         Long value = raw as Long
         if (value > 0 && value <= Integer.MAX_VALUE) return value as Integer
     }
-    throw new IllegalArgumentException("item_id is required and must be a positive integer (got: '${rawId}')")
+    throw new IllegalArgumentException("itemId is required and must be a positive integer (got: '${rawId}')")
 }
 def toolDeleteItem(args) {
     String type = args.type?.toString()
@@ -17860,7 +18079,7 @@ def toolDeleteItem(args) {
         throw new IllegalArgumentException("type is required and must be one of: app, driver, library")
     }
     requireDestructiveConfirm(args.confirm)
-    Integer idInt = _deleteIdArg(args.item_id)
+    Integer idInt = _deleteIdArg(args.itemId)
     String id = idInt.toString()
     String label = type.capitalize()
     def backupTaken = null
@@ -18158,7 +18377,7 @@ def toolListInstalledApps(args) {
                     throw new IllegalStateException("filter branch missing for '${filter}' -- validFilters and switch have drifted")
             }
         }
-        if (args?.nameFilter) filtered = _nameFiltered(filtered, args.nameFilter)
+        if (args?.nameFilter) filtered = _nameFiltered(filtered, args.nameFilter, true)
         def paged = _paginateList(filtered, cursor, 50, "hub_list_apps")
         def result = [
             apps: paged.page,
@@ -18283,7 +18502,7 @@ def _getAllToolDefinitions_partCodeManagement() {
                 properties: [
                     scope: [type: "string", enum: ["instances", "types"], description: "What to list. 'instances' (default) = running app instances with parent/child tree; 'types' = installed app-type catalog (community + built-in), each with system/isBuiltIn and menu (Apps/Automations/Integrations tab, null if undeclared).", default: "instances"],
                     filter: [type: "string", enum: ["all", "builtin", "user", "disabled", "parents", "children"], description: "scope='instances' only: category filter."],
-                    nameFilter: [type: "string", description: "Name contains (case-insensitive)."],
+                    nameFilter: [type: "string", description: "Name contains (case-insensitive); for scope='instances' the app type too, so 'Button Rule' finds Button Rules, which are named after their button."],
                     includeHidden: [type: "boolean", description: "scope='instances' only: include hidden apps (typically Hubitat internal). Default: false", default: false],
                     cursor: [type: "string", description: "Opt-in pagination cursor. Omit for unbounded (subject to 120KB guard); pass \"\" for the first page, iterate nextCursor (page size 50)."]
                 ]
@@ -18482,10 +18701,10 @@ For type=driver, MCP 2026-07-28 clients automatically continue this slow write a
                 type: "object",
                 properties: [
                     type: [type: "string", enum: ["app", "driver", "library"], description: "What to delete."],
-                    item_id: [type: "string", description: "App/driver/library code ID (positive integer), from hub_list_apps(scope='types') / hub_list_drivers / hub_list_libraries respectively."],
+                    itemId: [type: "string", description: "App/driver/library code ID (positive integer), from hub_list_apps(scope='types') / hub_list_drivers / hub_list_libraries respectively."],
                     confirm: [type: "boolean", description: "REQUIRED: Must be true. Confirms backup was created and user approved."]
                 ],
-                required: ["type", "item_id", "confirm"]
+                required: ["type", "itemId", "confirm"]
             ]
         ],
         [
@@ -18540,13 +18759,14 @@ A transport drop can lose the response while the hub still commits this write; v
         ],
         [
             name: "hub_get_app_config",
-            description: """Read an installed classic app's page as the Hubitat UI renders it: the app's identity, the page's sections with each input as hub_set_native_app(operation:'form') returns it, and its child apps and devices. The pages it links to are listed in page.hrefs. controls lists the page's buttons and links with the control_id that hub_set_native_app or hub_set_rule(operation:'form') activates, and pageNote says when the hub rendered another page than pageName. Secret values are redacted unless Hide passwords and credentials is off (always for a per-client token).""",
+            description: """Read an installed classic app's page as the Hubitat UI renders it: the app's identity, the page's sections with each input in the shape hub_set_native_app(operation:'form') returns it, and its child apps and devices. The pages it links to are listed in page.hrefs. controls lists the page's buttons and links with the controlId that hub_set_native_app or hub_set_rule(operation:'form') takes as a step's activate value, and pageNote says when the hub rendered another page than pageName. Secret values are redacted unless Hide passwords and credentials is off (always for a per-client token).""",
             inputSchema: [
                 type: "object",
                 properties: [
                     appId: [type: "string", description: "Installed-app ID (decimal). From hub_list_apps (scope='instances'), hub_list_rules, or the numeric id in the Hubitat UI URL (/installedapp/configure/<id>)."],
                     pageName: [type: "string", description: "The page to read instead of the default page: a page.hrefs[].page name from a page of this app already read."],
                     includeSettings: [type: "boolean", description: "Include the raw app-internal settings key-value map (default false). Set true only for power-user inspection.", default: false],
+                    includeStatus: [type: "boolean", description: "Also return the app's App Status lists: appState (the app's stored state as [{name, value}], credential-named values redacted), eventSubscriptions and scheduledJobs, whose map data is masked by key name and string data shown as stored, a secret URL query value masked (default false). Works with summary=true. Lists too large for one response come back cut, with statusTruncated=true.", default: false],
                     summary: [type: "boolean", description: "Fast identity-only read: returns the thin app record (id, name, type, disabled, user) and the type's namespace, no config page; pageName/includeSettings ignored.", default: false]
                 ],
                 required: ["appId"]
@@ -20851,9 +21071,6 @@ private void _rmNativeRestoreFlags(Long id, Map savedState) {
     live = _nrState(id)
     if ((live.paused == true) != (savedState.paused == true)) _nrHandle(id).appButtonHandler('pausRule')
 }
-private String _rmLabelName(label) {
-    (label?.toString() ?: '').replaceAll(/(?:\s*<span\b[^>]*>\s*(?:\*BROKEN\*|\((?:Not Installed|Stopped|Paused|Required Expression false|Repeating)\))\s*<\/span>)+\s*$/, '')
-}
 private boolean _rmLabelCarriesName(label, String name) {
     String live = label?.toString() ?: ''
     live == name || (live.startsWith(name) && _rmLabelName(live.substring(name.length())).trim().isEmpty())
@@ -20911,7 +21128,7 @@ private Map _rmRestoreNativeEdit(Map snapshot, String sourceBackupKey) {
     try {
         undo = _rmBackupRuleSnapshot(id.toString().toInteger(), 'pre-native-restore', true, sourceBackupKey)
         if (!(undo?.backupKey instanceof String) || !undo.backupKey) throw new IllegalStateException('Pre-restore recovery capture returned no handle')
-        NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.app_id?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
+        NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.appId?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
         attempted = true
         if (_nrState(id).stopped != true) _nrHandle(id).appButtonHandler('stopRule')
         def wantedNames = plan.collect { it.name }
@@ -20975,7 +21192,7 @@ private Map _rmLegacyNativeRecovery(Map snapshot) {
     def status = snapshot.statusJson
     def app = config instanceof Map ? config.app : null
     if (!(app instanceof Map) || !(app.appType instanceof Map) ||
-        !(app.appType.name in ['Rule-5.1', 'Button Rule-5.1'])) return null
+        !_rmIsEditableRuleType(app.appType.namespace, app.appType.name)) return null
     if (!(status instanceof Map) || !status.containsKey('appState') || !status.containsKey('appSettings') ||
         !(status.containsKey('eventSubscriptions') || status.containsKey('appSubscriptions'))) return null
     Long id = _ndId(snapshot.ruleId)
@@ -21161,7 +21378,8 @@ private Map _rmRestoreFromBackup(Map entry, Map preparedSnapshot = null, boolean
         if (done?.done != true) commitMiss = done?.reason ?: "the page's Done did not commit"
     } catch (Exception e) {
         mcpLog("error", "rm-native", "restore of rule ${ruleId} from ${fileName} failed during ${step}: ${e.message}")
-        String formCall = savedAppType in ['rule_machine', 'button_rule'] ? "hub_set_rule(operation:\"form\", rule_id:${ruleId}" : "hub_set_native_app(operation:\"form\", app_id:${ruleId}"
+        boolean ruleForm = savedAppType in ['rule_machine', 'button_rule']
+        String formCall = ruleForm ? "hub_set_rule(operation:\"form\", ruleId:${ruleId}" : "hub_set_native_app(operation:\"form\", appId:${ruleId}"
         return [
             success: false,
             type: "rm-rule",
@@ -21173,7 +21391,7 @@ private Map _rmRestoreFromBackup(Map entry, Map preparedSnapshot = null, boolean
             error: "Restore applied partially; failed during ${step}: ${e.message}",
             note: (step == "settings replay"
                 ? "Rule ${ruleId} exists but may have incomplete settings. Inspect with hub_get_app_config(appId=${ruleId}) and compare against hub_get_backup(backupKey) before retrying."
-                : "The settings were replayed but the app's Done did not run, so its subscriptions may still reflect the pre-restore state: press Done in the app, or run ${formCall}, args:{steps:[{kind:\"open\"},{kind:\"submit\",expect_page:\"<returned page>\",activate:\"_action_update|Done|\"}]}, confirm:true).").toString()
+                : "The settings were replayed but the app's Done did not run, so its subscriptions may still reflect the pre-restore state: press Done in the app, or run ${formCall}, args:{steps:[{kind:\"open\"},{kind:\"submit\",expectPage:\"<returned page>\",activate:\"_action_update|Done|\"}]}, confirm:true).").toString()
         ]
     }
     def out = [
@@ -21739,13 +21957,13 @@ private bm25Score(List<List<String>> docTokens, List<String> queryTokens) {
     return scores as List
 }
 def toolGetToolGuide(section, cursor = null, Map apiDocs = null) {
-    if (apiDocs?.platform_api_search != null || apiDocs?.platform_api_page != null) {
-        if (section) throw new IllegalArgumentException("section and platform_api_search / platform_api_page are separate lookups; send one.")
-        if (apiDocs.platform_api_search != null && apiDocs.platform_api_page != null) {
-            throw new IllegalArgumentException("Send platform_api_search or platform_api_page, not both: search first, then open a pageId it returns.")
+    if (apiDocs?.platformApiSearch != null || apiDocs?.platformApiPage != null) {
+        if (section) throw new IllegalArgumentException("section and platformApiSearch / platformApiPage are separate lookups; send one.")
+        if (apiDocs.platformApiSearch != null && apiDocs.platformApiPage != null) {
+            throw new IllegalArgumentException("Send platformApiSearch or platformApiPage, not both: search first, then open a pageId it returns.")
         }
-        return (apiDocs.platform_api_page != null) ? _platformApiPage(apiDocs.platform_api_page.toString(), cursor)
-                                                    : _platformApiSearch(apiDocs.platform_api_search.toString(), cursor)
+        return (apiDocs.platformApiPage != null) ? _platformApiPage(apiDocs.platformApiPage.toString(), cursor)
+                                                    : _platformApiSearch(apiDocs.platformApiSearch.toString(), cursor)
     }
     def sections = getToolGuideSections()
     def subSections = getToolGuideSubSections()
@@ -21786,7 +22004,7 @@ def toolGetToolGuide(section, cursor = null, Map apiDocs = null) {
 }
 private Map _platformApiSearch(String query, cursor) {
     def terms = query.toLowerCase().split(/\s+/).findAll { it }
-    if (!terms) throw new IllegalArgumentException("platform_api_search needs at least one word, e.g. 'eventsBetween' or 'hub variable'.")
+    if (!terms) throw new IllegalArgumentException("platformApiSearch needs at least one word, e.g. 'eventsBetween' or 'hub variable'.")
     def index
     try {
         def raw = hubInternalGet("/developer-docs/index.json", null, 60)
@@ -21830,13 +22048,13 @@ private Map _platformApiSearch(String query, cursor) {
     hits = hits.sort { -(it.score as int) }.collect { h -> h.findAll { k, v -> k != "score" && v != null } }
     def paged = _paginateList(hits, cursor != null ? cursor : "", 25, "hub_get_tool_guide")
     def out = [success: true, platformApiSearch: query, contentRevision: index.contentRevision, total: hits.size(), matches: paged.page]
-    out.note = hits ? "Open a class with hub_get_tool_guide(platform_api_page=<pageId>) for full method descriptions. Methods the sandbox restricts to system apps are not marked; probe before relying on one." :
+    out.note = hits ? "Open a class with hub_get_tool_guide(platformApiPage=<pageId>) for full method descriptions. Methods the sandbox restricts to system apps are not marked; probe before relying on one." :
                       "No match. Search a method or class name, e.g. 'getHubFiles', 'DeviceWrapper', 'hub variable'."
     if (paged.nextCursor != null) out.nextCursor = paged.nextCursor
     return out
 }
 private Map _platformApiPage(String pageId, cursor) {
-    if (!(pageId ==~ /[a-z0-9][a-z0-9-]*/)) throw new IllegalArgumentException("platform_api_page must be a pageId from platform_api_search, e.g. 'api-com-hubitat-app-devicewrapper'.")
+    if (!(pageId ==~ /[a-z0-9][a-z0-9-]*/)) throw new IllegalArgumentException("platformApiPage must be a pageId from platformApiSearch, e.g. 'api-com-hubitat-app-devicewrapper'.")
     def pg
     try {
         def raw = hubInternalGet("/developer-docs/${pageId}.json", null, 30)
@@ -21844,7 +22062,7 @@ private Map _platformApiPage(String pageId, cursor) {
     } catch (Exception e) {
         mcpLogError("discovery", "API documentation page read failed", e)
         return [success: false, error: "Could not read API documentation page '${pageId}': ${e.message}",
-                note: "Check the pageId with hub_get_tool_guide(platform_api_search=...)." + (_hubFirmwareBefore("2.5.2") ? " The on-hub API documentation needs firmware 2.5.2 or later." : "")]
+                note: "Check the pageId with hub_get_tool_guide(platformApiSearch=...)." + (_hubFirmwareBefore("2.5.2") ? " The on-hub API documentation needs firmware 2.5.2 or later." : "")]
     }
     def pgMethods = (pg instanceof Map) ? pg.get("methods") : null
     if (!(pgMethods instanceof List)) return [success: false, error: "API documentation page '${pageId}' has an unexpected shape."]
@@ -21878,14 +22096,14 @@ def _getAllToolDefinitions_partDiscovery() {
     def defs = { [
         [
             name: "hub_get_tool_guide",
-            description: "Get the deep-reference guide for an MCP tool topic[[FLAT_TRIM]] (exhaustive capability tables, wire formats, worked examples)[[/FLAT_TRIM]]. Read a write tool's section before calling that tool: the section publishes the acknowledgment key the best-practice gate requires, and best_practice_reference maps each write tool to its section. A `<parent>_<part>` key (e.g. hub_admin_write_devices) returns just that part of its parent section; the bare parent key returns all of it.[[FLAT_TRIM]] A parent's response lists its own sub-keys.[[/FLAT_TRIM]] Prefer a section: omitting it returns the key list plus the first page of the whole guide (30,000-character pages via nextCursor)[[FLAT_TRIM]], the largest response this tool produces, so on a timeout retry a specific section[[/FLAT_TRIM]].[[FLAT_TRIM]] platform_api_search / platform_api_page read the hub's own Groovy API documentation instead.[[/FLAT_TRIM]]",
+            description: "Get the deep-reference guide for an MCP tool topic[[FLAT_TRIM]] (exhaustive capability tables, wire formats, worked examples)[[/FLAT_TRIM]]. Read a write tool's section before calling that tool: the section publishes the acknowledgment key the best-practice gate requires, and best_practice_reference maps each write tool to its section. A `<parent>_<part>` key (e.g. hub_admin_write_devices) returns just that part of its parent section; the bare parent key returns all of it.[[FLAT_TRIM]] A parent's response lists its own sub-keys.[[/FLAT_TRIM]] Prefer a section: omitting it returns the key list plus the first page of the whole guide (30,000-character pages via nextCursor)[[FLAT_TRIM]], the largest response this tool produces, so on a timeout retry a specific section[[/FLAT_TRIM]].[[FLAT_TRIM]] platformApiSearch / platformApiPage read the hub's own Groovy API documentation instead.[[/FLAT_TRIM]]",
             inputSchema: [
                 type: "object",
                 properties: [
                     section: [type: "string", description: "One section key from the enum. Omit to get the key list plus the first page of the full guide.", enum: ["set_rule_reference", "set_native_app_reference", "device_authorization", "best_practice_reference", "tool_access", "hub_admin_write", "hub_admin_write_overview", "hub_admin_write_destructive", "hub_admin_write_radios", "hub_admin_write_devices", "hub_admin_write_code", "hub_admin_write_system", "virtual_devices", "update_device", "rules", "backup", "file_manager", "performance", "performance_overview", "performance_devices", "performance_diagnostics", "builtin_app_tools", "builtin_app_tools_overview", "builtin_app_tools_apps", "builtin_app_tools_rules", "builtin_app_tools_crud", "visual_rule_reference", "variables", "dashboards", "bundles", "rooms", "slow_ops"]],
                     cursor: [type: "string", description: "Continue a paged payload: pass the prior call's nextCursor. Omit otherwise -- a cursor is rejected on a payload that fit one response."],
-                    platform_api_search: [type: "string", description: "[[FLAT_TRIM]]Instead of a section: search the hub's Groovy API docs, e.g. 'eventsBetween'.[[/FLAT_TRIM]]"],
-                    platform_api_page: [type: "string", description: "[[FLAT_TRIM]]Instead of a section: one API docs class page by pageId.[[/FLAT_TRIM]]"]
+                    platformApiSearch: [type: "string", description: "[[FLAT_TRIM]]Instead of a section: search the hub's Groovy API docs, e.g. 'eventsBetween'.[[/FLAT_TRIM]]"],
+                    platformApiPage: [type: "string", description: "[[FLAT_TRIM]]Instead of a section: one API docs class page by pageId.[[/FLAT_TRIM]]"]
                 ]
             ]
         ],
@@ -21916,10 +22134,10 @@ def _toolDisplayMeta_partDiscovery() {
     ]
 }
 def _getAllToolDefinitions_partNativeRM() {
-    return [
+    def defs = { [
         [
             name: "hub_list_rules",
-            description: "List all Rule Machine rules (RM 4.x + 5.x, deduplicated by id) with each rule's id, label, and live `status` (`active`/`paused`/`stopped`/`disabled`).[[FLAT_TRIM]] Requires the Read master.[[/FLAT_TRIM]][[FLAT_TRIM]] `status` is `unknown` when the hub's app list is momentarily unreadable. CAVEAT: the runtime-STOPPED state is only visible here when the hub's list source decorates the label (many firmwares don't) — the authoritative stopped check is hub_get_rule_health's `stopped` field. For ONE rule's state, call hub_get_rule_health(appId) instead of listing every rule — it returns that rule's paused/disabled/stopped/broken directly. For the enabled/disabled state of NON-RM classic apps (Room Lighting, Notifier, Basic Rules, Button Controllers) use `hub_list_apps` (scope='instances'). Call `hub_get_tool_guide(section='builtin_app_tools_rules')` for the status-detection semantics and platform limitations on RM rule internals.[[/FLAT_TRIM]]",
+            description: "List the Rule Machine 5.x rules, with each rule's id, label, and live `status` (`active`/`paused`/`stopped`/`disabled`).[[FLAT_TRIM]] Requires the Read master.[[/FLAT_TRIM]][[FLAT_TRIM]] `status` is `unknown` when the hub's app list is momentarily unreadable. Status reflects Rule Machine's name decoration (refreshed after an MCP stop, start, pause or resume); a decorated rule's paused/stopped come from its own state, and a row marked statusSource:'name' fell back to the decoration for one flag or both because that state could not be fully read. A stop made outside MCP may show only after the rule's page is next opened, which hub_get_app_config(appId) does. For ONE rule's state, call hub_get_rule(ruleId) instead of listing every rule — its health returns that rule's paused/disabled/stopped/broken directly. Button Rules, Basic Rules and other classic apps (Room Lighting, Notifier, Button Controllers) are not listed here: `hub_list_apps` (scope='instances') lists them with their enabled/disabled state (nameFilter:'Button Rule' finds Button Rules), and hub_get_visual_rule lists Visual Rules. Call `hub_get_tool_guide(section='builtin_app_tools_rules')` for the status-detection semantics and platform limitations on RM rule internals.[[/FLAT_TRIM]]",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -21930,26 +22148,14 @@ def _getAllToolDefinitions_partNativeRM() {
         ],
         [
             name: "hub_call_rule",
-            description: "Trigger one or more Rule Machine rules. Not destructive (invokes existing user-configured automation).[[FLAT_TRIM]] Requires the Write master.[[/FLAT_TRIM]] Call `hub_get_tool_guide(section='builtin_app_tools_rules')` for action semantics.",
+            description: "Run the actions of one or more rules, or stop, start, pause or resume them: Rule Machine rules and Button Rules, and Visual Rules (pause, resume, and actions on a Visual Rule Builder 2.0 rule).[[FLAT_TRIM]] Requires the Write master. Each rule is acted on through its own page button (a Visual Rule through its builder's endpoint), one at a time, with per-rule results on a batch. stop/start/pause/resume leave a rule already in that state alone; a repeated actions runs the actions again.[[/FLAT_TRIM]] Call `hub_get_tool_guide(section='builtin_app_tools_rules')` for action semantics.",
             inputSchema: [
                 type: "object",
                 properties: [
-                    ruleId: [type: ["integer", "array"], items: [type: "integer"], description: "Rule ID from hub_list_rules, or an array of rule IDs to act on in one call"],
-                    action: [type: "string", enum: ["rule", "actions", "stop", "start"], description: "Which RM action to invoke. Default: rule."],
+                    ruleId: [type: ["integer", "array"], items: [type: "integer"], description: "Rule ID from hub_list_rules (a Button Rule's from hub_list_apps(nameFilter:'Button Rule'), a Visual Rule's from hub_get_visual_rule), or an array of rule IDs to act on in one call"],
+                    action: [type: "string", enum: ["actions", "stop", "start", "pause", "resume"], description: "Required. actions runs the rule's actions at once, without its triggers or Required Expression (conditions inside the actions, such as IF blocks, are still evaluated; a Visual Rule Builder 2.0 rule's conditions still pick the branch); stop/start stop or restart a Rule Machine rule; pause/resume pause or resume the rule."],
                 ],
-                required: ["ruleId"]
-            ]
-        ],
-        [
-            name: "hub_set_rule_paused",
-            description: "Pause or resume one or more Rule Machine rules in one call (paused rules don't fire on triggers). paused=true pauses, paused=false resumes (idempotent on the hub). Pass an array of ruleIds to pause/resume a whole set at once — one RMUtils dispatch, e.g. a staged-migration cutover.[[FLAT_TRIM]] Requires the Write master.[[/FLAT_TRIM]]",
-            inputSchema: [
-                type: "object",
-                properties: [
-                    ruleId: [type: ["integer", "array"], items: [type: "integer"], description: "Rule ID from hub_list_rules, or an array of rule IDs to pause/resume together"],
-                    paused: [type: "boolean", description: "true = pause the rule(s); false = resume."]
-                ],
-                required: ["ruleId", "paused"]
+                required: ["ruleId", "action"]
             ]
         ],
         [
@@ -21958,7 +22164,7 @@ def _getAllToolDefinitions_partNativeRM() {
             inputSchema: [
                 type: "object",
                 properties: [
-                    ruleId: [type: ["integer", "array"], items: [type: "integer"], description: "Rule ID from hub_list_rules, or an array of rule IDs to set together"],
+                    ruleId: [type: ["integer", "array"], items: [type: "integer"], description: "Rule ID from hub_list_rules (a Button Rule's from hub_list_apps(nameFilter:'Button Rule')), or an array of rule IDs to set together"],
                     value: [type: "boolean", description: "Target value for the rule's Private Boolean."]
                 ],
                 required: ["ruleId", "value"]
@@ -21966,30 +22172,21 @@ def _getAllToolDefinitions_partNativeRM() {
         ],
         [
             name: "hub_set_native_app",
-            description: "Create, update or drive the native forms of classic Hubitat apps: Room Lighting, Button Controllers and Button Rules, Basic Rules, Notifier, Groups and Scenes, Thermostat Scheduler and Controller, and user or community apps. Omit operation for help; select a write operation without confirm for its schema. create and update run the app's own pages and Done as the browser does. Writes require confirm=true and a recent backup; partial changes can remain. Rule Machine rules use hub_set_rule (create app_type rule_machine makes only an empty rule); guide: set_native_app_reference.",
-            inputSchema: [type: "object", additionalProperties: false, properties: [operation: [type: "string", enum: ["create", "update", "form"]], app_id: [type: "integer", minimum: 1], args: [type: "object"], confirm: [type: "boolean"], bestPracticeKey: [type: "string"]]]
+            description: "Create, update or drive the native forms of classic Hubitat apps: Room Lighting, Button Controllers and Button Rules, Basic Rules, Notifier, Groups and Scenes, Thermostat Scheduler and Controller, and user or community apps. Omit operation for help; select a write operation without confirm for its schema. create and update run the app's own pages and Done as the browser does. Writes require confirm=true and a recent backup; partial changes can remain. Rule Machine rules use hub_set_rule (create appType rule_machine makes only an empty rule); guide: set_native_app_reference.",
+            inputSchema: [type: "object", additionalProperties: false, properties: [operation: [type: "string", enum: ["create", "update", "form"]], appId: [type: "integer", minimum: 1], args: [type: "object"], confirm: [type: "boolean"], bestPracticeKey: [type: "string"]]]
         ],
         [
-            name: "hub_get_rule_health",
-            description: """Inspect a rule's current state and return a structured health report.[[FLAT_TRIM]] Works for Rule Machine, Visual Rules Builder, and other classic apps (Button Controller, Basic Rule). This standalone read adds live eventSubscriptionCount/scheduledJobCount, runtime stopped, and status/markup fallbacks for paused. paused is true/false/null (unknown); explicit stopped state outranks display markup. Embedded health from write tools carries the structural verdict and compiled paused only, without these extra reads. With auto or ruleBuilderJson, Visual Rule labels preserve the raw own name; forcing configPage uses the rendered label.[[/FLAT_TRIM]] Run after every mutation. ok=false with unreadable=false means at least one issue was found (the issues list explains what); ok=false with unreadable=true means NEITHER source could be read (a transient fetch failure, or the app does not exist) -- a couldn't-check verdict, not evidence of breakage.""",
+            name: "hub_get_rule",
+            description: """Read one Rule Machine rule, Button Rule or Basic Rule: its health and, for a Rule Machine 5.1 rule or Button Rule, its actions, conditions, triggers, expressions, settings and local variables; for a Basic Rule, its settings. Any other installed app returns its health alone.[[FLAT_TRIM]] The rule's page is not opened and its configuration is not changed: broken comes from the rule's own check, which can refresh the rule's stored broken flag. health carries broken, brokenRows (the rows Rule Machine's page marks broken, by kind and native id; a marked row alone does not make the rule broken), paused, stopped, privateBoolean, disabledActions, disabledTriggers, structuralIssues, the red-X disabled flag and the live eventSubscriptionCount and scheduledJobCount; the raw subscription and job lists come from hub_get_app_config(includeStatus: true).[[/FLAT_TRIM]] health.ok=false with unreadable=false means issues names a problem or checkErrors names a failed read; unreadable=true means nothing could be read, which is not evidence of breakage. Call `hub_get_tool_guide(section='builtin_app_tools_rules')` for the full health reference.""",
             inputSchema: [
                 type: "object",
                 properties: [
-                    appId: [type: "integer", description: "Installed-app ID to check (Rule Machine or Visual Rules Builder rule)."],
-                    source: [type: "string", enum: ["auto", "ruleBuilderJson", "configPage"], description: "Which source(s) to read; default auto."]
+                    ruleId: [type: "integer", minimum: 1, description: "The rule's installed-app id, from hub_list_rules (a Button Rule's or Basic Rule's from hub_list_apps(scope:'instances'), a Visual Rule's from hub_get_visual_rule)."],
+                    sections: [type: "array", items: [type: "string", enum: ["actions", "conditions", "triggers", "expressions", "settings", "localVariables"]], description: "Document sections to return; default all. health always returns first and localVariables with every read but a page of another section, so [] returns them alone. A read too large for one response pages the first part that does not fit (pagedSection, nextCursor) and lists the other parts that do not fit in omittedSections."],
+                    cursor: [type: "string", description: "Page one section, localVariables included: pass \"\" for the first page, then each nextCursor. Requires exactly one section."],
+                    limit: [type: "integer", minimum: 1, maximum: 100, description: "Rows per page when paging (default 50)."]
                 ],
-                required: ["appId"]
-            ]
-        ],
-        [
-            name: "hub_list_rule_local_variables",
-            description: "List a Rule Machine rule's LOCAL variables (per-rule, distinct from hub globals).[[FLAT_TRIM]] Requires the Read master.[[/FLAT_TRIM]]",
-            inputSchema: [
-                type: "object",
-                properties: [
-                    appId: [type: "integer", description: "The Rule Machine rule's installed-app id (the rule whose local variables to list)."]
-                ],
-                required: ["appId"]
+                required: ["ruleId"]
             ]
         ],
         [
@@ -22011,7 +22208,7 @@ Requires Write master + confirm=true + recent hub backup.""",
         ],
         [
             name: "hub_set_app_disabled",
-            description: "Enable or disable any installed app (the admin UI red-X) without deleting it — reversible and preserves the app's config. For Rule Machine rules use hub_set_rule_paused instead. Write master only — no confirm/backup needed[[FLAT_TRIM]]; the disabled flag is read-back verified[[/FLAT_TRIM]].",
+            description: "Enable or disable any installed app (the admin UI red-X) without deleting it — reversible and preserves the app's config. For Rule Machine rules use hub_call_rule(action:'pause'/'resume') instead. Write master only — no confirm/backup needed[[FLAT_TRIM]]; the disabled flag is read-back verified[[/FLAT_TRIM]].",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -22021,7 +22218,8 @@ Requires Write master + confirm=true + recent hub backup.""",
                 required: ["appId", "disabled"]
             ]
         ],
-    ]
+    ] }
+    return defs()
 }
 def toolSetAppDisabled(args) {
     def id = args?.appId
@@ -22068,19 +22266,12 @@ def toolSetAppDisabled(args) {
 }
 private Map _rmCollectFilteredRmRules() {
     def combined = [:]
-    def v4Error = null
-    def v5Error = null
+    def rmError = null
     try {
-        def rules4 = hubitat.helper.RMUtils.getRuleList() ?: []
-        rules4.each { r -> registerRmRule(combined, r, "4.x") }
+        def rules = hubitat.helper.RMUtils.getRuleList("5.0") ?: []
+        rules.each { r -> registerRmRule(combined, r) }
     } catch (Throwable e) {
-        v4Error = e.toString()
-    }
-    try {
-        def rules5 = hubitat.helper.RMUtils.getRuleList("5.0") ?: []
-        rules5.each { r -> registerRmRule(combined, r, "5.x") }
-    } catch (Throwable e) {
-        v5Error = e.toString()
+        rmError = e.toString()
     }
     def ghostIds = []
     def treeReadable = false
@@ -22105,35 +22296,30 @@ private Map _rmCollectFilteredRmRules() {
     } catch (Throwable e) {
         mcpLog("warn", "rm-interop", "_rmCollectFilteredRmRules: could not cross-check RMUtils output against /hub2/appsList (${e.message}); returning unfiltered")
     }
-    return [combined: combined, ghostIds: ghostIds, v4Error: v4Error, v5Error: v5Error, treeReadable: treeReadable, liveApps: liveApps]
-}
-private Set _rmValidRuleIds() {
-    def collected = _rmCollectFilteredRmRules()
-    if (collected.v4Error || collected.v5Error) return null
-    if (!collected.treeReadable) return null
-    def ids = [] as Set
-    collected.combined.each { id, entry ->
-        def idInt
-        try { idInt = (id instanceof Number) ? id.intValue() : id.toString().toInteger() }
-        catch (Exception ignored) { idInt = null }
-        if (idInt != null) ids << idInt
-    }
-    return ids
+    return [combined: combined, ghostIds: ghostIds, rmError: rmError, treeReadable: treeReadable, liveApps: liveApps]
 }
 def toolListRmRules(args) {
     def collected = _rmCollectFilteredRmRules()
     def combined = collected.combined
-    def v4Error = collected.v4Error
-    def v5Error = collected.v5Error
+    def rmError = collected.rmError
     def ghostIds = collected.ghostIds
     def treeReadable = collected.treeReadable
     def liveApps = collected.liveApps
-    combined.values().each { entry -> _rmAnnotateRuleStatus(entry, treeReadable, liveApps) }
+    def unsettled = [:]
+    combined.values().each { entry ->
+        def flags = _rmAnnotateRuleStatus(entry, treeReadable, liveApps)
+        if (flags != null) unsettled.put(entry.id?.toString(), flags)
+    }
     def rules = combined.values().sort { it.label ?: "" }.toList()
     def labelFilter = args?.labelFilter?.toString()?.toLowerCase()
     if (labelFilter) rules = rules.findAll { (it.label ?: "").toString().toLowerCase().contains(labelFilter) }
     def cursor = args?.cursor
     def paged = _paginateList(rules, cursor, 50, "hub_list_rules")
+    List nameOnly = []
+    paged.page.each { entry ->
+        def flags = unsettled.get(entry.id?.toString())
+        if (flags != null && !_rmSettleRuleStatusFromState(entry, flags)) nameOnly << entry.id
+    }
     def result = [
         rules: paged.page.collect { r ->
             def clean = [:] + r
@@ -22153,85 +22339,60 @@ def toolListRmRules(args) {
     if (!treeReadable && !rules.isEmpty()) {
         result.statusNote = "/hub2/appsList was unreadable, so each rule's status is \"unknown\" (enabled/paused/stopped/disabled could not be determined). Retry; if it persists the hub's internal API may need Hub Security credentials."
     }
-    def classMissingHint = { String msg ->
+    if (nameOnly) {
+        result.statusSourceNote = "The state of rule(s) ${nameOnly.join(', ')} could not be fully read, so their paused flag, stopped flag or both come from the name decoration (statusSource:'name'), which shows one of them at a time and can lag a stop made elsewhere. hub_get_rule reads one rule's state.".toString()
+    }
+    def classMissing = { String msg ->
         if (!msg) return false
         if (msg.contains("NoClassDefFoundError") ||
             msg.contains("ClassNotFoundException") ||
             msg.contains("unable to resolve class")) return true
-        if (msg.contains("Cannot get property") && msg.contains("'helper'")) return true
-        if ((msg.contains("MissingMethodException") || msg.contains("No signature of method"))
-            && msg.contains("getRuleList")) return true
-        return false
+        return msg.contains("Cannot get property") && msg.contains("'helper'")
     }
-    def hardErrors = []
-    if (v4Error && !classMissingHint(v4Error)) hardErrors << "v4=${v4Error}"
-    if (v5Error && !classMissingHint(v5Error)) hardErrors << "v5=${v5Error}"
-    def bothClassMissing = v4Error && v5Error &&
-                           classMissingHint(v4Error) && classMissingHint(v5Error)
-    if (rules.isEmpty() && bothClassMissing) {
+    if (rmError && classMissing(rmError)) {
         result.note = "Rule Machine not detected on this hub."
-    } else if (rules.isEmpty() && v4Error && v5Error) {
+    } else if (rmError) {
         result.success = false
-        result.error = "RMUtils calls failed: v4=${v4Error} v5=${v5Error}"
-        result.note = "Rule Machine may not be installed on this hub."
-    } else if (hardErrors) {
-        result.warning = "Partial RMUtils failure (results from the other version shown): ${hardErrors.join('; ')}"
+        result.error = "RMUtils.getRuleList failed: ${rmError}".toString()
+        result.note = "Retry; if it persists, check that Rule Machine is installed with hub_list_apps."
     }
     return result
 }
-private void registerRmRule(Map combined, def r, String version) {
+private void registerRmRule(Map combined, def r) {
     def id
     def label
     def name
-    def type
-    if (r instanceof Map) {
-        if (r.containsKey("id")) {
-            id = r.id
-            label = r.label ?: r.name
-            name = r.name ?: r.label
-            type = r.type
-        } else if (r.size() == 1) {
-            def entry = r.entrySet().iterator().next()
-            def rawKey = entry.key
-            try {
-                id = (rawKey instanceof Number) ? rawKey.toInteger() : rawKey.toString().toInteger()
-            } catch (NumberFormatException coerceErr) {
-                def keyType = rawKey instanceof Number ? 'Number' : rawKey instanceof String ? 'String' : 'other'
-                mcpLog("warn", "rm-interop", "registerRmRule: non-integer ruleId '${rawKey}' (type=${keyType}) in RM ${version} list -- skipping entry")
-                return
-            }
-            label = entry.value?.toString()
-            name = label
+    if (r instanceof Map && r.size() == 1) {
+        def entry = r.entrySet().iterator().next()
+        def rawKey = entry.key
+        try {
+            id = (rawKey instanceof Number) ? rawKey.toInteger() : rawKey.toString().toInteger()
+        } catch (NumberFormatException coerceErr) {
+            def keyType = rawKey instanceof Number ? 'Number' : rawKey instanceof String ? 'String' : 'other'
+            mcpLog("warn", "rm-interop", "registerRmRule: non-integer ruleId '${rawKey}' (type=${keyType}) in the RM rule list -- skipping entry")
+            return
         }
-    } else if (r != null) {
+        label = entry.value?.toString()
+        name = label
+    } else if (!(r instanceof Map)) {
         id = r
     }
     if (id == null) return
     def key = id.toString()
     if (!combined.containsKey(key)) {
-        combined.put(key, [
-            id: id,
-            label: label,
-            name: name,
-            type: type,
-            rmVersion: version
-        ])
+        combined.put(key, [id: id, label: label, name: name, type: null])
     }
 }
-private void _rmAnnotateRuleStatus(Map entry, boolean treeReadable, Map liveApps) {
+private Map _rmAnnotateRuleStatus(Map entry, boolean treeReadable, Map liveApps) {
     def idInt
     try { idInt = (entry.id instanceof Number) ? entry.id.intValue() : entry.id?.toString()?.toInteger() }
     catch (Exception ignored) { idInt = null }
     def node = (treeReadable && idInt != null && liveApps != null) ? liveApps[idInt] : null
     if (node == null) {
         entry.status = "unknown"
-        return
+        return null
     }
-    if (node.type instanceof String && node.type) {
-        entry.type = node.type
-        if (node.type.startsWith("Rule-5.")) entry.rmVersion = "5.x"
-        else if (node.type.startsWith("Rule-4.")) entry.rmVersion = "4.x"
-    }
+    if (node.type instanceof String && node.type) entry.type = node.type
     def disabledRaw = node.disabled
     def cleanApps = stripAppConfigHtml(node.name)
     def cleanRm = stripAppConfigHtml(entry.label)
@@ -22242,7 +22403,7 @@ private void _rmAnnotateRuleStatus(Map entry, boolean treeReadable, Map liveApps
         if (cleanRm == null) missing << "RMUtils label"
         mcpLog("warn", "rm-interop", "_rmAnnotateRuleStatus: rule ${entry.id} has incomplete node data (missing ${missing.join(', ')}); status unknown")
         entry.status = "unknown"
-        return
+        return null
     }
     def disabled = disabledRaw == true
     def paused = false
@@ -22257,8 +22418,34 @@ private void _rmAnnotateRuleStatus(Map entry, boolean treeReadable, Map liveApps
         entry.label = _rmStripTrailingDecoration(entry.label, "(Stopped)")
         entry.name = _rmStripTrailingDecoration(entry.name, "(Stopped)")
     }
+    _rmApplyRuleStatus(entry, disabled, paused, stopped)
+    return (paused || stopped) ? [appId: idInt, disabled: disabled, paused: paused, stopped: stopped] : null
+}
+private boolean _rmSettleRuleStatusFromState(Map entry, Map flags) {
+    boolean paused = flags.paused
+    boolean stopped = flags.stopped
+    boolean fromState = true
+    try {
+        Map status = _appStatusFlagsRead(flags.appId as Integer)
+        Map statePaused = _appStatusFlag(status, "paused")
+        Map stateStopped = _appStatusFlag(status, "stopped")
+        if (statePaused.missing) throw new IllegalStateException("its status page carried no appState")
+        [statePaused, stateStopped].each { if (it.present && it.value == null) fromState = false }
+        if (statePaused.value != null || !statePaused.present) paused = statePaused.value == true
+        if (stateStopped.value != null || !stateStopped.present) stopped = stateStopped.value == true
+        if (!fromState) mcpLog("warn", "rm-interop", "_rmSettleRuleStatusFromState: rule ${entry.id} has a paused/stopped entry that is not true or false; that flag comes from its appsList name")
+    } catch (Exception e) {
+        fromState = false
+        mcpLog("warn", "rm-interop", "_rmSettleRuleStatusFromState: rule ${entry.id} state read failed (${e.message}); status from its appsList name")
+    }
+    _rmApplyRuleStatus(entry, flags.disabled as boolean, paused, stopped)
+    if (!fromState) entry.statusSource = "name"
+    return fromState
+}
+private void _rmApplyRuleStatus(Map entry, boolean disabled, boolean paused, boolean stopped) {
     entry.disabled = disabled
     entry.paused = paused
+    entry.stopped = stopped
     entry.status = disabled ? "disabled" : (stopped ? "stopped" : (paused ? "paused" : "active"))
 }
 private String _rmStripTrailingDecoration(Object raw, String suffix) {
@@ -22268,159 +22455,268 @@ private String _rmStripTrailingDecoration(Object raw, String suffix) {
     if (!trimmed.endsWith(suffix)) return s
     return trimmed.substring(0, trimmed.length() - suffix.length()).replaceAll(/\s+$/, "")
 }
-private Map _rmRuleIdListArg(Object raw) {
+private List<Integer> _rmRuleIdListArg(Object raw, boolean visualRules = false) {
     if (raw == null) throw new IllegalArgumentException("ruleId is required")
     def rawList = (raw instanceof List) ? raw : [raw]
-    if (rawList.isEmpty()) throw new IllegalArgumentException("ruleId array must not be empty")
+    String find = "Find rule ids with ${_rmRuleIdSources(visualRules)}."
+    if (rawList.isEmpty()) throw new IllegalArgumentException("ruleId array must not be empty: name one rule id or more. ${find}")
     List<Integer> ids = []
     rawList.each { id ->
-        def n = _rmCoerceRuleId(id)
+        def n = _exactIntId(id)
         if (n == null) {
-            throw new IllegalArgumentException("ruleId '${id}' is not an integer-valued rule id. Use hub_list_rules to find valid ids.")
+            throw new IllegalArgumentException("${_idShown(id)} is not a valid rule id for ruleId (a positive whole number within the hub's id range). ${find}")
         }
         if (!ids.contains(n)) ids << n
     }
-    Boolean verified = null
-    if (ids.size() > 1) {
-        def valid = _rmValidRuleIds()
-        if (valid != null) {
-            verified = true
-            def unknown = ids.findAll { !valid.contains(it) }
-            if (unknown) {
-                throw new IllegalArgumentException("ruleId array contains id(s) that are not existing RM rules: ${unknown.join(', ')}. Nothing was dispatched. Verify ids via hub_list_rules and re-issue the batch.")
-            }
-        } else {
-            verified = false
-            mcpLog("warn", "rm-interop", "_rmRuleIdListArg: multi-id existence check SKIPPED (rule list unverifiable) for ids ${ids.join(', ')}")
-        }
-    }
-    return [ids: ids, idsVerified: verified]
+    return ids
 }
 def toolRunRmRule(args) {
     if (args?.ruleId == null) throw new IllegalArgumentException("ruleId is required")
-    def idArg = _rmRuleIdListArg(args.ruleId)
-    List<Integer> ruleIds = idArg.ids
-    ruleIds.each { _requireUnprotectedAppMutation(it, "change rule runtime") }
-    def action = args?.action ?: "rule"
-    if (action == "stop" || action == "start" || action == "actions") {
-        boolean runActions = (action == "actions")
-        def perRule = { Integer id -> runActions ? _rmRunActionsButton(id) : _rmToggleStopped(id, action) }
-        String verb = runActions ? "runAction button" : "stopRule toggle"
-        if (ruleIds.size() == 1) {
-            def single = perRule(ruleIds[0])
-            if (single instanceof Map) single.ruleIds = ruleIds
-            return single
-        }
-        def results = []
-        List remaining = []
-        boolean budgetPaused = false
-        for (int i = 0; i < ruleIds.size(); i++) {
-            if (i > 0 && _timeBudgetExceeded(args?.__reqT0 as Long)) {
-                budgetPaused = true
-                remaining = ruleIds.subList(i, ruleIds.size()).collect { it }
-                break
-            }
-            results << perRule(ruleIds[i])
-        }
-        List failed = []
-        results.eachWithIndex { r, i -> if (r?.success != true) failed << ruleIds[i] }
-        def out = [
-            success: failed.isEmpty() && !budgetPaused,
-            partial: budgetPaused || (!failed.isEmpty() && failed.size() < results.size()),
-            ruleIds: ruleIds,
-            rmAction: "${verb} x${results.size()}".toString(),
-            results: results
-        ]
-        if (idArg.idsVerified != null) out.idsVerified = idArg.idsVerified
-        if (failed) {
-            out.failedRuleIds = failed
-            def actionedCount = results.size() - failed.size()
-            out.error = (actionedCount == 0)
-                ? "${verb} failed for EVERY rule in the batch (${failed.join(', ')}); per-rule detail in results[].".toString()
-                : "${verb} failed for rule(s) ${failed.join(', ')} -- the other ${actionedCount} rule(s) in the batch WERE actioned; per-rule detail in results[].".toString()
-            out.note = runActions
-                ? "Re-issue for the failed ids only: a repeat of a succeeded id runs that rule's actions again."
-                : "Re-issue for the failed ids only. A repeat of a succeeded id is safe: the toggle no-ops rules already in the target state."
-        }
-        if (budgetPaused) {
-            out.remainingRuleIds = remaining
-            if (!out.error) out.error = "Response-budget checkpoint: rule(s) ${remaining.join(', ')} were not yet actioned."
-            def reissueIds = (failed + remaining).unique()
-            out.note = "Budget checkpoint -- re-issue with ruleId=[${reissueIds.join(', ')}] to finish${failed ? " (includes the ${failed.size()} failed id(s), not just the un-reached ones)" : ""}; already-actioned rules no-op safely."
-        }
-        return out
+    List<Integer> ruleIds = _rmRuleIdListArg(args.ruleId, true)
+    def action = args?.action
+    if (!(action in ["actions", "stop", "start", "pause", "resume"])) {
+        throw new IllegalArgumentException("${action == null ? 'action is required' : "Invalid action '${action}'"}: 'actions' (runs the rule's actions without its triggers or Required Expression), 'stop', 'start', 'pause' or 'resume'. Nothing was dispatched.")
     }
-    if (action != "rule") throw new IllegalArgumentException("Invalid action '${action}'. Must be 'rule', 'actions', 'stop', or 'start'.")
-    def result = sendRmAction(ruleIds, "runRule", "hub_call_rule action=${action}")
-    if (result instanceof Map && idArg.idsVerified != null) result.idsVerified = idArg.idsVerified
-    return result
+    ruleIds.each { _requireUnprotectedAppMutation(it, "change rule runtime") }
+    Map guard = _rmRequireRuleTargets(ruleIds, "hub_call_rule", true)
+    if (guard.failure) return _rmRunGuardFailure(ruleIds, guard)
+    _rmRefuseDisabled(guard.disabled, 'hub_call_rule action')
+    List<Integer> visual = ruleIds.findAll { _rmIsVisualRuleType('hubitat', guard.types.get(it)) }
+    if (visual && action in ["stop", "start"]) {
+        throw new IllegalArgumentException("Visual Rules have no stop or start; rule(s) ${visual.join(', ')} are Visual Rules. Use action:'pause' or 'resume' for them. Nothing was dispatched.")
+    }
+    List<Integer> classic = action != "actions" ? [] : visual.findAll { Integer id -> guard.types.get(id)?.toString() ==~ /.*\s1(\.\d+)*/ }
+    if (classic) {
+        throw new IllegalArgumentException("Visual Rule Builder 1.0 rules have no run button, so their actions cannot be run; rule(s) ${classic.join(', ')} are 1.0 rules. Pause and resume work on them. Nothing was dispatched.")
+    }
+    boolean runActions = (action == "actions")
+    def perRule = { Integer id ->
+        boolean isVisual = visual.contains(id)
+        if (runActions) return isVisual ? _vrbRunNow(id) : _rmRunActionsButton(id)
+        if (action in ["pause", "resume"]) return isVisual ? _vrbTogglePaused(id, action) : _rmTogglePaused(id, action)
+        return _rmToggleStopped(id, action)
+    }
+    if (ruleIds.size() == 1) {
+        def single = perRule(ruleIds[0])
+        single.ruleIds = ruleIds
+        return single
+    }
+    def results = []
+    List remaining = []
+    boolean budgetPaused = false
+    for (int i in 0..<ruleIds.size()) {
+        if (i > 0 && _timeBudgetExceeded(args?.__reqT0 as Long)) {
+            budgetPaused = true
+            remaining = ruleIds.subList(i, ruleIds.size()).collect { it }
+            break
+        }
+        results << perRule(ruleIds[i])
+    }
+    List failed = []
+    List paused = []
+    List unread = []
+    results.eachWithIndex { r, i ->
+        if (r?.success != true) failed << ruleIds[i]
+        if (r?.paused == true) paused << ruleIds[i]
+        if (r?.pausedUnread == true) unread << ruleIds[i]
+    }
+    def out = [
+        success: failed.isEmpty() && !budgetPaused,
+        partial: failed.size() < results.size() && (budgetPaused || !failed.isEmpty()),
+        ruleIds: ruleIds,
+        rmAction: "${action} x${results.size()}".toString(),
+        results: results
+    ]
+    if (failed) {
+        out.failedRuleIds = failed
+        def actionedCount = results.size() - failed.size()
+        out.error = (actionedCount == 0)
+            ? "${action} failed for EVERY rule ${budgetPaused ? 'reached' : 'in the batch'} (${failed.join(', ')}); per-rule detail in results[].".toString()
+            : "${action} failed for rule(s) ${failed.join(', ')} -- the other ${actionedCount} rule(s) in the batch WERE actioned; per-rule detail in results[].".toString()
+        out.note = runActions
+            ? _rmRunFailedNote(failed, paused)
+            : "Re-issue for the failed ids only. A repeat of a succeeded id is safe: the toggle no-ops rules already in the target state."
+    }
+    if (budgetPaused) {
+        out.remainingRuleIds = remaining
+        if (!out.error) out.error = "Response-budget checkpoint: rule(s) ${remaining.join(', ')} were not yet actioned."
+        if (runActions) {
+            out.note = ("Budget checkpoint -- re-issue with ruleId=[${remaining.join(', ')}] to run the rules not yet reached; leave out the rules already run, or their actions run again." +
+                (failed ? " ${_rmRunFailedNote(failed, paused)}" : "")).toString()
+        } else {
+            def reissueIds = (remaining + failed).unique()
+            out.note = "Budget checkpoint -- re-issue with ruleId=[${reissueIds.join(', ')}] to finish${failed ? " (includes the ${failed.size()} failed id(s), not just the un-reached ones)" : ""}; already-actioned rules no-op safely.".toString()
+        }
+    }
+    if (unread) out.note = ((out.note ? "${out.note} " : "") + "Rule(s) ${unread.join(', ')}: paused state could not be read; the click was sent; if paused, nothing ran -- check with hub_get_rule.").toString()
+    return out
+}
+private String _rmRunFailedNote(List failed, List paused) {
+    List lost = failed - paused
+    String note = paused ? "Rule(s) ${paused.join(', ')} were not run because they are paused; resume them with action:'resume' first. " : ""
+    if (lost) note += "Rule(s) ${lost.join(', ')} failed: read each one's results[] note before running it again, because a run whose answer was lost may already have run the actions. "
+    (note + "A repeat of a succeeded id runs that rule's actions again.").toString()
+}
+private Map _rmRunGuardFailure(List<Integer> ruleIds, Map guard) {
+    Map failure = guard.failure as Map
+    if (ruleIds.size() == 1) return [ruleId: ruleIds[0], dispatched: false] + failure + [ruleIds: ruleIds]
+    Map unreadable = guard.unreadable as Map
+    def rows = ruleIds.collect { id ->
+        unreadable.containsKey(id)
+            ? [success: false, ruleId: id, dispatched: false, error: "The rule could not be looked up (${unreadable.get(id)}), so it was not run.".toString()]
+            : [success: false, ruleId: id, dispatched: false, error: "Not run: another rule in the same call could not be looked up, so none of them was dispatched."]
+    }
+    [success: false, partial: false, ruleIds: ruleIds, results: rows, failedRuleIds: ruleIds, error: failure.error,
+     note: "No rule in this lookup was run; each one's results[] row says why. Retry them once; if the lookup fails again, check that the hub answers with hub_get_info. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
+}
+private Map _rmRequireRuleTargets(List<Integer> ruleIds, String toolName, boolean visualRules = false) {
+    Map<Integer, String> types = [:]
+    List<Integer> missing = []
+    Map<Integer, String> unreadable = [:]
+    Map<Integer, String> notRules = [:]
+    List<Integer> disabled = []
+    ruleIds.each { id ->
+        try {
+            def app = getAppByAppId(id as Long)
+            if (app == null) missing << id
+            else {
+                if (app.disabled == true) disabled << id
+                def typeName = app.appType?.name?.toString()
+                def namespace = app.appType?.namespace
+                if (!typeName) unreadable.put(id, "its app type could not be read")
+                else if (_rmIsRuleAppType(namespace, typeName) || (visualRules && _rmIsVisualRuleType(namespace, typeName))) types.put(id, typeName)
+                else notRules.put(id, typeName)
+            }
+        } catch (Exception e) {
+            unreadable.put(id, (e.message ?: e.toString()).toString())
+        }
+    }
+    String accepts = visualRules ? "Rule Machine rules, Button Rules and Visual Rules" : "Rule Machine rules and Button Rules"
+    String find = "; ${toolName} acts only on ${accepts}. Find rule ids with ${_rmRuleIdSources(visualRules)}. Nothing was dispatched."
+    if (missing) throw new IllegalArgumentException("${_rmNoAppText(missing)}${find}")
+    if (notRules) throw new IllegalArgumentException("${_rmNotRuleText(notRules)}${find}")
+    if (unreadable) {
+        unreadable.each { id, why -> mcpLog("warn", "rm-interop", "${toolName}: app ${id} could not be identified (${why}); nothing dispatched") }
+        return [failure: _rmLookupFailure(unreadable), unreadable: unreadable]
+    }
+    return [types: types, disabled: disabled]
+}
+private String _rmRuleIdSources(boolean visualRules) {
+    "hub_list_rules (Rule Machine)${visualRules ? ',' : ' or'} hub_list_apps(nameFilter:'Button Rule') (Button Rules)${visualRules ? ' or hub_get_visual_rule (Visual Rules)' : ''}"
+}
+private Map _rmLookupFailure(Map reasonsById) {
+    def detail = reasonsById.collect { id, why -> "app ${id}: ${why}" }.join('; ')
+    return [success: false, error: "The target app could not be looked up (${detail}), so nothing was run.".toString(),
+            note: "Nothing was changed. Retry once; if it fails again, check that the hub answers with hub_get_info. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
 }
 private Map _rmRunActionsButton(Integer ruleId) {
+    boolean paused = false
+    String unread = null
+    try { paused = _rmRuntimeFlag(ruleId, "paused") }
+    catch (Exception e) {
+        unread = e.message ?: e.toString()
+        mcpLog("warn", "rm-interop", "hub_call_rule action=actions: rule ${ruleId}'s paused state could not be read (${unread}); clicking runAction anyway", ruleId.toString())
+    }
+    if (paused) {
+        return [success: false, ruleId: ruleId, dispatched: false, paused: true, error: "hub_call_rule action=actions: rule ${ruleId} is paused, and Rule Machine does not run a paused rule's actions, so nothing was run.".toString(),
+                note: "Resume it first with action:'resume', then run its actions. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
+    }
     try {
         _rmClickAppButton(ruleId, "runAction")
     } catch (Exception e) {
-        return [success: false, ruleId: ruleId, error: "hub_call_rule action=actions: runAction button click failed (${e.message})"]
+        return [success: false, ruleId: ruleId, error: "hub_call_rule action=actions: runAction button click failed (${e.message})".toString(),
+                note: "The click may have reached the hub and run the rule's actions before failing. Check the rule's effects and hub_get_logs before retrying, because a retry runs the actions again. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
     }
-    return [success: true, ruleId: ruleId, rmAction: "runAction button"]
+    Map done = [success: true, ruleId: ruleId, rmAction: "runAction button"]
+    if (unread) { done.pausedUnread = true; done.note = "The rule's paused state could not be read (${unread}), so the click was sent; if the rule is paused, Rule Machine ran nothing. Check with hub_get_rule.".toString() }
+    return done
+}
+private boolean _rmRuntimeFlag(Integer ruleId, String name) {
+    Map flag = _appStatusFlag(_appStatusFlagsRead(ruleId), name)
+    if (flag.missing) throw new IllegalStateException("its status page carried no appState")
+    if (flag.present && flag.value == null) throw new IllegalStateException("its ${name} state is neither true nor false")
+    return flag.value == true
 }
 private Map _rmToggleStopped(Integer ruleId, String action) {
-    def status
-    try {
-        status = _rmFetchStatusJson(ruleId)
-    } catch (Exception e) {
-        return [success: false, ruleId: ruleId, error: "hub_call_rule action=${action}: cannot read rule state before toggle (${e.message})"]
-    }
-    def stoppedNow = _readAppStateBoolean(status, "stopped", false)
-    def targetStopped = (action == "stop")
-    if (stoppedNow == targetStopped) {
-        return [
-            success: true,
-            ruleId: ruleId,
-            rmAction: "noop",
-            note: "Rule was already ${action == 'stop' ? 'stopped' : 'running (not stopped)'} -- stopRule button not clicked."
-        ]
-    }
-    try {
-        _rmClickAppButton(ruleId, "stopRule")
-    } catch (Exception e) {
-        return [success: false, ruleId: ruleId, error: "hub_call_rule action=${action}: stopRule button click failed (${e.message})"]
-    }
-    return [
-        success: true,
-        ruleId: ruleId,
-        rmAction: (action == "stop") ? "stopRule button -> state.stopped=true" : "stopRule button -> state.stopped=false (initialize)"
-    ]
+    return _rmToggleButton(ruleId, action, "stopped", "stopRule", action == "stop",
+        action == "stop" ? "stopRule button -> state.stopped=true" : "stopRule button -> state.stopped=false (initialize)")
 }
-private Boolean _readAppStateBoolean(Map status, String name, Boolean fallback) {
-    def entry = (status?.appState ?: []).find { it?.name == name }
-    if (entry == null) return fallback
-    def v = entry.value
-    if (v instanceof Boolean) return v
-    if (v == "true") return true
-    if (v == "false") return false
-    return fallback
+private Map _rmTogglePaused(Integer ruleId, String action) {
+    return _rmToggleButton(ruleId, action, "paused", "pausRule", action == "pause",
+        action == "pause" ? "pausRule button -> state.paused=true" : "pausRule button -> state.paused=false")
+}
+private Map _rmToggleButton(Integer ruleId, String action, String flag, String button, boolean target, String clicked) {
+    return { wrapped ->
+        boolean current
+        try {
+            current = _rmRuntimeFlag(ruleId, flag)
+        } catch (Exception e) {
+            return [success: false, ruleId: ruleId, dispatched: false, error: "hub_call_rule action=${action}: cannot read the rule's ${flag} state before the toggle (${e.message})".toString(),
+                    note: "Nothing was clicked. Retry; hub_get_rule reads the rule's state."]
+        }
+        if (current == target) {
+            return [success: true, ruleId: ruleId, rmAction: "noop",
+                    note: "Rule was already ${target ? flag : 'not ' + flag} -- ${button} button not clicked.".toString()]
+        }
+        try {
+            _rmClickAppButton(ruleId, button)
+        } catch (Exception e) {
+            return [success: false, ruleId: ruleId, error: "hub_call_rule action=${action}: ${button} button click failed (${e.message})".toString(),
+                    note: "Re-issuing is safe: the rule's state is read first and a rule already ${target ? flag : 'not ' + flag} is left alone. Confirm with hub_get_rule or hub_list_rules. See hub_get_tool_guide(section='builtin_app_tools_rules').".toString()]
+        }
+        def out = [success: true, ruleId: ruleId, rmAction: clicked]
+        String renderError = null
+        boolean formOpen = NATIVE_FORM_CONTEXTS.values().any { it?.appId?.toString() == ruleId.toString() && it.expires >= now() }
+        if (!formOpen) try {
+            def pageError = _rmFetchConfigJson(ruleId)?.configPage?.error
+            if (pageError) renderError = "the page reported: ${pageError}".toString()
+        } catch (Exception e) {
+            renderError = e.message ?: e.toString()
+        }
+        def seen
+        try { seen = _rmRuntimeFlag(ruleId, flag) }
+        catch (Exception e) { seen = e.message ?: e.toString() }
+        if (seen != target) {
+            return [success: false, ruleId: ruleId, error: "hub_call_rule action=${action}: the ${button} click was accepted, but the rule's ${flag} state then read ${seen}, not ${target}".toString(),
+                    note: "Another change to the rule may have run at the same time. Read it with hub_get_rule, then send the action again if it is still needed: a rule already in the target state is left alone. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
+        }
+        if (formOpen) out.note = "The rule's ${flag} state changed. Its page was not rendered because a hub_set_rule form session is open on it, so hub_list_rules may show the old status until that session finishes or the page next renders.".toString()
+        if (renderError != null) out.note = "The rule's ${flag} state changed, but re-rendering its page failed (${renderError}), so hub_list_rules may show the old status until the rule's page next renders without an error; hub_get_app_config(appId: ${ruleId}) opens it. hub_get_rule reads the rule's own state.".toString()
+        return out
+    }.call(null)
+}
+private Map _vrbTogglePaused(Integer ruleId, String action) {
+    boolean target = (action == "pause")
+    def compiled = _ruleCompiledState(ruleId)
+    if (!(compiled?.ruleFormat in ["vrb-graph", "vrb-classic"]) || compiled.paused == null) {
+        def why = compiled?.readError ?: "its builder state did not name a paused flag"
+        return [success: false, ruleId: ruleId, dispatched: false, error: "hub_call_rule action=${action}: cannot read the Visual Rule's paused state (${why})".toString(),
+                note: "Nothing was changed. Retry; hub_get_visual_rule reads the rule."]
+    }
+    if (compiled.paused == target) {
+        return [success: true, ruleId: ruleId, rmAction: "noop", note: "Visual Rule was already ${target ? 'paused' : 'not paused'} -- not changed."]
+    }
+    Map sent
+    try {
+        sent = _vrbSetPaused(ruleId, target)
+    } catch (Exception e) {
+        sent = [success: false, error: "pause endpoint failed: ${e.message}"]
+    }
+    if (sent.success == true) {
+        def after = _ruleCompiledState(ruleId)
+        String answered = sent.confirmed == true ? "reported success" : "gave no success verdict"
+        if (after?.paused != target) {
+            sent = [success: false, error: (after?.paused == null ? "the pause endpoint ${answered} and the rule's paused state could not be read, so the change could not be confirmed" : "the pause endpoint ${answered} and the rule then read paused=${after.paused}").toString()]
+        }
+    }
+    if (sent.success != true) return [success: false, ruleId: ruleId, error: "hub_call_rule action=${action}: ${sent.error}".toString(),
+        note: "Re-issuing is safe: the Visual Rule's state is read first and a rule already ${target ? 'paused' : 'not paused'} is left alone. Confirm with hub_get_rule (Visual Rules are not in hub_list_rules). See hub_get_tool_guide(section='builtin_app_tools_rules').".toString()]
+    return [success: true, ruleId: ruleId, rmAction: "ruleBuilderPause -> ${target}".toString()]
 }
 private Object _rmGetStateEditAct(Integer appId) {
     def status = _rmFetchStatusJson(appId)
     def entry = (status?.appState ?: []).find { it?.name?.toString() == "editAct" }
     return entry?.value
-}
-def toolSetRulePaused(args) {
-    if (args?.ruleId == null) throw new IllegalArgumentException("ruleId is required")
-    if (args?.paused == null) throw new IllegalArgumentException("paused (boolean) is required: true=pause, false=resume")
-    Boolean paused
-    if (args.paused instanceof Boolean) paused = args.paused
-    else if (args.paused == "true") paused = true
-    else if (args.paused == "false") paused = false
-    else throw new IllegalArgumentException("paused must be boolean true/false (got: ${args.paused})")
-    def idArg = _rmRuleIdListArg(args.ruleId)
-    List<Integer> ruleIds = idArg.ids
-    ruleIds.each { _requireUnprotectedAppMutation(it, "change rule runtime") }
-    def result = paused ? sendRmAction(ruleIds, "pauseRule", "hub_set_rule_paused")
-                        : sendRmAction(ruleIds, "resumeRule", "hub_set_rule_paused")
-    if (result instanceof Map && idArg.idsVerified != null) result.idsVerified = idArg.idsVerified
-    if (result instanceof Map) result.paused = paused
-    return result
 }
 def toolSetRmRuleBoolean(args) {
     if (args?.ruleId == null) throw new IllegalArgumentException("ruleId is required")
@@ -22436,11 +22732,33 @@ def toolSetRmRuleBoolean(args) {
         throw new IllegalArgumentException("value must be boolean true/false (or the string 'true'/'false'), got: ${args.value}")
     }
     def rmAction = resolved ? "setRuleBooleanTrue" : "setRuleBooleanFalse"
-    def idArg = _rmRuleIdListArg(args.ruleId)
-    idArg.ids.each { _requireUnprotectedAppMutation(it, "set rule private boolean") }
-    def result = sendRmAction(idArg.ids as List, rmAction, "hub_set_rule_private_boolean value=${resolved}")
-    if (result instanceof Map && idArg.idsVerified != null) result.idsVerified = idArg.idsVerified
-    return result
+    List<Integer> ruleIds = _rmRuleIdListArg(args.ruleId)
+    ruleIds.each { _requireUnprotectedAppMutation(it, "set rule private boolean") }
+    Map guard = _rmRequireRuleTargets(ruleIds, "hub_set_rule_private_boolean")
+    if (guard.failure) return guard.failure + [ruleIds: ruleIds]
+    _rmRefuseDisabled(guard.disabled, 'private boolean change')
+    Map sent = sendRmAction(ruleIds, rmAction, "hub_set_rule_private_boolean value=${resolved}")
+    if (sent.success != true) return sent
+    return { wrapped ->
+        Map seen = [:]
+        for (attempt in 0..<5) {
+            if (attempt > 0) pauseExecution(500)
+            ruleIds.findAll { seen.get(it) != resolved }.each { id ->
+                try { seen.put(id, _appStatusFlag(_appStatusFlagsRead(id), 'private').value) }
+                catch (Exception unread) { seen.put(id, "unreadable (${unread.message ?: unread.toString()})".toString()) }
+            }
+            if (ruleIds.every { seen.get(it) == resolved }) return sent
+        }
+        List off = ruleIds.findAll { seen.get(it) != resolved }
+        sent + [success: false, unconfirmedRuleIds: off,
+            error: "The ${rmAction} dispatch was accepted, but the private boolean of rule(s) ${off.join(', ')} then read ${off.collect { seen.get(it) }.join(', ')}, not ${resolved}.".toString(),
+            note: "Read each rule with hub_get_rule (health.privateBoolean) before sending the value again; setting a value a rule already has changes nothing. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
+    }.call(null)
+}
+private void _rmRefuseDisabled(List<Integer> disabled, String what) {
+    if (!disabled) return
+    boolean many = disabled.size() > 1
+    throw new IllegalArgumentException("${many ? 'Rules' : 'Rule'} ${disabled.join(', ')} ${many ? 'are' : 'is'} disabled, and a disabled rule ignores every ${what}. Enable ${many ? 'them' : 'it'} first with hub_set_app_disabled(appId: <ruleId>, disabled: false). Nothing was dispatched.".toString())
 }
 private Map sendRmAction(List<Integer> ruleIds, String rmAction, String logContext) {
     def appLabel = app?.label ?: "MCP Rule Server"
@@ -22453,23 +22771,16 @@ private Map sendRmAction(List<Integer> ruleIds, String rmAction, String logConte
     } catch (Throwable e) {
         def m = e.message ?: e.toString()
         mcpLog("error", "rm-interop", "${logContext} failed for rule(s) ${ruleIds.join(', ')}: ${m}")
-        return [success: false, error: "RMUtils.sendAction failed: ${m}", note: _rmSendActionErrorNote(rmAction, ruleIds, m)]
+        return [success: false, ruleIds: ruleIds, error: "RMUtils.sendAction failed: ${m}", note: _rmSendActionErrorNote(ruleIds, m)]
     }
 }
-private String _rmExcessiveLoadMarker() { "excessive hub load" }
-private String _rmSendActionErrorNote(String rmAction, List<Integer> ruleIds, String message) {
+private String _rmSendActionErrorNote(List<Integer> ruleIds, String message) {
+    if (_loadLimiterRefusedMessage(message)) {
+        return "The hub's per-app load limiter refused the dispatch, so nothing was changed. Reset the hub's app runtime statistics (hub_delete_logs(mode='appRuntimeStats', confirm=true), or the server's automatic reset) and retry."
+    }
     def base = "Verify the ruleId is valid (use hub_list_rules) and Rule Machine is installed."
     if (ruleIds.size() > 1) {
-        base = "${base} NOTE: this was a LIST dispatch (${ruleIds.join(', ')}) -- part of the set may already have been actioned; verify per-rule state via hub_list_rules before retrying (a blind retry re-fires already-actioned rules)."
-    }
-    if (message && message.toLowerCase().contains(_rmExcessiveLoadMarker())) {
-        if (rmAction == "pauseRule" || rmAction == "resumeRule") {
-            def verb = (rmAction == "resumeRule") ? "resume" : "pause"
-            def perRule = (ruleIds.size() == 1) ? "hub_set_rule(operation:'form', rule_id:${ruleIds[0]}, args:{steps:[{kind:'open'}]}, confirm:true), then activate the returned pausRule control"
-                                                : "hub_set_rule(operation:'form', rule_id:<id>, args:{steps:[{kind:'open'}]}, confirm:true), then activate the returned pausRule control per rule (${ruleIds.join(', ')}) -- CHECK EACH RULE'S CURRENT STATE FIRST via hub_list_rules: the batch went out in one RMUtils dispatch and part of it may already have been actioned, and clicking pausRule on a rule the batch already ${verb}d UNDOES that rule"
-            return "RMUtils hit the hub's per-app load limiter. To ${verb} the rule now, use its page button instead: ${perRule}. pausRule is a single toggle; clicking it on a paused rule resumes it. ${base}"
-        }
-        return "RMUtils hit the hub's per-app load limiter, so the action was not dispatched. ${base}"
+        base = "${base} NOTE: this was a LIST dispatch (${ruleIds.join(', ')}) -- part of the set may already have been set; check each rule's privateBoolean with hub_get_rule before retrying."
     }
     return base
 }
@@ -22516,17 +22827,6 @@ private Map _collectLiveApps() {
     parsed.apps.each { walk(it) }
     if (!complete) mcpLog("warn", "rm-interop", "_collectLiveApps: /hub2/appsList contains malformed app nodes; absence cannot be established")
     return complete ? apps : null
-}
-private Integer _rmCoerceRuleId(Object id) {
-    try {
-        if (id instanceof Number) {
-            return (id.doubleValue() == id.longValue()) ? id.intValue() : null
-        }
-        def s = id?.toString()?.trim()
-        if (!s) return null
-        def bd = new BigDecimal(s)
-        return (bd.stripTrailingZeros().scale() <= 0) ? bd.intValue() : null
-    } catch (Exception ignored) { return null }
 }
 private List _rmCollectTriggerIndices(Integer appId) {
     def status = _rmFetchStatusJson(appId)
@@ -22605,8 +22905,7 @@ Map _rmDeleteAction(Integer appId, Integer actionIdx, boolean skipStructuralChec
         throw new IllegalStateException("removeAction(${actionIdx}) blocked: rule ${appId} has state.editAct=${stuckEditAct} set from a prior interrupted action edit. RM 5.1 silently no-ops delAct clicks until this clears. Recovery options: (a) wait ~60s and retry (RM's stale-state timeout -- UNVERIFIED for this marker: an artificially-set editAct observed live did NOT clear after 5+ minutes); (b) open the rule in the Hubitat UI and finish or cancel the open action editor. Verified live on fw 2.5.1.135: cancelBtn/cancelAct clicks, updateRule, and an in-place hub_restore_backup do NOT clear a stuck editAct (restore-in-place rewrites settings, not app state) -- if (a) and (b) fail, delete the rule, then hub_restore_backup(scope='source', backupKey='<a recent rm-rule snapshot for this rule>', confirm=true), which RECREATES it with fresh state.")
     }
     def sType = settingsByName["actSubType.${actionIdx}".toString()]?.value?.toString()
-    def structuralSubTypes = ["getIfThen", "getElseIf", "getElse", "getEndIf", "getRepeat", "getWhile", "getStopRepeat"]
-    if (sType in structuralSubTypes && !skipStructuralCheck) {
+    if (_rmActTypeForStructuralSubType(sType) != null && !skipStructuralCheck) {
         def humanKind = [
             "getIfThen": "IF",
             "getElseIf": "ELSE-IF",
@@ -22614,11 +22913,13 @@ Map _rmDeleteAction(Integer appId, Integer actionIdx, boolean skipStructuralChec
             "getEndIf": "END-IF",
             "getRepeat": "Repeat",
             "getWhile": "Repeat-While",
-            "getStopRepeat": "End-Repeat"
+            "getUntil": "Repeat-Until",
+            "getRepeatWhile": "Repeat-While",
+            "getEndRepeat": "END-REP"
         ][sType] ?: sType
         def orderedIndices = _rmOrderedActionIndices(appId)
         if (orderedIndices == null) {
-            throw new IllegalStateException("removeAction(${actionIdx}) blocked: action ${actionIdx} is a structural ${humanKind} row and the rule's compiled action order (ruleBuilderJson actionList) is unavailable, so the deletion's effect on block balance cannot be verified -- the settings scan can be masked by leftover rows. Retry once ruleBuilderJson answers (hub_get_rule_health lists the read failure under checkErrors), or use replaceActions to rebuild the action list atomically. RM is not touched.")
+            throw new IllegalStateException("removeAction(${actionIdx}) blocked: action ${actionIdx} is a structural ${humanKind} row and the rule's compiled action order (ruleBuilderJson actionList) is unavailable, so the deletion's effect on block balance cannot be verified -- the settings scan can be masked by leftover rows. Retry once ruleBuilderJson answers (hub_get_rule lists the read failure under health.checkErrors). RM is not touched.")
         }
         def currentIssues = _rmStructuralIssuesFromSequence(
             _rmStructuralSequenceFromSettings(settingsByName, ([] as Set), orderedIndices))
@@ -22626,7 +22927,7 @@ Map _rmDeleteAction(Integer appId, Integer actionIdx, boolean skipStructuralChec
             _rmStructuralSequenceFromSettings(settingsByName, ([actionIdx] as Set), orderedIndices))
         def newIssues = projectedIssues - currentIssues
         if (newIssues) {
-            throw new IllegalArgumentException("removeAction(${actionIdx}) blocked: action ${actionIdx} is a structural ${humanKind}; removing it would introduce a new structural-balance issue (${newIssues.first()}). Remove the matching opener/closer first, or use replaceActions to rebuild the action list atomically. RM is not touched.")
+            throw new IllegalArgumentException("removeAction(${actionIdx}) blocked: action ${actionIdx} is a structural ${humanKind}; removing it would introduce a new structural-balance issue (${newIssues.first()}). Removing either half of a balanced pair alone is refused, so remove both together: one hub_set_rule(operation:'update') batch that deletes both rows (its balance is checked once, after the batch), or the Hubitat UI. RM is not touched.")
         }
     }
     _rmClickAppButton(appId, actionIdx.toString(), "delAct", "selectActions")
@@ -23020,7 +23321,7 @@ private Map _rmDecodeRuleExport(Integer ruleId, Object raw) {
     def payload = new groovy.json.JsonSlurper().parseText(raw)
     def identity = payload instanceof Map && payload.appReplacements instanceof Map ? payload.appReplacements.find { key, value -> key.toString() == ruleId.toString() }?.value : null
     def data = payload instanceof Map && payload.appData instanceof Map ? payload.appData.find { key, value -> key.toString() == ruleId.toString() }?.value : null
-    if (!(identity instanceof Map) || identity.appTypeNamespace != 'hubitat' || !(identity.appTypeName in ['Rule-5.1', 'Button Rule-5.1']) ||
+    if (!(identity instanceof Map) || !_rmIsEditableRuleType(identity.appTypeNamespace, identity.appTypeName) ||
         !identity.parentAppInstalledAppId?.toString()?.isLong() || identity.parentAppInstalledAppId.toString().toLong() <= 0L ||
         !(payload.deviceReplacements instanceof Map) || !(data instanceof Map) || !(data.state instanceof Map) ||
         ['actions', 'capabstrue', 'capabsfalse', 'eval'].any { data.state.get(it) != null && !(data.state.get(it) instanceof Map) } ||
@@ -23180,7 +23481,8 @@ private Map _rmBuildRuleSnapshot(Integer ruleId, String reason, String activePag
             }
         }
     }
-    if (detectedAppType == "rule_machine" && config != null && (configAppName?.toString() ==~ /Rule-[0-9.]+/)) {
+    boolean ruleMachineExport = detectedAppType == "rule_machine" && config != null && (configAppName?.toString() ==~ /Rule-[0-9.]+/)
+    if (ruleMachineExport) {
         def evalState = (status?.appState instanceof List) ? (status.appState as List).find { it instanceof Map && it.name == "eval" }?.value : null
         if (evalState instanceof Map && (evalState as Map)["0"] instanceof List && !((evalState as Map)["0"] as List).isEmpty()) {
             snapshot.nativeExportSkipped = "the rule has a Required Expression, which Hubitat's App Cloner does not export"
@@ -23256,30 +23558,6 @@ private Map _rmSoftDeleteApp(Integer appId) {
         return [success: true, raw: responseText.take(200)]
     }
     return parsed
-}
-private Map _rmReadLocalVarsMap(Integer appId) {
-    def status
-    try {
-        status = _rmFetchStatusJson(appId)
-    } catch (Exception e) {
-        return [ok: false, vars: [:], error: "${e.class.simpleName}: ${e.message ?: e.toString()}"]
-    }
-    def appState = status?.appState
-    if (appState != null && !(appState instanceof List)) {
-        if (appState instanceof Map ? !appState.isEmpty() : true) {
-            def shapeLabel = (appState instanceof Map) ? "a Map" : "a non-List value"
-            mcpLog("warn", "rm-native", "_rmReadLocalVarsMap: app ${appId} statusJson appState is ${shapeLabel} (expected a List of {name,value} entries) -- treating as a read failure; the allLocalVars contract may have changed.")
-            return [ok: false, vars: [:], error: "statusJson appState was ${shapeLabel}, not the expected List of entries -- cannot read local variables (the allLocalVars contract may have changed)"]
-        }
-        return [ok: true, vars: [:]]
-    }
-    def raw = (appState ?: []).find { it?.name?.toString() == "allLocalVars" }?.value
-    def live = [:]
-    (appState ?: []).each { e ->
-        def n = e?.name?.toString()
-        if (n?.startsWith("lv_") && e.value instanceof Map) live.put(n.substring(3), e.value)
-    }
-    return [ok: true, vars: (raw instanceof Map) ? raw : [:], live: live]
 }
 Set _rmCollectPageInputNames(Integer appId, String pageName, Map cache = null) {
     def cfg = _rmFetchConfigJson(appId, pageName, cache)
@@ -23408,8 +23686,8 @@ private Map _rmTokSetExpression(Integer appId, List target) {
 private Map _rmConditionTexts(Map state) {
     def out = [:]
     if (state?.get("capabsfalse") instanceof Map) (state.get("capabsfalse") as Map).each { id, txt ->
-        out.put(id?.toString(), txt?.toString()?.replaceAll(/\(\s*<[A-Za-z][^>]*>[^()]*<\/[A-Za-z]+>\s*\)/, "")
-            ?.replaceAll(/<\/?[A-Za-z!][^>]*>/, "")?.replaceAll(/\s+/, " ")?.trim())
+        out.put(id?.toString(), stripHtmlTags(txt?.toString()?.replaceAll(/\(\s*<[A-Za-z][^>]*>[^()]*<\/[A-Za-z]+>\s*\)/, ""))
+            ?.replaceAll(/\s+/, " ")?.trim())
     }
     return out
 }
@@ -23559,7 +23837,7 @@ private List _rmRequiredTokens(Integer appId) {
 private Integer _rmReplayConditionSlot(Integer appId, Map srcSettings, int srcIdx, Closure writeST, Map cache) {
     Integer newIdx = null
     def written = [] as Set
-    for (int iter = 0; iter < 30; iter++) {
+    for (int iter in 0..<30) {
         def inputs = (_rmFetchConfigJson(appId, "STPage", cache)?.configPage?.sections ?: []).collectMany { it?.input ?: [] }
         if (newIdx == null) {
             def rc = inputs.find { it?.name?.toString()?.startsWith("rCapab_") }
@@ -23694,7 +23972,8 @@ Map _rmRestoreRequiredExpression(Integer appId, Map snapshot) {
             builtCount = 1
             if (snapTokens.size() > 1) _rmTokEnterEditor(appId, cache)
         }
-        if (liveCommitted || snapTokens.size() > 1) {
+        boolean appendTokens = liveCommitted || snapTokens.size() > 1
+        if (appendTokens) {
             def prefix = liveCommitted ? [] : (firstCond > 0 ? snapTokens[0..<firstCond] : [])
             def rest = liveCommitted ? snapTokens : snapTokens.subList(firstCond + 1, snapTokens.size())
             prefix.eachWithIndex { tok, i -> _rmTokInsert(appId, i, _rmTokenValue(tok), writeST, hrefParams, cache) }
@@ -23845,66 +24124,58 @@ def toolDeleteNativeApp(args) {
         ]
     }
 }
-def toolCheckRuleHealth(args) {
-    if (args?.appId == null) throw new IllegalArgumentException("appId is required")
-    def appId = normalizeRuleId(args.appId)
-    def source = (args?.source != null ? args.source.toString() : "auto")
-    if (!(source in ["auto", "ruleBuilderJson", "configPage"])) {
-        throw new IllegalArgumentException("source must be one of: auto (default), ruleBuilderJson, configPage")
+def toolGetNativeRule(args) {
+    def raw = args?.ruleId
+    if (raw == null) throw new IllegalArgumentException("ruleId is required")
+    Long id = normalizeRuleId(raw) as Long
+    Map docArgs = [ruleId: id, localVariables: true]
+    ['sections', 'cursor', 'limit'].each { key -> if (args.containsKey(key)) docArgs.put(key, args.get(key)) }
+    Map read = _ndDocumentArgs(docArgs, ['actions', 'conditions', 'triggers', 'expressions', 'settings', 'localVariables'], 'hub_get_rule')
+    def target
+    try { target = getAppByAppId(id) }
+    catch (Exception lookup) {
+        mcpLogError("rm-native", "hub_get_rule lookup failed for app ${id}", lookup)
+        String why = lookup.message ?: lookup.toString()
+        String retry = "The read does not open the rule's page or change its configuration, so retrying once is safe. If it fails again, check that the hub answers with hub_get_info. See hub_get_tool_guide(section='builtin_app_tools_rules')."
+        Map health = _rmCheckRuleHealth(id as Integer)
+        if (health.unreadable == true) return [success: false, ruleId: id, error: "Rule ${id} could not be read: ${why}".toString(), note: retry]
+        String unread = "Rule ${id} could not be identified (${why}), so its document and local variables were not read; its health was read without it.".toString()
+        if (read.sections) return [success: false, health: health, ruleId: id, error: unread, localVariables: null, note: retry]
+        return [health: health, ruleId: id, localVariables: null, documentError: unread, note: retry]
     }
-    def result = _rmCheckRuleHealth(appId, source)
-    def status = null
-    try {
-        status = _rmFetchStatusJson(appId)
-        result.eventSubscriptionCount = (status?.eventSubscriptions instanceof List) ? status.eventSubscriptions.size() : 0
-        result.scheduledJobCount = (status?.scheduledJobs instanceof List) ? status.scheduledJobs.size() : 0
-    } catch (Exception statusErr) {
-        result.eventSubscriptionCount = null
-        result.scheduledJobCount = null
-        def checkErrors = (result.checkErrors instanceof List) ? result.checkErrors : []
-        checkErrors << "statusJson: ${statusErr.message ?: statusErr.toString()}".toString()
-        result.checkErrors = checkErrors
+    if (target == null) throw new IllegalArgumentException(_rmMissingAppText(id))
+    String typeName = target.appType?.name?.toString()
+    def namespace = target.appType?.namespace
+    if (_rmIsEditableRuleType(namespace, typeName)) return toolGetRuleDocument(docArgs)
+    boolean basicRule = _classicAppFormat(namespace, typeName) == 'basic-rule'
+    if (basicRule && read.paged) throw new IllegalArgumentException("A Basic Rule's settings are returned whole; omit cursor and limit.")
+    Map result = [health: _rmCheckRuleHealth(id as Integer), ruleId: id, localVariables: null]
+    if (basicRule) {
+        if ('settings' in read.sections) {
+            try { result.settings = _ndSettings(id) }
+            catch (Exception settingsFailure) {
+                String why = (settingsFailure.message ?: settingsFailure.toString()).toString()
+                return [success: false, health: result.health, ruleId: id, settings: null, settingsError: why, localVariables: null,
+                        error: "Rule ${id} could not be read: ${why}".toString(),
+                        note: "The read does not open the rule's page or change its configuration, so retrying once is safe. If it fails again, check that the hub answers with hub_get_info. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
+            }
+        }
+        return result
     }
-    def rawLabel = result.label?.toString()
-    Boolean pausedVerdict = result.paused instanceof Boolean ? result.paused :
-        (status != null ? _readAppStateBoolean(status, "paused", null) : null)
-    Boolean stoppedVerdict = status != null ? _readAppStateBoolean(status, "stopped", null) : null
-    boolean visual = result.ruleFormat in ["vrb-classic", "vrb-graph"]
-    while (!visual && rawLabel != null) {
-        def decoration = rawLabel =~ /<[^>]+>\s*\((Paused|Stopped)\)\s*(?:<\/[^>]+>\s*)*$/
-        if (!decoration.find()) break
-        if (decoration.group(1) == "Stopped") {
-            if (stoppedVerdict == null) stoppedVerdict = true
-        } else if (pausedVerdict == null) pausedVerdict = true
-        rawLabel = rawLabel.substring(0, decoration.start()).trim()
-    }
-    if (stoppedVerdict == null && status != null) stoppedVerdict = false
-    result.stopped = stoppedVerdict
-    result.paused = pausedVerdict
-    if (!visual && rawLabel != null) result.label = rawLabel.replaceAll(/<[^>]+>/, "").trim()
-    return result
-}
-def toolListRuleLocalVariables(args) {
-    if (args?.appId == null) throw new IllegalArgumentException("appId is required")
-    def appId = normalizeRuleId(args.appId)
-    def lvRead = _rmReadLocalVarsMap(appId)
-    if (!lvRead.ok) {
-        throw new IllegalStateException("hub_list_rule_local_variables: could not read rule ${appId} status (${lvRead.error}).")
-    }
-    def localVariables = []
-    lvRead.vars.each { lvName, lvMeta ->
-        def live = lvRead.live?.get(lvName?.toString())
-        localVariables << _rmPublicLocalVariable(lvName?.toString(), [
-            type: (lvMeta instanceof Map ? lvMeta?.type?.toString() : null),
-            value: (live instanceof Map && live.containsKey("value")) ? live.value : (lvMeta instanceof Map ? lvMeta?.value : null)
-        ])
-    }
-    localVariables = localVariables.sort { it.name }
-    return [appId: appId, localVariables: localVariables, total: localVariables.size()]
+    result.note = _rmIsVisualRuleType(namespace, typeName) ? "A Visual Rule's definition is read with hub_get_visual_rule." :
+        (_rmIsRuleAppType(namespace, typeName) ? "Only a Rule Machine 5.1 rule or Button Rule has a document; this rule returns its health alone. Read its configuration with hub_get_app_config(includeStatus: true)." :
+            "hub_get_rule reads Rule Machine rules, Button Rules and Basic Rules; for this app it returns its health alone. Read its configuration and App Status with hub_get_app_config(includeStatus: true).")
+    result
 }
 Map _rmPublicLocalVariable(String name, Map row) {
     Map result = [name: name, type: row?.type, value: row?.value]
     if (_appConfigMasksSetting(name, row?.type == 'boolean' ? 'bool' : 'text', row?.value)) { result.value = null; result.redacted = true }
+    else if (_redactsAccessTokens() && name ==~ /(?i)access_?token/ && row?.value instanceof CharSequence) { result.value = _accessTokenRedactedMarker(); result.redacted = true }
+    else if (row?.value instanceof CharSequence) {
+        result.value = _ruleSecretsMasked(row.value, [names: [], codes: []])
+        if (_redactsAccessTokens()) result.value = _redactAccessTokens(result.value)
+        if (result.value?.toString() != row.value.toString()) result.redacted = true
+    }
     result
 }
 private boolean _rmReusableBackupFileMatches(Map entry, Integer ruleId) {
@@ -23955,7 +24226,8 @@ private Map _rmBackupBeforeEditLocked(Integer ruleId, String reason) {
     if (recent != null && getAppByAppId(ruleId as Long) == null) {
         throw new IllegalArgumentException("No rule/app with id ${ruleId} exists on this hub. Nothing was changed. Use hub_list_rules for valid ids. See hub_get_tool_guide(section='builtin_app_tools_crud').")
     }
-    if (recent != null && !_rmReusableBackupFileMatches(recent.value as Map, ruleId)) {
+    boolean staleRecent = recent != null && !_rmReusableBackupFileMatches(recent.value as Map, ruleId)
+    if (staleRecent) {
         def staleFile = recent.value?.fileName?.toString()
         mcpLog("warn", "rm-native", "Recent backup ${recent.key} for rule ${ruleId} is missing or does not match its manifest; discarding the stale handle and taking a fresh baseline")
         try { unlinkItemBackupManifestFile(staleFile, recent.key?.toString()) }
@@ -23975,16 +24247,16 @@ private Map _rmBackupBeforeEditLocked(Integer ruleId, String reason) {
 private List _naCreateTypes() { _appTypeRegistry().keySet().findAll { it != 'visual_rule' }.toList() }
 private Map _naOperationSchema(String operation) {
     if (operation == 'create') return [type: 'object', additionalProperties: false, properties: [
-        app_type: [type: 'string', enum: _naCreateTypes()], name: [type: 'string', minLength: 1, maxLength: 200], fields: [type: 'object'],
-        controller_id: [type: 'integer', minimum: 1], button_number: [type: 'integer', minimum: 1],
-        event: [type: 'string', enum: ['pushed', 'held', 'doubleTapped', 'released']]], required: ['app_type']]
+        appType: [type: 'string', enum: _naCreateTypes()], name: [type: 'string', minLength: 1, maxLength: 200], fields: [type: 'object'],
+        controllerId: [type: 'integer', minimum: 1], buttonNumber: [type: 'integer', minimum: 1],
+        event: [type: 'string', enum: ['pushed', 'held', 'doubleTapped', 'released']]], required: ['appType']]
     if (operation == 'update') return [type: 'object', additionalProperties: false, properties: [fields: [type: 'object'], page: [type: 'string']], required: ['fields']]
     if (operation == 'form') return _ndOperationSchema('form')
     throw new IllegalArgumentException('Unknown native app operation; use create, update or form')
 }
 Map toolSetNativeApp(Map request) {
     if (request.containsKey('confirm') && !(request.confirm instanceof Boolean)) throw new IllegalArgumentException('confirm must be boolean')
-    if (request.containsKey('app_id')) _ndValidateSchema(request.app_id, [type: 'integer', minimum: 1], 'app_id', true)
+    if (request.containsKey('appId')) _ndValidateSchema(request.appId, [type: 'integer', minimum: 1], 'appId', true)
     if (request.containsKey('args') && !(request.args instanceof Map)) throw new IllegalArgumentException('args must be an object')
     if (!request.containsKey('operation')) {
         if (request.args) throw new IllegalArgumentException('Choose an operation before supplying args')
@@ -23994,39 +24266,40 @@ Map toolSetNativeApp(Map request) {
     String operation = request.operation
     Map schema = _naOperationSchema(operation)
     Map arguments = request.args ?: [:]
-    if (operation == 'create' && arguments.app_type == 'visual_rule') throw new IllegalArgumentException('Visual Rules Builder rules are not classic apps; create them with hub_set_visual_rule')
+    if (operation == 'create' && arguments.appType == 'visual_rule') throw new IllegalArgumentException('Visual Rules Builder rules are not classic apps; create them with hub_set_visual_rule')
     boolean execute = request.confirm == true
     _ndValidateSchema(arguments, schema, 'args', execute)
-    if (operation == 'create' && request.containsKey('app_id')) throw new IllegalArgumentException('create takes no app_id; the new app id is returned')
+    if (operation == 'create' && request.containsKey('appId')) throw new IllegalArgumentException('create takes no appId; the new app id is returned')
     if (!execute) {
         Map properties = [operation: [type: 'string', enum: [operation]], args: schema, confirm: [type: 'boolean'], bestPracticeKey: [type: 'string']]
         List required = ['operation', 'args', 'confirm']
-        if (operation != 'create') { properties.app_id = [type: 'integer', minimum: 1]; required << 'app_id' }
-        return [operation: operation, confirm_required: true, inputSchema: [type: 'object', additionalProperties: false, properties: properties, required: required],
+        if (operation != 'create') { properties.appId = [type: 'integer', minimum: 1]; required << 'appId' }
+        return [operation: operation, confirmRequired: true, inputSchema: [type: 'object', additionalProperties: false, properties: properties, required: required],
             usage: 'Supply these arguments with confirm=true and a recent backup to execute. See set_native_app_reference.']
     }
-    if (operation != 'create' && !request.containsKey('app_id')) throw new IllegalArgumentException('app_id is required')
-    if (operation == 'form') return toolCallAppForm(arguments + [app_id: request.app_id, confirm: true], 'hub_set_native_app')
+    if (operation != 'create' && !request.containsKey('appId')) throw new IllegalArgumentException('appId is required')
+    if (operation == 'form') return toolCallAppForm(arguments + [appId: request.appId, confirm: true], 'hub_set_native_app')
     if (operation == 'create') {
         _naValidateCreate(arguments)
         requireDestructiveConfirm(true)
-        return arguments.app_type == 'button_rule' ? _naCreateButtonRule(arguments) : _naCreate(arguments)
+        return arguments.appType == 'button_rule' ? _naCreateButtonRule(arguments) : _naCreate(arguments)
     }
     _naValidateUpdate(arguments)
     requireDestructiveConfirm(true)
-    return _naUpdate(request.app_id.toString().toLong(), arguments)
+    return _naUpdate(request.appId.toString().toLong(), arguments)
 }
 private void _naValidateCreate(Map args) {
-    List buttonKeys = ['controller_id', 'button_number', 'event']
-    if (args.app_type == 'button_rule') {
+    List buttonKeys = ['controllerId', 'buttonNumber', 'event']
+    if (args.appType == 'button_rule') {
         List missing = buttonKeys.findAll { !args.containsKey(it) }
         if (missing) throw new IllegalArgumentException("button_rule requires ${missing.join(', ')}".toString())
         List extra = ['name', 'fields'].findAll { args.containsKey(it) }
         if (extra) throw new IllegalArgumentException("button_rule takes no ${extra.join(' or ')}: it is created through its Button Controller, then edited with hub_set_rule".toString())
     } else {
         List stray = buttonKeys.findAll { args.containsKey(it) }
-        if (stray) throw new IllegalArgumentException("${stray.join(', ')} apply only to app_type button_rule".toString())
+        if (stray) throw new IllegalArgumentException("${stray.join(', ')} apply only to appType button_rule".toString())
         if (args.containsKey('fields') && !args.get('fields')) throw new IllegalArgumentException('fields must name at least one input; omit it to create the app with its page defaults')
+        if (args.appType == 'button_controller' && !(args.get('fields') instanceof Map && args.get('fields').buttonDev)) throw new IllegalArgumentException("button_controller requires fields.buttonDev, the button device id list its first page saves with. Nothing was created.")
     }
 }
 private void _naValidateUpdate(Map args) {
@@ -24041,11 +24314,11 @@ private Map _naSave(Long id, Map context, Map supplied, String from, boolean exi
     Map page = context
     Map pending = supplied
     boolean changed = false
-    List revealing = supplied.keySet().findAll { context.get('fields').get(it)?.submit_on_change }.collect { it.toString() }
+    List revealing = supplied.keySet().findAll { context.get('fields').get(it)?.submitOnChange }.collect { it.toString() }
     if (_naDone(context) && revealing) {
         Map change = _nfPrepare(id, page, pending, null, 'hub_set_native_app')
         Map answer = _nfExecute(id, change)
-        label = answer.findAll { k, v -> k in ['label_restored', 'label_lost'] }
+        label = answer.findAll { k, v -> k in ['labelRestored', 'labelLost'] }
         changed = true
         posted.addAll(change.defaults)
         rejected.addAll(change.rejected)
@@ -24062,20 +24335,20 @@ private Map _naSave(Long id, Map context, Map supplied, String from, boolean exi
     }
     Map answer = (pending || done) ? _nfExecute(id, plan) : null
     if (answer?.posted) { posted.addAll(plan.defaults); rejected.addAll(plan.rejected) }
-    if (answer?.label_restored || answer?.label_lost) label = answer.findAll { k, v -> k in ['label_restored', 'label_lost'] }
+    if (answer?.labelRestored || answer?.labelLost) label = answer.findAll { k, v -> k in ['labelRestored', 'labelLost'] }
     [answer: answer, done: done, page: page.page.name?.toString(), committed: done == '_action_update|Done|' && answer?.model?.location != null,
      wrote: changed || answer?.posted == true, posted: posted, rejected: rejected] + label
 }
 private void _naLabelResult(Map result, Map saved, List notes) {
-    if (saved.label_restored) {
-        result.label_restored = true
+    if (saved.labelRestored) {
+        result.labelRestored = true
         notes << _nfLabelRestoredNote()
     }
-    if (!saved.label_lost) return
+    if (!saved.labelLost) return
     result.success = false
-    result.fields_not_landed = ((result.fields_not_landed ?: []) + ['label']).unique()
-    result.fields_applied = result.fields_applied - ['label']
-    result.error = ([result.error, _nfLabelLostError(saved.label_lost)] - null).join(' ')
+    result.fieldsNotLanded = ((result.fieldsNotLanded ?: []) + ['label']).unique()
+    result.fieldsApplied = result.fieldsApplied - ['label']
+    result.error = ([result.error, _nfLabelLostError(saved.labelLost)] - null).join(' ')
 }
 private Object _naComparable(Map field, Object value, boolean written) {
     if (value == null || value == '' || (value instanceof Collection && value.isEmpty())) return null
@@ -24092,7 +24365,7 @@ private Map _naReadBack(Long id, Map page, Map written, String pageName = null) 
     Map stored = model.settings instanceof Map ? model.settings : [:]
     List notLanded = written.keySet().findAll { name ->
         Map field = page.get('fields').get(name)
-        def value = field.app_field ? _nfAppValue(model, field.name == 'mode[mode]') : stored.get(name)
+        def value = field.appField ? _nfAppValue(model, field.name == 'mode[mode]') : stored.get(name)
         _naComparable(field, value, false) != _naComparable(field, written.get(name), true)
     }.collect { it.toString() }
     Map rendered = null
@@ -24102,9 +24375,9 @@ private Map _naReadBack(Long id, Map page, Map written, String pageName = null) 
     }
     List consumed = rendered?.page?.name?.toString() == page.page.name?.toString() ? notLanded.findAll { name ->
         Map field = page.get('fields').get(name)
-        !field.app_field && !rendered.get('fields').containsKey(name) && _naComparable(field, stored.get(name), false) == null
+        !field.appField && !rendered.get('fields').containsKey(name) && _naComparable(field, stored.get(name), false) == null
     } : []
-    [model: model, not_landed: notLanded - consumed, consumed: consumed]
+    [model: model, notLanded: notLanded - consumed, consumed: consumed]
 }
 private String _naConsumedNote(List consumed) {
     "The app handled the value written for ${consumed.join(', ')} in its own code instead of storing it; read the page with hub_get_app_config or operation:'form' to see the effect."
@@ -24127,16 +24400,16 @@ private String _naRemoveUnfinished(Long id) {
 private Map _naRefusedCreate(String type, Long childId, String message, String guide, String advice = null, String note = null) {
     String reason = message?.toString()?.replaceFirst(/\.?$/, '.')
     String cleanup = _naRemoveUnfinished(childId)
-    if (cleanup == null) return [success: false, app_type: type, error: "${reason} The new app was removed, so nothing was created${advice ? '; ' + advice : ''}.".toString(),
+    if (cleanup == null) return [success: false, appType: type, error: "${reason} The new app was removed, so nothing was created${advice ? '; ' + advice : ''}.".toString(),
         note: "${note ?: 'Correct the arguments and create again.'}${guide}".toString()]
-    [success: false, app_type: type, app_id: childId, error: "${reason} Removing the unfinished app then failed: ${cleanup}".toString(),
+    [success: false, appType: type, appId: childId, error: "${reason} Removing the unfinished app then failed: ${cleanup}".toString(),
      note: "Delete app ${childId} with hub_delete_native_app before creating again.${guide}".toString()]
 }
 private Map _naBusy(IllegalStateException busy, Map target, String guide) {
     [success: false] + target + [error: busy.message, note: "Wait for the running form operation to finish, then retry.${guide}".toString()]
 }
 private Map _naCreate(Map args) {
-    String type = args.app_type
+    String type = args.appType
     Map reg = _appTypeRegistry()[type]
     String name = args.name?.toString()?.trim() ?: null
     String twice = name && args.get('fields') instanceof Map ? ['origLabel', 'name', 'label'].find { args.get('fields').containsKey(it) } : null
@@ -24145,7 +24418,7 @@ private Map _naCreate(Map args) {
     _requireUnprotectedAppMutation(parentId, 'create a child app under')
     String guide = " See hub_get_tool_guide(section='set_native_app_reference')."
     try { _nfAcquire(parentId) }
-    catch (IllegalStateException busy) { return _naBusy(busy, [app_type: type], guide) }
+    catch (IllegalStateException busy) { return _naBusy(busy, [appType: type], guide) }
     Long childId = null
     try {
         Map child = null
@@ -24159,22 +24432,22 @@ private Map _naCreate(Map args) {
                 ids.remove(type)
                 atomicState.parentAppIds = ids
                 mcpLog('warn', 'rm-native', "hub_set_native_app create of ${type}: parent app ${parentId} renders no page (${unreadable.message}); its cached id was dropped")
-                return [success: false, app_type: type, error: "The ${reg.parentTypeName} app recorded for this type no longer exists. Nothing was created.".toString(),
+                return [success: false, appType: type, error: "The ${reg.parentTypeName} app recorded for this type no longer exists. Nothing was created.".toString(),
                         note: "Retry: the next create finds or installs the ${reg.parentTypeName} app again.${guide}".toString()]
             }
             Map create = parent.controls.values().find { it.kind == 'create_child' && it.value == reg.appName }
             if (!create) {
                 List offered = parent.controls.values().findAll { it.kind == 'create_child' }*.value
-                return [success: false, app_type: type, error: "The ${reg.parentTypeName} page offers no control that creates ${reg.appName}; it offers ${offered ?: 'none'}. Nothing was created.".toString(),
+                return [success: false, appType: type, error: "The ${reg.parentTypeName} page offers no control that creates ${reg.appName}; it offers ${offered ?: 'none'}. Nothing was created.".toString(),
                         note: "Open the ${reg.parentTypeName} app with operation:'form' to see what it offers.${guide}".toString()]
             }
-            Map made = _nfExecute(parentId, _nfPrepare(parentId, parent, [:], create.control_id, 'hub_set_native_app'))
-            if (made.created_mismatch) {
-                mcpLog('warn', 'rm-native', "hub_set_native_app create of ${type}: ${made.created_mismatch}; left in place")
-                return [success: false, app_type: type, app_id: made.created_id, error: "${made.created_mismatch}; it was left in place.".toString(),
-                        note: "Inspect app ${made.created_id} with hub_get_app_config(appId=${made.created_id}) before deleting it with hub_delete_native_app.${guide}".toString()]
+            Map made = _nfExecute(parentId, _nfPrepare(parentId, parent, [:], create.controlId, 'hub_set_native_app'))
+            if (made.createdMismatch) {
+                mcpLog('warn', 'rm-native', "hub_set_native_app create of ${type}: ${made.createdMismatch}; left in place")
+                return [success: false, appType: type, appId: made.createdId, error: "${made.createdMismatch}; it was left in place.".toString(),
+                        note: "Inspect app ${made.createdId} with hub_get_app_config(appId=${made.createdId}) before deleting it with hub_delete_native_app.${guide}".toString()]
             }
-            childId = made.created_id
+            childId = made.createdId
             child = _nfContext(childId, _nfPage(childId))
             if (name) {
                 String labelInput = ['origLabel', 'name', 'label'].find { child.get('fields').containsKey(it) }
@@ -24186,25 +24459,27 @@ private Map _naCreate(Map args) {
             if (childId == null) throw refused
             return _naRefusedCreate(type, childId, refused.message, guide)
         } catch (Exception failure) {
-            mcpLogError('rm-native', "hub_set_native_app create of ${type} failed before its page was saved", failure)
-            if (childId == null) return [success: false, app_type: type, error: failure.message?.toString(),
-                    note: "Check the ${reg.parentTypeName} app with hub_list_apps before retrying: the hub may have created a child anyway.${guide}".toString()]
+            Map masked = _nfFailureLogged(childId, "hub_set_native_app create of ${type} failed before its page was saved".toString(), failure)
+            String unchecked = masked.unchecked ? ' ' + masked.unchecked : ''
+            if (childId == null) return [success: false, appType: type, error: masked.error,
+                    note: "Check the ${reg.parentTypeName} app with hub_list_apps before retrying: the hub may have created a child anyway.${guide}${unchecked}".toString()]
             String cleanup = _naRemoveUnfinished(childId)
-            return [success: false, app_type: type, app_id: childId, error: failure.message?.toString(), orphan_cleanup: cleanup == null ? 'removed' : "failed: ${cleanup}".toString(),
-                    note: (cleanup == null ? 'The unfinished app was removed; nothing was created.' : "Delete app ${childId} with hub_delete_native_app before creating again.").toString() + guide]
+            return [success: false, appType: type, appId: childId, error: masked.error, orphanCleanup: cleanup == null ? 'removed' : "failed: ${cleanup}".toString(),
+                    note: (cleanup == null ? 'The unfinished app was removed; nothing was created.' : "Delete app ${childId} with hub_delete_native_app before creating again.").toString() + guide + unchecked]
         }
         Map saved
         try { saved = _naSave(childId, child, supplied, null, false) }
         catch (IllegalArgumentException refused) {
-            List revealing = supplied.keySet().findAll { child.get('fields').get(it)?.submit_on_change }.collect { it.toString() }
+            List revealing = supplied.keySet().findAll { child.get('fields').get(it)?.submitOnChange }.collect { it.toString() }
             return _naRefusedCreate(type, childId, refused.message, guide,
                 "create without ${revealing.join(', ')} and finish it with update or form".toString())
         } catch (Exception failure) {
-            mcpLogError('rm-native', "hub_set_native_app create: saving the first page of new app ${childId} failed", failure)
-            return [success: false, partial: true, app_type: type, app_id: childId, error: failure.message?.toString(),
-                    note: "App ${childId} exists and its page may already be saved. Open it with hub_set_native_app(operation:'form', app_id:${childId}, args:{steps:[{kind:'open'}]}, confirm:true) to see its state, then finish or delete it; do not create it again.${guide}".toString()]
+            Map masked = _nfFailureLogged(childId, "hub_set_native_app create: saving the first page of new app ${childId} failed".toString(), failure)
+            return [success: false, partial: true, appType: type, appId: childId, error: masked.error,
+                    note: "App ${childId} exists and its page may already be saved. Open it with hub_set_native_app(operation:'form', appId:${childId}, args:{steps:[{kind:'open'}]}, confirm:true) to see its state, then finish or delete it; do not create it again.${guide}${masked.unchecked ? ' ' + masked.unchecked : ''}".toString()]
         }
-        if (saved.done && !saved.committed && saved.done != '_action_done|Done|') {
+        boolean refusedDone = saved.done && !saved.committed && saved.done != '_action_done|Done|'
+        if (refusedDone) {
             List asks = []
             try {
                 Map model = saved.answer?.model?.configPage instanceof Map ? saved.answer.model : _nfPage(childId)
@@ -24214,7 +24489,7 @@ private Map _naCreate(Map args) {
             }
             return _naRefusedCreate(type, childId, "The hub rendered the first page again instead of accepting its Done, so the app was not installed" +
                 (asks ? "; the page asks for ${asks.join(', ')}" : ''), guide, null,
-                "Create it through the parent's form, which shows what its first page asks for: hub_set_native_app(operation:'form', app_id:${parentId}, args:{steps:[{kind:'open'}]}, confirm:true), then activate its create control.".toString())
+                "Create it through the parent's form, which shows what its first page asks for: hub_set_native_app(operation:'form', appId:${parentId}, args:{steps:[{kind:'open'}]}, confirm:true), then activate its create control.".toString())
         }
         Map written = saved.wrote ? supplied : [:]
         Map report = _nfDefaultsReport(saved.posted, saved.rejected)
@@ -24222,20 +24497,20 @@ private Map _naCreate(Map args) {
         try { back = _naReadBack(childId, child, written) }
         catch (Exception failure) {
             mcpLogError('rm-native', "hub_set_native_app create: reading back new app ${childId} failed", failure)
-            return [success: false, app_type: type, app_id: childId, fields_unverified: written.keySet().collect { it.toString() }] +
+            return [success: false, appType: type, appId: childId, fieldsUnverified: written.keySet().collect { it.toString() }] +
                    (saved.done && !saved.committed ? [committed: false] : [:]) +
                    [error: "App ${childId} was saved, but reading it back failed: ${failure.message}".toString(),
                     note: "Check it with hub_get_app_config(appId=${childId}, includeSettings=true) before changing it; do not create it again.${guide}".toString()] + report
         }
-        Map result = [success: back.not_landed.isEmpty(), app_id: childId, app_type: type, label: back.model.app?.label?.toString(),
-                      fields_applied: written.keySet().collect { it.toString() } - back.not_landed - back.consumed] + report
-        if (back.consumed) result.fields_consumed = back.consumed
+        Map result = [success: back.notLanded.isEmpty(), appId: childId, appType: type, label: back.model.app?.label?.toString(),
+                      fieldsApplied: written.keySet().collect { it.toString() } - back.notLanded - back.consumed] + report
+        if (back.consumed) result.fieldsConsumed = back.consumed
         List notes = [type == 'rule_machine' ?
-            "Created Rule Machine rule ${childId}. Author its triggers and actions with hub_set_rule(operation:'update', rule_id:${childId}, args:{changes:[...]}, confirm:true)." :
-            "Created ${type} app ${childId}. Set more inputs with hub_set_native_app(operation:'update', app_id:${childId}, args:{fields:{...}}, confirm:true) or drive its pages with operation:'form'."]
-        if (back.not_landed) {
-            result.fields_not_landed = back.not_landed
-            notes << "The hub did not store the value written for ${back.not_landed.join(', ')}; inspect the page with operation:'form' before retrying."
+            "Created Rule Machine rule ${childId}. Author its triggers and actions with hub_set_rule(operation:'update', ruleId:${childId}, args:{changes:[...]}, confirm:true)." :
+            "Created ${type} app ${childId}. Set more inputs with hub_set_native_app(operation:'update', appId:${childId}, args:{fields:{...}}, confirm:true) or drive its pages with operation:'form'."]
+        if (back.notLanded) {
+            result.fieldsNotLanded = back.notLanded
+            notes << "The hub did not store the value written for ${back.notLanded.join(', ')}; inspect the page with operation:'form' before retrying."
         }
         if (back.consumed) notes << _naConsumedNote(back.consumed)
         _naLabelResult(result, saved, notes)
@@ -24256,19 +24531,19 @@ private Map _naCreate(Map args) {
 }
 private Map _naSetBut(Map context, String name) { context.controls.values().find { it.kind == 'button' && it.stateAttribute == 'setBut' && it.name == name } }
 private Map _naCreateButtonRule(Map args) {
-    Long controllerId = args.controller_id.toString().toLong()
-    Integer number = args.button_number as Integer
+    Long controllerId = args.controllerId.toString().toLong()
+    Integer number = args.buttonNumber as Integer
     String event = args.event
     String wanted = "${number} ${event}".toString()
     String guide = " See hub_get_tool_guide(section='set_native_app_reference')."
     _requireUnprotectedAppMutation(controllerId, 'create a button rule under')
     def controller = getAppByAppId(controllerId)
     if (controller?.id?.toString() != controllerId.toString() || controller.appType?.namespace != 'hubitat' || controller.appType?.name != _appTypeRegistry().button_controller.appName) {
-        throw new IllegalArgumentException("controller_id ${controllerId} is not an installed Button Controller".toString())
+        throw new IllegalArgumentException("controllerId ${controllerId} is not an installed Button Controller".toString())
     }
     if (controller.disabled == true) throw new IllegalArgumentException('Enable the Button Controller before creating a rule under it')
     try { _nfAcquire(controllerId) }
-    catch (IllegalStateException busy) { return _naBusy(busy, [app_type: 'button_rule', controller_id: controllerId], guide) }
+    catch (IllegalStateException busy) { return _naBusy(busy, [appType: 'button_rule', controllerId: controllerId], guide) }
     Map backup = null
     boolean attempted = false
     Long openedId = null
@@ -24280,21 +24555,21 @@ private Map _naCreateButtonRule(Map args) {
             List defined = context.controls.values().findAll { it.kind == 'button' && it.stateAttribute == 'setBut' && it.name.toString().startsWith("${number} ") }*.name
             if (defined) throw new IllegalArgumentException("Button ${number} on controller ${controllerId} offers no rule to create for ${event}; it offers ${defined}. That event may already have a rule.".toString())
             Map add = context.controls.values().find { it.kind == 'button' && it.stateAttribute == 'addBut' }
-            if (!add) throw new IllegalArgumentException("Button Controller ${controllerId} renders no Add Button control. Assign its button device first: hub_set_native_app(operation:'update', app_id:${controllerId}, args:{fields:{buttonDev:['<device id>']}}, confirm:true).".toString())
+            if (!add) throw new IllegalArgumentException("Button Controller ${controllerId} renders no Add Button control. Assign its button device first: hub_set_native_app(operation:'update', appId:${controllerId}, args:{fields:{buttonDev:['<device id>']}}, confirm:true).".toString())
             attempted = true
-            context = _nfContext(controllerId, _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], add.control_id, 'hub_set_native_app')).model)
+            context = _nfContext(controllerId, _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], add.controlId, 'hub_set_native_app')).model)
             List offered = context.get('fields').newBut?.options*.value
             if (!(number.toString() in offered)) {
                 Map cancel = context.controls.values().find { it.kind == 'button' && it.name == 'cancelBtn' }
                 if (!cancel) throw new IllegalStateException("The Add Button picker does not offer button ${number} and the page renders no Cancel".toString())
-                _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], cancel.control_id, 'hub_set_native_app'))
+                _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], cancel.controlId, 'hub_set_native_app'))
                 Map after = _nfContext(controllerId, _nfPage(controllerId))
                 String refusal = "The controller's Add Button picker offers buttons ${offered ?: 'none'}, not ${number}; a button already defined is not offered again."
                 if (after.get('fields').containsKey('newBut')) throw new IllegalStateException("${refusal} Its Cancel was pressed, but the controller still renders the Add Button picker".toString())
                 if (!after.controls.values().any { it.kind == 'button' && it.stateAttribute == 'addBut' }) {
                     throw new IllegalStateException("${refusal} Its Cancel was pressed, but the controller no longer renders its Add Button".toString())
                 }
-                return [success: false, app_type: 'button_rule', controller_id: controllerId, button_number: number, event: event, backup: backup,
+                return [success: false, appType: 'button_rule', controllerId: controllerId, buttonNumber: number, event: event, backup: backup,
                         error: "${refusal} The controller was left unchanged.".toString(),
                         note: "Cancel was pressed; the controller renders as before. Choose a button number the picker offers.${guide}".toString()]
             }
@@ -24304,24 +24579,24 @@ private Map _naCreateButtonRule(Map args) {
             if (!setBut) throw new IllegalStateException("Button ${number} was added, but the controller offers no rule to create for ${event}".toString())
         }
         attempted = true
-        Map answer = _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], setBut.control_id, 'hub_set_native_app'))
+        Map answer = _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], setBut.controlId, 'hub_set_native_app'))
         Map opened = answer.navigation ?: _nfNavigation(controllerId, answer.model)
-        Long ruleId = opened?.app_id == controllerId ? null : opened?.app_id
+        Long ruleId = opened?.appId == controllerId ? null : opened?.appId
         openedId = ruleId
         def rule = ruleId == null ? null : getAppByAppId(ruleId)
         if (rule?.parentAppId?.toString() != controllerId.toString() || rule?.appType?.name != _appTypeRegistry().button_rule.appName) {
             throw new IllegalStateException('The controller did not open a new Button Rule')
         }
-        return [success: true, app_id: ruleId, app_type: 'button_rule', label: rule.label?.toString(), controller_id: controllerId, button_number: number, event: event, backup: backup,
-         note: "Created button rule ${ruleId}; the controller seeded its trigger (button ${number} ${event}). Author its actions with hub_set_rule(operation:'update', rule_id:${ruleId}, args:{changes:[...]}, confirm:true); it shows as not installed until it has one.${guide}".toString()]
+        return [success: true, appId: ruleId, appType: 'button_rule', label: rule.label?.toString(), controllerId: controllerId, buttonNumber: number, event: event, backup: backup,
+         note: "Created button rule ${ruleId}; the controller seeded its trigger (button ${number} ${event}). Author its actions with hub_set_rule(operation:'update', ruleId:${ruleId}, args:{changes:[...]}, confirm:true); it shows as not installed until it has one.${guide}".toString()]
     } catch (Exception failure) {
         if (failure instanceof IllegalArgumentException && !attempted) throw failure
         mcpLogError('rm-native', "hub_set_native_app create: button rule under controller ${controllerId} failed", failure)
-        if (!attempted) return [success: false, app_type: 'button_rule', controller_id: controllerId, error: failure.message?.toString(), backup: backup, note: "Nothing was changed.${guide}".toString()]
-        Map partial = [success: false, partial: true, app_type: 'button_rule', controller_id: controllerId, button_number: number, event: event, error: failure.message?.toString(), backup: backup]
-        if (openedId != null) partial.opened_app_id = openedId
+        if (!attempted) return [success: false, appType: 'button_rule', controllerId: controllerId, error: failure.message?.toString(), backup: backup, note: "Nothing was changed.${guide}".toString()]
+        Map partial = [success: false, partial: true, appType: 'button_rule', controllerId: controllerId, buttonNumber: number, event: event, error: failure.message?.toString(), backup: backup]
+        if (openedId != null) partial.openedAppId = openedId
         partial.note = ("The controller may now hold button ${number} or a new rule" + (openedId != null ? " (it opened app ${openedId})" : '') +
-            ". Open it with hub_set_native_app(operation:'form', app_id:${controllerId}, args:{steps:[{kind:'open'}]}, confirm:true) before retrying" +
+            ". Open it with hub_set_native_app(operation:'form', appId:${controllerId}, args:{steps:[{kind:'open'}]}, confirm:true) before retrying" +
             (backup?.backupKey ? "; hub_restore_backup(backupKey:'${backup.backupKey}') returns it to its state before this call." : '.') + guide).toString()
         return partial
     } finally { _nfForget(controllerId); _nfRelease(controllerId) }
@@ -24331,14 +24606,14 @@ private Map _naUpdate(Long id, Map args) {
     String page = args.page
     String guide = " See hub_get_tool_guide(section='set_native_app_reference')."
     def marked = fields instanceof Map ? fields.find { k, v -> _isRedactionMarker(v) } : null
-    if (marked) throw new IllegalArgumentException("${marked.key} is the redaction marker, not a value; omit the field to keep the stored one")
+    if (marked) throw new IllegalArgumentException("${marked.key} contains a redaction marker, not its real value; send the real value, or omit the field to keep the stored one")
     _requireUnprotectedAppMutation(id, 'edit')
     def nativeApp = getAppByAppId(id)
-    if (nativeApp?.id?.toString() != id.toString()) throw new IllegalArgumentException('app_id must identify an installed app')
+    if (nativeApp?.id?.toString() != id.toString()) throw new IllegalArgumentException('appId must identify an installed app')
     if (nativeApp.disabled == true) throw new IllegalArgumentException('Enable the app before updating it')
     boolean subPage = false
     try { _nfAcquire(id) }
-    catch (IllegalStateException busy) { return _naBusy(busy, [app_id: id], guide) }
+    catch (IllegalStateException busy) { return _naBusy(busy, [appId: id], guide) }
     Map backup = null
     boolean attempted = false
     List posted = []
@@ -24390,23 +24665,23 @@ private Map _naUpdate(Long id, Map args) {
         try { back = _naReadBack(id, context, fields, subPage ? page : null) }
         catch (Exception failure) {
             mcpLogError('rm-native', "hub_set_native_app update: reading back app ${id} failed", failure)
-            return [success: false, app_id: id, fields_unverified: fields.keySet().collect { it.toString() }, backup: backup,
+            return [success: false, appId: id, fieldsUnverified: fields.keySet().collect { it.toString() }, backup: backup,
                     error: "App ${id} was updated, but reading it back failed: ${failure.message}".toString(),
                     note: ((uncommitted ? uncommitted + ' ' : '') + "Check it with hub_get_app_config(appId=${id}, includeSettings=true) before changing it again.${guide}").toString()] + report
         }
-        Map result = [success: back.not_landed.isEmpty() && !refused, app_id: id] + (refused ? [error: uncommitted] : [:]) +
-            [fields_applied: fields.keySet().collect { it.toString() } - back.not_landed - back.consumed, backup: backup] + report
+        Map result = [success: back.notLanded.isEmpty() && !refused, appId: id] + (refused ? [error: uncommitted] : [:]) +
+            [fieldsApplied: fields.keySet().collect { it.toString() } - back.notLanded - back.consumed, backup: backup] + report
         List notes = []
-        if (back.not_landed) {
-            result.fields_not_landed = back.not_landed
-            notes << "The hub did not store the value written for ${back.not_landed.join(', ')}; inspect the page with operation:'form' before retrying."
+        if (back.notLanded) {
+            result.fieldsNotLanded = back.notLanded
+            notes << "The hub did not store the value written for ${back.notLanded.join(', ')}; inspect the page with operation:'form' before retrying."
         }
         if (back.consumed) {
-            result.fields_consumed = back.consumed
+            result.fieldsConsumed = back.consumed
             notes << _naConsumedNote(back.consumed)
         }
         _naLabelResult(result, saved, notes)
-        if (refused) notes << 'fields_applied lists the fields the hub stored although it refused the Done.'
+        if (refused) notes << 'fieldsApplied lists the fields the hub stored although it refused the Done.'
         else if (uncommitted) notes << uncommitted
         if (notes) result.note = notes.join(' ') + guide
         return result
@@ -24418,29 +24693,27 @@ private Map _naUpdate(Long id, Map args) {
     } finally { _nfForget(id); _nfRelease(id) }
 }
 private Map _naUpdateFailure(Long id, Exception failure, Map backup, boolean attempted, String guide) {
-    mcpLogError('rm-native', "hub_set_native_app update failed for app ${id}", failure)
-    String recovery = attempted ? "Some fields may already be saved. Open the app with hub_set_native_app(operation:'form', app_id:${id}, args:{steps:[{kind:'open'}]}, confirm:true) to see what it holds before retrying" +
+    Map masked = _nfFailureLogged(id, "hub_set_native_app update failed for app ${id}".toString(), failure)
+    String recovery = attempted ? "Some fields may already be saved. Open the app with hub_set_native_app(operation:'form', appId:${id}, args:{steps:[{kind:'open'}]}, confirm:true) to see what it holds before retrying" +
         (backup?.backupKey ? "; hub_restore_backup(backupKey:'${backup.backupKey}') returns it to its state before this update." : '.') : 'Nothing was written.'
-    [success: false, app_id: id, partial: attempted, error: failure.message?.toString(), backup: backup, note: (recovery + guide).toString()]
+    [success: false, appId: id, partial: attempted, error: masked.error, backup: backup, note: (recovery + guide + (masked.unchecked ? ' ' + masked.unchecked : '')).toString()]
 }
 def _readOnlyToolNames_partNativeRM() {
     return [
-        "hub_list_rules", "hub_get_rule_health", "hub_list_rule_local_variables"
+        "hub_list_rules", "hub_get_rule"
     ]
 }
 def _idempotentWriteToolNames_partNativeRM() {
     return [
-        "hub_set_rule_paused", "hub_set_rule_private_boolean", "hub_set_app_disabled"
+        "hub_set_rule_private_boolean", "hub_set_app_disabled"
     ]
 }
 def _toolDisplayMeta_partNativeRM() {
     return [
-        hub_list_rules: [title: "List Rule Machine Rules", summary: "List all Rule Machine rules."],
-        hub_call_rule: [title: "Trigger Rule Machine Rule", summary: "Trigger one or more Rule Machine rules, run their actions, or stop them."],
-        hub_set_rule_paused: [title: "Pause or Resume Rule", summary: "Pause or resume one or more Rule Machine rules in one call."],
+        hub_list_rules: [title: "List Rule Machine Rules", summary: "List the Rule Machine 5.x rules with their status."],
+        hub_call_rule: [title: "Run or Control Rule", summary: "Run the actions of one or more rules, or stop, start, pause or resume them."],
         hub_set_rule_private_boolean: [title: "Set Rule Private Boolean", summary: "Set the private boolean of one or more Rule Machine rules."],
-        hub_get_rule_health: [title: "Get Rule Health", summary: "Read-only health check on any installed app."],
-        hub_list_rule_local_variables: [title: "List Rule Local Variables", summary: "Read-only list of a Rule Machine rule's local variables."],
+        hub_get_rule: [title: "Get Rule", summary: "Read a rule's health, actions, conditions, triggers, settings and local variables."],
         hub_set_native_app: [title: "Set Native App", summary: "Create, update or drive the native forms of classic apps (Room Lighting, Thermostat Scheduler and Controller, user apps)."],
         hub_delete_native_app: [title: "Delete Native App", summary: "Delete a classic native app (auto-snapshot first)."],
         hub_set_app_disabled: [title: "Enable or Disable App", summary: "Enable or disable any installed app without deleting it (reversible)."]
@@ -24449,23 +24722,23 @@ def _toolDisplayMeta_partNativeRM() {
 String _naGuide() {
     return '''## Set Native App Reference
 
-hub_set_native_app works on classic Hubitat apps (dynamicPage apps), user and community apps included; Rule Machine rules use hub_set_rule and Visual Rules hub_set_visual_rule. With write access, call it without operation for help; a write operation without confirm returns its schema. Without write access the tool is hidden and this reference is its full description. Top-level app_id names the app for update and form. Writes need confirm=true and a recent hub backup. When mandatory guide acknowledgment is enabled, pass this section's key as top-level bestPracticeKey.
+hub_set_native_app works on classic Hubitat apps (dynamicPage apps), user and community apps included; Rule Machine rules use hub_set_rule and Visual Rules hub_set_visual_rule. With write access, call it without operation for help; a write operation without confirm returns its schema. Without write access the tool is hidden and this reference is its full description. Top-level appId names the app for update and form. Writes need confirm=true and a recent hub backup. When mandatory guide acknowledgment is enabled, pass this section's key as top-level bestPracticeKey.
 
 ### create
 
-operation:"create" with args:{app_type,name?,fields?} does what Apps does: it opens the type's parent app (installing it first when the hub lacks it), presses that page's Create control, fills the new app's first page with fields and presses its Done, which installs the app. name goes to the label input the first page renders (origLabel, name, or the hub's own label field); a type whose first page renders none of them (Button Controller, Basic Rule, Thermostat Scheduler and Controller) refuses name. fields are checked against that page before anything is saved: an input it does not render, a button, a disabled input, a bad value or device ID, or a required input left empty for the Done is refused with success:false, and the new app is removed. Inputs that a choice reveals belong to update or form. The result reports app_id, label, fields_applied, and fields_not_landed (with success:false) for any field the hub did not store as written. installed:false means the first page has no Done (Basic Rule: finish it with form). A Done the hub answers by rendering the first page again returns success:false with what that page asks for, and the new app is removed. app_type rule_machine makes only an empty rule.
+operation:"create" with args:{appType,name?,fields?} does what Apps does: it opens the type's parent app (installing it first when the hub lacks it), presses that page's Create control, fills the new app's first page with fields and presses its Done, which installs the app. name goes to the label input the first page renders (origLabel, name, or the hub's own label field); a type whose first page renders none of them (Button Controller, Basic Rule, Thermostat Scheduler and Controller) refuses name. appType button_controller requires fields.buttonDev and is refused without it before anything is installed. fields are checked against that page before anything is saved: an input it does not render, a button, a disabled input, a bad value or device ID, or a required input left empty for the Done is refused with success:false, and the new app is removed. Inputs that a choice reveals belong to update or form. The result reports appId, label, fieldsApplied, and fieldsNotLanded (with success:false) for any field the hub did not store as written. installed:false means the first page has no Done (Basic Rule: finish it with form). A Done the hub answers by rendering the first page again returns success:false with what that page asks for, and the new app is removed. appType rule_machine makes only an empty rule.
 
-A button_rule takes args:{app_type:"button_rule",controller_id,button_number,event} and no name or fields. It runs the Button Controller's own Add Button, the button number, then that event's Create Button Rule control. The controller needs its button device assigned first. A button number the controller does not offer returns success:false after its page's Cancel, with the controller as before and the recovery point taken before the call rendered anything. The controller seeds the trigger; add the actions with hub_set_rule(operation:"update",rule_id:<returned app_id>).
+A button_rule takes args:{appType:"button_rule",controllerId,buttonNumber,event} and no name or fields. It runs the Button Controller's own Add Button, the button number, then that event's Create Button Rule control. The controller needs its button device assigned first. A button number the controller does not offer returns success:false after its page's Cancel, with the controller as before and the recovery point taken before the call rendered anything. The controller seeds the trigger; add the actions with hub_set_rule(operation:"update",ruleId:<returned appId>).
 
 ### update
 
-operation:"update" with args:{fields:{input name:value},page?} opens the page (the default page, or page), sets the fields and presses that page's Done. hub_get_app_config shows a page's inputs, their values and, under page.hrefs, the pages it links to. A sub-page's Done returns to the root page, whose Done then commits the app and re-initializes it, as the browser's Done does; learning the root page's name renders the app's default page first, so a stateful wizard whose default page resets its progress is driven with operation:'form' and open.from instead. The read-back renders the page that was written. A page that names both a next and a done page has that Done pressed, which the hub answers by saving and rendering the page again (committed:false). A submitOnChange input posts the page first, as the browser does, and the Done is pressed on the page that post renders; if that page asks for a required input it revealed, the call stops before the Done, reports partial and says what was saved. Inputs not given keep their stored values; unset inputs with a page default save that default (defaults_posted). Device inputs take device IDs (a list for a multiple input) or the {id:label} map hub_get_app_config returns; a multi-select enum takes a list; a mode input takes mode IDs as the page's options list them. A field the page does not render, a button, a disabled input, a bad value or device ID, or a required input left empty is refused before anything is written. An input that appears only after another choice needs that choice saved by an earlier update, or a form workflow. The result reports fields_applied and fields_not_landed (with success:false) from one read-back after the Done, and committed:false when the app's own Done did not run: with a note when the page renders none, and with success:false and the reason as error when the hub rendered the page again instead of accepting the Done (fields_applied still lists what it stored). A written input that the page no longer renders after the save, and that the app did not store, is listed under fields_consumed without failing the call: the app's own code used the value (a table editor adding a row, for one), so read the page to see the effect.
+operation:"update" with args:{fields:{input name:value},page?} opens the page (the default page, or page), sets the fields and presses that page's Done. hub_get_app_config shows a page's inputs, their values and, under page.hrefs, the pages it links to. A sub-page's Done returns to the root page, whose Done then commits the app and re-initializes it, as the browser's Done does; learning the root page's name renders the app's default page first, so a stateful wizard whose default page resets its progress is driven with operation:'form' and open.from instead. The read-back renders the page that was written. A page that names both a next and a done page has that Done pressed, which the hub answers by saving and rendering the page again (committed:false). A submitOnChange input posts the page first, as the browser does, and the Done is pressed on the page that post renders; if that page asks for a required input it revealed, the call stops before the Done, reports partial and says what was saved. Inputs not given keep their stored values; unset inputs with a page default save that default (defaultsPosted). Device inputs take device IDs (a list for a multiple input) or the {id:label} map hub_get_app_config returns; a multi-select enum takes a list; a mode input takes mode IDs as the page's options list them. A field the page does not render, a button, a disabled input, a bad value or device ID, or a required input left empty is refused before anything is written. An input that appears only after another choice needs that choice saved by an earlier update, or a form workflow. The result reports fieldsApplied and fieldsNotLanded (with success:false) from one read-back after the Done, and committed:false when the app's own Done did not run: with a note when the page renders none, and with success:false and the reason as error when the hub rendered the page again instead of accepting the Done (fieldsApplied still lists what it stored). A written input that the page no longer renders after the save, and that the app did not store, is listed under fieldsConsumed without failing the call: the app's own code used the value (a table editor adding a row, for one), so read the page to see the effect.
 
 Each update first takes a recovery point, before it renders any page: an exact export for a Rule Machine rule, otherwise a File Manager baseline of the app, reused for one hour unless every-write backups are on, and none while pre-edit backups are off. backup.backupKey restores it with hub_restore_backup.
 
 ### form
 
-operation:"form" with args:{steps:[...],options_for?} runs the native form engine on any enabled classic app. Steps, control IDs, validation and limits are those of Native Rule Forms in set_rule_reference. While pre-edit backups are on (the default), a workflow takes the same recovery point as update before its first render. Protected and disabled apps are refused. A create_child control works only for built-in child app types.'''
+operation:"form" with args:{steps:[...],optionsFor?} runs the native form engine on any enabled classic app. Steps, control IDs, validation, limits and result keys are those of Native Rule Forms in set_rule_reference, with appId in place of ruleId. While pre-edit backups are on (the default), a workflow takes the same recovery point as update before its first render. Protected and disabled apps are refused. A create_child control works only for built-in child app types.'''
 }
 private Long _nrCreatedAppId(Object response) {
     String location = response?.location?.toString()?.trim()?.replaceFirst(/(?i)^Location:\s*/, '')
@@ -24473,14 +24746,21 @@ private Long _nrCreatedAppId(Object response) {
     def match = location =~ /^\/installedapp\/configure\/(\d+)(?:\?.*)?$/
     match.find() && match.group(1).isLong() && match.group(1).toLong() > 0L ? match.group(1).toLong() : null
 }
+private void _nrRequireEditableRule(target, Long ruleId) {
+    if (target == null || target.id?.toString() != ruleId.toString()) throw new IllegalArgumentException(_rmMissingAppText(ruleId))
+    String typeName = target.appType?.name?.toString()
+    def namespace = target.appType?.namespace
+    if (!_rmIsEditableRuleType(namespace, typeName)) throw new IllegalArgumentException(_rmNotEditableText(ruleId, namespace, typeName))
+}
+private String _rmNotEditableText(id, namespace, String typeName) {
+    if (_rmIsVisualRuleType(namespace, typeName)) return "App ${id} is a ${typeName} rule: Visual Rules are read with hub_get_visual_rule, but only Rule Machine 5.1 rules and Button Rules can be edited here.".toString()
+    if (_rmIsRuleAppType(namespace, typeName)) return "App ${id} is a ${typeName} rule: rules of that type are read with hub_get_rule, but only Rule Machine 5.1 rules and Button Rules can be edited here.".toString()
+    return "${_rmNotRuleText([(id): typeName ?: 'unknown type'])}; only Rule Machine 5.1 rules and Button Rules can be edited here.".toString()
+}
 def _nrHandle(Long ruleId) {
     if (ruleId == null || ruleId <= 0L) throw new IllegalArgumentException('A positive rule ID is required')
     def target = getAppByAppId(ruleId)
-    if (target == null || target.id?.toString() != ruleId.toString()) throw new IllegalArgumentException('Rule not found')
-    def type = target.appType
-    if (type?.namespace != 'hubitat' || !(type?.name in ['Rule-5.1', 'Button Rule-5.1'])) {
-        throw new IllegalArgumentException('Target must be a native Rule-5.1 or Button Rule-5.1')
-    }
+    _nrRequireEditableRule(target, ruleId)
     def parentId = target.parentAppId
     if (parentId == null || !parentId.toString().isLong() || parentId.toString().toLong() <= 0L) {
         throw new IllegalArgumentException('Native rule has no valid parent')
@@ -24594,10 +24874,8 @@ Map _nrWriteSettings(Long ruleId, List rows) {
 }
 private Map _nrRulePages(Long ruleId) {
     def target = getAppByAppId(ruleId)
-    def type = target?.appType
-    if (target?.id?.toString() != ruleId.toString() || type?.namespace != 'hubitat' || !(type?.name in ['Rule-5.1', 'Button Rule-5.1'])) {
-        throw new IllegalArgumentException('Target must be a native Rule-5.1 or Button Rule-5.1')
-    }
+    _nrRequireEditableRule(target, ruleId)
+    def type = target.appType
     type.name == 'Button Rule-5.1' ? [primary: 'selectActions', actions: 'selectActionsX'] : [primary: 'mainPage', actions: 'selectActions']
 }
 Map _nrPage(Long ruleId, String page, Map params = [:]) {
@@ -24623,11 +24901,6 @@ Map _nrPage(Long ruleId, String page, Map params = [:]) {
         case 'selectConditions': result = handle.selectConditions(params); break
         case 'localVar': result = handle.localVar(); break
     }
-    [verificationNeeded: true, result: result]
-}
-Map _nrButton(Long ruleId, String name) {
-    if (!name) throw new IllegalArgumentException('A native button name is required')
-    def result = _nrHandle(ruleId).appButtonHandler(name)
     [verificationNeeded: true, result: result]
 }
 private List _nrChoiceKeys(Object options) {
@@ -24671,11 +24944,12 @@ private void _nrValidateInput(Map field, Object value, boolean allowClear = fals
     if (values.any { !(it instanceof String || it instanceof Number || it instanceof Boolean) }) throw new IllegalArgumentException("Scalar values are required for ${field.name}")
     if (field.required && (!values || values.any { it.toString() == '' })) throw new IllegalArgumentException("Required field: ${field.name}")
     boolean device = _nrIsDeviceType(field.type)
-    List options = device ? _nrDeviceChoices(field).collect { it.id.toString() } : (field.containsKey('option_keys') ? field.option_keys : _nrChoiceKeys(field.options))
+    List options = device ? _nrDeviceChoices(field).collect { it.id.toString() } : (field.containsKey('optionKeys') ? field.optionKeys : _nrChoiceKeys(field.options))
     if ((device || field.type in ['enum', 'mode', 'menu']) && options == null) throw new IllegalArgumentException("Native choices are unavailable for ${field.name}")
     if (options != null && values.any { !(allowClear && it.toString() == '') && !(it.toString() in options) }) throw new IllegalArgumentException("Invalid native choice for ${field.name}")
     _nrValidateScalar(field, value, allowClear)
-    if (field.type in ['number', 'decimal'] && !(allowClear && value.toString() == '')) {
+    boolean clearing = allowClear && value.toString() == ''
+    if (field.type in ['number', 'decimal'] && !clearing) {
         BigDecimal number = value.toString().toBigDecimal()
         List range = field.range?.toString()?.split(/\.\./)?.toList() ?: []
         def minimum = field.min != null ? field.min : (range.size() == 2 ? range.get(0) : null)
@@ -24685,9 +24959,10 @@ private void _nrValidateInput(Map field, Object value, boolean allowClear = fals
     }
 }
 private String _nmId(Object value, boolean allowZero = false) {
-    if (value == null || !value.toString().isInteger() || value.toString().toInteger() < (allowZero ? 0 : 1)) throw new IllegalArgumentException('A positive native row ID is required')
+    if (!_nmCanonicalId(value) || value.toString().toInteger() < (allowZero ? 0 : 1)) throw new IllegalArgumentException("A ${allowZero ? 'native row ID of 0 or more' : 'positive native row ID'} is required, written as a plain number with no sign or leading zero".toString())
     value.toString()
 }
+private boolean _nmCanonicalId(Object value) { value != null && value.toString() ==~ /0|[1-9]\d{0,9}/ && value.toString().isInteger() }
 private Object _nmEntry(Map values, String id) {
     values?.find { key, value -> key.toString() == id }?.value
 }
@@ -24927,7 +25202,7 @@ private void _nmRefreshHealth(Long ruleId, Map baseline) {
     if (!(health instanceof Map) || !(health.broken instanceof Boolean)) throw new IllegalStateException('Native row health could not be verified after cancellation')
     if (validated != (baseline.broken == true) || health.broken != validated) throw new IllegalStateException('Native row health was not restored after cancellation')
 }
-private boolean _nmActionLabel(Long ruleId, String id) {
+private String _nmActionLabel(Long ruleId, String id) {
     Map before = _nrState(ruleId)
     List keys = ['actLabelIndent', 'nestedLabel', 'inIf', 'inRepeat', 'broken']
     Map format = before.findAll { key, value -> key in keys }
@@ -24939,7 +25214,8 @@ private boolean _nmActionLabel(Long ruleId, String id) {
         label = _nrHandle(ruleId).thisActionLabel(id)
         broken = _nrState(ruleId).broken == true
     } finally { _nrStatePatch(ruleId, format, keys.findAll { !format.containsKey(it) }) }
-    label instanceof String && label.trim() && !broken && !(label =~ /<span\b[^>]*>\s*\*\*Broken [^*]+\*\*\s*<\/span>/).find()
+    if (!(label instanceof String) || !label.trim()) return 'empty'
+    broken || (label =~ /<span\b[^>]*>\s*\*\*Broken [^*]+\*\*\s*<\/span>/).find() ? 'marked' : null
 }
 private Map _nmRejectEdit(Long ruleId, String id, Map baseline, Map savedSettings, List keys, Map entries, Closure cancel, Map failure) {
     String cleanupError = null
@@ -25008,6 +25284,18 @@ private Map _nmRejectAction(Long ruleId, String id, Map baseline, Map savedSetti
     _nmRejectEdit(ruleId, id, baseline, savedSettings, keys,
         [firstR: expressionIds.unique(), waitNdx: [".${id}".toString()], waitDone: [".${id}".toString()]], cancel, failure)
 }
+private String _nmWithoutDeviceLabels(Long ruleId, List fields, String label) {
+    return { wrapped ->
+        Map inventory = _nmSettingsInventory(ruleId)
+        List names = fields.findAll { it.type?.toString()?.startsWith('capability') }.collectMany { field ->
+            def devices = inventory.get(field.name)?.deviceList
+            devices instanceof Map ? devices.values().findAll { it != null && it.toString() }.collect { it.toString() } : []
+        }.unique().sort { -it.length() }
+        String text = label
+        names.each { name -> text = text.replace(name, '') }
+        text
+    }.call(null)
+}
 Map _nmUpsertCondition(Long ruleId, boolean trigger, Map row) {
     if (row == null || row.keySet().any { !(it in ['id', 'capability', 'fields']) } || !(row.capability instanceof String) || !row.capability.trim()) throw new IllegalArgumentException('A capability and typed fields are required')
     Map before = _nrState(ruleId)
@@ -25046,7 +25334,8 @@ Map _nmUpsertCondition(Long ruleId, boolean trigger, Map row) {
         Map echoed = _nrSettings(ruleId, settings.collect { it.name })
         boolean persisted = settings.every { echoed.get(it.name)?.type?.toString() == it.type && _nrComparableSetting(it.type, echoed.get(it.name)?.value) == _nrComparableSetting(it.type, it.value) }
         String bare = label instanceof String ? label.replaceAll(/\(?<span (?:style='color:black'|class='text-color')>\(?[^<]*\)?<\/span>\)?/, '') : null
-        boolean compiled = bare?.trim() && !bare.contains('null') && !bare.contains('BROKEN')
+        if (bare != null && (bare.contains('null') || bare.contains('BROKEN'))) bare = _nmWithoutDeviceLabels(ruleId, settings, bare)
+        boolean compiled = bare?.trim() && !bare.contains('null') && !bare.contains('BROKEN') && !(bare =~ /<span\b[^>]*>\s*\*\*Broken [^*]+\*\*\s*<\/span>/)
         if (!(compiled && persisted && membership)) return _nmRejectCondition(ruleId, trigger, editing, id, baseline, savedSettings, settings, render,
             [error: compiled ? 'Native input persistence failed' : 'Native row did not compile a valid label', compiledLabel: label?.toString()])
         [success: true, id: id, label: label, partial: false, settingsVerified: true]
@@ -25056,115 +25345,123 @@ Map _nmUpsertCondition(Long ruleId, boolean trigger, Map row) {
     }
 }
 Map _nmUpsertAction(Long ruleId, Map row) {
-    if (row == null || row.keySet().any { !(it in ['id', 'type', 'subtype', 'fields', 'expression', 'events', 'condition']) } || !(row.type instanceof String) || !row.type.trim() || !(row.subtype instanceof String) || !row.subtype.trim()) throw new IllegalArgumentException('Action type, subtype and typed fields are required')
-    boolean waitEvents = row.subtype == 'getWaitEvents'
-    boolean waitRule = row.subtype == 'getWaitRule'
-    if (row.subtype.toString().toLowerCase().contains('wait') && !waitEvents && !waitRule) throw new IllegalArgumentException('Unsupported native wait action')
-    if (waitEvents) {
-        if (!(row.events instanceof List) || row.events.empty || row.events.size() > 16) throw new IllegalArgumentException('Wait actions require between one and sixteen events')
-        row.events.each { event ->
-            if (!(event instanceof Map) || event.keySet().any { !(it in ['capability', 'fields']) } || !(event.capability instanceof String) || !event.capability.trim()) throw new IllegalArgumentException('Wait events require a capability and typed fields')
-            List preview = _nmFields(event.get('fields') as List, '-1')
-            if (preview.any { it.name == 'tCapab-1' } || preview.collect { it.name }.unique().size() != preview.size()) throw new IllegalArgumentException('Wait fields must not repeat selectors or native inputs')
-        }
-    } else if (row.containsKey('events')) throw new IllegalArgumentException('Only Wait for Events accepts event rows')
-    Map before = _nrState(ruleId)
-    List priorOrder = before.actionList instanceof List ? before.actionList.collect { it.toString() } : []
-    boolean editing = row.containsKey('id')
-    String id = _nmId(editing ? row.id : before.actNdx)
-    def prior = _nmEntry(before.actions instanceof Map ? before.actions : [:], id)
-    if (editing && !(prior instanceof Map)) throw new IllegalArgumentException('Native action does not exist')
-    if (!editing && prior != null) throw new IllegalArgumentException('Native action allocation slot is already occupied')
-    if (waitEvents && editing && (!(prior.wait instanceof List) || prior.wait.size() != row.events.size())) throw new IllegalArgumentException('Editing waits currently requires the existing event count')
-    if (!editing && row.subtype in ND_EXPRESSION_SUBTYPES && !row.containsKey('expression')) throw new IllegalArgumentException('New expression actions require expression tokens')
-    String expectedExpressionId = null
-    if (row.containsKey('expression')) {
-        if (!(row.subtype in ND_EXPRESSION_SUBTYPES)) throw new IllegalArgumentException('Unsupported native expression action')
-        _nmTokens(row.expression as List, before.capabsfalse instanceof Map ? before.capabsfalse : [:])
-    }
-    String conditionId = row.containsKey('condition') ? _nmId(row.condition) : (editing && prior.cond ? prior.cond.toString() : null)
-    if (row.containsKey('condition')) {
-        _nmTokens([conditionId], before.capabsfalse instanceof Map ? before.capabsfalse : [:])
-        if (row.containsKey('expression') || row.type in ['condActs', 'repeatActs', 'delayActs']) throw new IllegalArgumentException('A simple condition requires an ordinary native action')
-    }
-    List fields = _nmFields(row.get('fields') as List, id)
-    if (fields.any { it.name in ["actType.${id}".toString(), "actSubType.${id}".toString()] }) throw new IllegalArgumentException('Action selectors must not be repeated')
-    List settings = [[name: "actType.${id}".toString(), type: 'enum', value: row.type], [name: "actSubType.${id}".toString(), type: 'enum', value: row.subtype]] + fields
-    String editToken = 'N'
-    if (editing) {
-        boolean expressionAction = prior.method in ['getIfThen', 'getWhile', 'getUntil', 'getWaitRule']
-        editToken = "${id}.${conditionId ?: 0}.${expressionAction}".toString()
-    }
-    Map savedSettings = _nmSettingsInventory(ruleId)
-    Map baseline = [:] + before
-    ['actions', 'actionList', 'capabsfalse', 'capabstrue', 'eval', 'predCapabs', 'firstR', 'waitNdx', 'waitDone'].each { key ->
-        if (before.get(key) instanceof Map || before.get(key) instanceof List) baseline.put(key, new groovy.json.JsonSlurper().parseText(groovy.json.JsonOutput.toJson(before.get(key))))
-    }
-    Closure render = { unused -> _nrHandle(ruleId).doActPage() }
-    Closure reject = { Map failure -> _nmRejectAction(ruleId, id, baseline, savedSettings, settings, render, failure) }
-    try {
-        _nrStatePatch(ruleId, [doActN: editToken])
-        if (row.containsKey('condition') && !editing) {
-            List conditional = [
-                [name: "actType.${id}".toString(), type: 'enum', value: 'condActs'],
-                [name: "actSubType.${id}".toString(), type: 'enum', value: 'getCondAct'],
-                [name: "useCond.${id}".toString(), type: 'bool', value: true],
-                [name: "useCondNdx.${id}".toString(), type: 'enum', value: conditionId]
-            ]
-            Map selected = _nmWriteExposed(ruleId, conditional, conditional.take(2).collect { it.name }, render.call(), render)
-            if (selected.success != true) return reject.call(selected)
-            _nrHandle(ruleId).appButtonHandler('hasAll')
-            render.call()
-        }
-        Map inputValidation = _nmWriteExposed(ruleId, waitRule ? settings.take(2) : settings, settings.take(2).collect { it.name }, render.call(), render)
-        if (inputValidation.success != true) return reject.call(inputValidation)
-        List waitIds = null
+    return { wrapped ->
+        if (row == null || row.keySet().any { !(it in ['id', 'type', 'subtype', 'fields', 'expression', 'events', 'condition']) } || !(row.type instanceof String) || !row.type.trim() || !(row.subtype instanceof String) || !row.subtype.trim()) throw new IllegalArgumentException('Action type, subtype and typed fields are required')
+        boolean waitEvents = row.subtype == 'getWaitEvents'
+        boolean waitRule = row.subtype == 'getWaitRule'
+        if (row.subtype.toString().toLowerCase().contains('wait') && !waitEvents && !waitRule) throw new IllegalArgumentException('Unsupported native wait action')
         if (waitEvents) {
-            Map waits = _nmCompileWait(ruleId, id, row.events as List, editing)
-            if (waits.success != true) return reject.call(waits + [waitEvents: waits])
-            waitIds = waits.eventIds
-            settings.addAll(waits.settings)
-        }
+            if (!(row.events instanceof List) || row.events.empty || row.events.size() > 16) throw new IllegalArgumentException('Wait actions require between one and sixteen events')
+            row.events.each { event ->
+                if (!(event instanceof Map) || event.keySet().any { !(it in ['capability', 'fields']) } || !(event.capability instanceof String) || !event.capability.trim()) throw new IllegalArgumentException('Wait events require a capability and typed fields')
+                List preview = _nmFields(event.get('fields') as List, '-1')
+                if (preview.any { it.name == 'tCapab-1' } || preview.collect { it.name }.unique().size() != preview.size()) throw new IllegalArgumentException('Wait fields must not repeat selectors or native inputs')
+            }
+        } else if (row.containsKey('events')) throw new IllegalArgumentException('Only Wait for Events accepts event rows')
+        Map before = _nrState(ruleId)
+        List priorOrder = before.actionList instanceof List ? before.actionList.collect { it.toString() } : []
+        boolean editing = row.containsKey('id')
+        String id = _nmId(editing ? row.id : before.actNdx)
+        def prior = _nmEntry(before.actions instanceof Map ? before.actions : [:], id)
+        if (editing && !(prior instanceof Map)) throw new IllegalArgumentException('Native action does not exist')
+        if (!editing && prior != null) throw new IllegalArgumentException('Native action allocation slot is already occupied')
+        if (waitEvents && editing && (!(prior.wait instanceof List) || prior.wait.size() != row.events.size())) throw new IllegalArgumentException('Editing waits currently requires the existing event count')
+        if (!editing && row.subtype in ND_EXPRESSION_SUBTYPES && !row.containsKey('expression')) throw new IllegalArgumentException('New expression actions require expression tokens')
+        String expectedExpressionId = null
         if (row.containsKey('expression')) {
-            String expressionId = _nmId(editing && prior.rule != null ? prior.rule : _nrState(ruleId).ruleNdx, true)
-            expectedExpressionId = expressionId
-            Map expression = _nmSetExpression(ruleId, expressionId, row.expression as List)
-            if (expression.success != true) return reject.call([error: expression.error ?: 'Native action expression failed', expression: expression])
-            if (waitRule && fields) {
+            if (!(row.subtype in ND_EXPRESSION_SUBTYPES)) throw new IllegalArgumentException('Unsupported native expression action')
+            _nmTokens(row.expression as List, before.capabsfalse instanceof Map ? before.capabsfalse : [:])
+        }
+        String conditionId = row.containsKey('condition') ? _nmId(row.condition) : (editing && prior.cond ? prior.cond.toString() : null)
+        if (row.containsKey('condition')) {
+            _nmTokens([conditionId], before.capabsfalse instanceof Map ? before.capabsfalse : [:])
+            if (row.containsKey('expression') || row.type in ['condActs', 'repeatActs', 'delayActs']) throw new IllegalArgumentException('A simple condition requires an ordinary native action')
+        }
+        List fields = _nmFields(row.get('fields') as List, id)
+        if (fields.any { it.name in ["actType.${id}".toString(), "actSubType.${id}".toString()] }) throw new IllegalArgumentException('Action selectors must not be repeated')
+        List settings = [[name: "actType.${id}".toString(), type: 'enum', value: row.type], [name: "actSubType.${id}".toString(), type: 'enum', value: row.subtype]] + fields
+        String editToken = 'N'
+        if (editing) {
+            boolean expressionAction = prior.method in ['getIfThen', 'getWhile', 'getUntil', 'getWaitRule']
+            editToken = "${id}.${conditionId ?: 0}.${expressionAction}".toString()
+        }
+        Map savedSettings = _nmSettingsInventory(ruleId)
+        Map baseline = [:] + before
+        ['actions', 'actionList', 'capabsfalse', 'capabstrue', 'eval', 'predCapabs', 'firstR', 'waitNdx', 'waitDone'].each { key ->
+            if (before.get(key) instanceof Map || before.get(key) instanceof List) baseline.put(key, new groovy.json.JsonSlurper().parseText(groovy.json.JsonOutput.toJson(before.get(key))))
+        }
+        Closure render = { unused -> _nrHandle(ruleId).doActPage() }
+        Closure reject = { Map failure -> _nmRejectAction(ruleId, id, baseline, savedSettings, settings, render, failure) }
+        try {
+            _nrStatePatch(ruleId, [doActN: editToken])
+            if (row.containsKey('condition') && !editing) {
+                List conditional = [
+                    [name: "actType.${id}".toString(), type: 'enum', value: 'condActs'],
+                    [name: "actSubType.${id}".toString(), type: 'enum', value: 'getCondAct'],
+                    [name: "useCond.${id}".toString(), type: 'bool', value: true],
+                    [name: "useCondNdx.${id}".toString(), type: 'enum', value: conditionId]
+                ]
+                Map selected = _nmWriteExposed(ruleId, conditional, conditional.take(2).collect { it.name }, render.call(), render)
+                if (selected.success != true) return reject.call(selected)
+                _nrHandle(ruleId).appButtonHandler('hasAll')
+                render.call()
+            }
+            Map inputValidation = _nmWriteExposed(ruleId, waitRule ? settings.take(2) : settings, settings.take(2).collect { it.name }, render.call(), render)
+            if (inputValidation.success != true) return reject.call(inputValidation)
+            List waitIds = null
+            if (waitEvents) {
+                Map waits = _nmCompileWait(ruleId, id, row.events as List, editing)
+                if (waits.success != true) return reject.call(waits + [waitEvents: waits])
+                waitIds = waits.eventIds
+                settings.addAll(waits.settings)
+            }
+            if (row.containsKey('expression')) {
+                String expressionId = _nmId(editing && prior.rule != null ? prior.rule : _nrState(ruleId).ruleNdx, true)
+                expectedExpressionId = expressionId
+                Map expression = _nmSetExpression(ruleId, expressionId, row.expression as List)
+                if (expression.success != true) return reject.call([error: expression.error ?: 'Native action expression failed', expression: expression])
+                if (waitRule && fields) {
+                    Map durationInputs = _nmWriteExposed(ruleId, fields, [], render.call(), render)
+                    if (durationInputs.success != true) return reject.call(durationInputs)
+                }
+                _nrHandle(ruleId).appButtonHandler('hasRule')
+                _nrHandle(ruleId).doActPage()
+                if (waitRule) _nrHandle(ruleId).doActPage()
+            }
+            if (waitRule && fields && !row.containsKey('expression')) {
                 Map durationInputs = _nmWriteExposed(ruleId, fields, [], render.call(), render)
                 if (durationInputs.success != true) return reject.call(durationInputs)
             }
-            _nrHandle(ruleId).appButtonHandler('hasRule')
-            _nrHandle(ruleId).doActPage()
-            if (waitRule) _nrHandle(ruleId).doActPage()
+            if (!(waitRule && row.containsKey('expression'))) {
+                _nrHandle(ruleId).appButtonHandler('actionDone')
+                _nrHandle(ruleId).doActPage()
+            }
+            if (waitEvents) _nrHandle(ruleId).selectTriggers()
+            Map after = _nrState(ruleId)
+            def action = _nmEntry(after.actions instanceof Map ? after.actions : [:], id)
+            boolean listed = after.actionList instanceof List && after.actionList.any { it.toString() == id }
+            List expectedOrder = editing ? priorOrder : priorOrder + [id]
+            boolean ordered = after.actionList instanceof List && after.actionList.collect { it.toString() } == expectedOrder
+            boolean compiled = action instanceof Map && action.method == row.subtype
+            boolean expressionVerified = expectedExpressionId == null || (action instanceof Map && action.rule?.toString() == expectedExpressionId && _nmEntry(after.eval instanceof Map ? after.eval : [:], expectedExpressionId) == row.expression)
+            boolean waitsVerified = waitIds == null || (action instanceof Map && action.wait instanceof List && action.wait.collect { it.toString() } == waitIds)
+            boolean conditionVerified = conditionId == null || (action instanceof Map && action.cond?.toString() == conditionId)
+            Map echoed = _nrSettings(ruleId, settings.collect { it.name })
+            boolean persisted = settings.every { echoed.get(it.name)?.type?.toString() == it.type && _nrComparableSetting(it.type, echoed.get(it.name)?.value) == _nrComparableSetting(it.type, it.value) }
+            if (!(listed && ordered && compiled && persisted && expressionVerified && waitsVerified && conditionVerified)) return reject.call([error: 'Native action compilation or input verification failed', settingsVerified: persisted, expressionVerified: expressionVerified, waitsVerified: waitsVerified, conditionVerified: conditionVerified])
+            if (_nmActionLabel(ruleId, id) != null) {
+                Map rejected = reject.call([:])
+                rejected.error = rejected.rolledBack == true ?
+                    'Rule Machine marks this action broken or draws no label for it, so the change was rolled back. If it is gated on a condition Rule Machine marks, move it to another condition, or repair or delete that condition first' :
+                    'Rule Machine marks this action broken or draws no label for it, and the rollback did not verify: read the rule and repair it, or restore the pre-edit backup if one was returned'
+                return rejected
+            }
+            [success: true, id: id, action: action, partial: false, settingsVerified: true, expressionVerified: true, waitsVerified: true, conditionVerified: true]
+        } catch (Exception failure) {
+            mcpLogError('rm-native', "Native action change failed for rule ${ruleId}: ${failure.message}".toString(), failure)
+            reject.call([error: failure.message ?: 'Native action authoring failed'])
         }
-        if (waitRule && fields && !row.containsKey('expression')) {
-            Map durationInputs = _nmWriteExposed(ruleId, fields, [], render.call(), render)
-            if (durationInputs.success != true) return reject.call(durationInputs)
-        }
-        if (!(waitRule && row.containsKey('expression'))) {
-            _nrHandle(ruleId).appButtonHandler('actionDone')
-            _nrHandle(ruleId).doActPage()
-        }
-        if (waitEvents) _nrHandle(ruleId).selectTriggers()
-        Map after = _nrState(ruleId)
-        def action = _nmEntry(after.actions instanceof Map ? after.actions : [:], id)
-        boolean listed = after.actionList instanceof List && after.actionList.any { it.toString() == id }
-        List expectedOrder = editing ? priorOrder : priorOrder + [id]
-        boolean ordered = after.actionList instanceof List && after.actionList.collect { it.toString() } == expectedOrder
-        boolean compiled = action instanceof Map && action.method == row.subtype
-        boolean expressionVerified = expectedExpressionId == null || (action instanceof Map && action.rule?.toString() == expectedExpressionId && _nmEntry(after.eval instanceof Map ? after.eval : [:], expectedExpressionId) == row.expression)
-        boolean waitsVerified = waitIds == null || (action instanceof Map && action.wait instanceof List && action.wait.collect { it.toString() } == waitIds)
-        boolean conditionVerified = conditionId == null || (action instanceof Map && action.cond?.toString() == conditionId)
-        Map echoed = _nrSettings(ruleId, settings.collect { it.name })
-        boolean persisted = settings.every { echoed.get(it.name)?.type?.toString() == it.type && _nrComparableSetting(it.type, echoed.get(it.name)?.value) == _nrComparableSetting(it.type, it.value) }
-        if (!(listed && ordered && compiled && persisted && expressionVerified && waitsVerified && conditionVerified)) return reject.call([error: 'Native action compilation or input verification failed', settingsVerified: persisted, expressionVerified: expressionVerified, waitsVerified: waitsVerified, conditionVerified: conditionVerified])
-        if (!_nmActionLabel(ruleId, id)) return reject.call([error: 'Native action label is missing or broken'])
-        [success: true, id: id, action: action, partial: false, settingsVerified: true, expressionVerified: true, waitsVerified: true, conditionVerified: true]
-    } catch (Exception failure) {
-        mcpLogError('rm-native', "Native action change failed for rule ${ruleId}: ${failure.message}".toString(), failure)
-        reject.call([error: failure.message ?: 'Native action authoring failed'])
-    }
+    }.call(null)
 }
 private Map _nmCompileWait(Long ruleId, String actionId, List events, boolean editing) {
     String key = ".${actionId}".toString()
@@ -25252,6 +25549,27 @@ private Map _nmSettingsInventory(Long ruleId) {
     }
     inventory
 }
+boolean _nmCondTrigUses(Map settings, Object triggers, String conditionId) {
+    if (!(triggers instanceof Map)) return false
+    settings.any { name, setting ->
+        boolean binds = name.startsWith('condTrig.') && setting?.value?.toString() == conditionId
+        String triggerId = binds ? name.substring(9) : null
+        if (binds) binds = triggers.containsKey(triggerId) && settings.get('isCondTrig.' + triggerId)?.value?.toString() == 'true'
+        binds
+    }
+}
+List _nmNamedConditions(Map state, boolean required) {
+    Map eval = state.eval instanceof Map ? state.eval : [:]
+    Map actions = state.actions instanceof Map ? state.actions : [:]
+    List named = required && _nmEntry(eval, '0') instanceof List ? _nmEntry(eval, '0')*.toString() : []
+    (state.actionList instanceof List ? state.actionList : []).each { actionId ->
+        def action = _nmEntry(actions, actionId.toString())
+        if (action instanceof Map && action.cond != null) named << action.cond.toString()
+        def tokens = action instanceof Map && action.rule != null ? _nmEntry(eval, action.rule.toString()) : null
+        if (tokens instanceof List) named.addAll(tokens*.toString())
+    }
+    named
+}
 Map _nmDeleteRow(Long ruleId, String part, Object rowId) {
     if (!(part in ['action', 'condition', 'trigger'])) throw new IllegalArgumentException('Unsupported native row collection')
     String id = _nmId(rowId)
@@ -25259,16 +25577,12 @@ Map _nmDeleteRow(Long ruleId, String part, Object rowId) {
     String collection = part == 'action' ? 'actions' : (part == 'trigger' ? 'capabstrue' : 'capabsfalse')
     Map rows = before.get(collection) instanceof Map ? [:] + before.get(collection) : [:]
     if (!rows.keySet().any { it.toString() == id }) throw new IllegalArgumentException('Native row does not exist')
-    if (part == 'condition') {
-        Set liveExpressionIds = (['0'] + (before.actions instanceof Map ? before.actions.values().findAll { it instanceof Map && it.rule != null }.collect { it.rule.toString() } : [])) as Set
-        boolean referenced = before.eval instanceof Map && before.eval.any { key, tokens -> key.toString() in liveExpressionIds && tokens instanceof List && tokens.any { token -> token?.toString() == id } }
-        referenced = referenced || (before.predCapabs instanceof List && before.predCapabs.any { it.toString() == id })
-        referenced = referenced || (before.actions instanceof Map && before.actions.values().any { it instanceof Map && it.cond?.toString() == id })
-        if (referenced) throw new IllegalArgumentException('Referenced native conditions must be detached before deletion')
-    }
     List oldOrder = before.actionList instanceof List ? before.actionList.collect { it.toString() } : []
     Map settingsBefore = new groovy.json.JsonSlurper().parseText(groovy.json.JsonOutput.toJson(_nmSettingsInventory(ruleId))) as Map
-    if (part == 'condition' && settingsBefore.any { name, setting -> name.startsWith('condTrig.') && setting.value?.toString() == id }) throw new IllegalArgumentException('Referenced trigger conditions must be detached before deletion')
+    boolean inUse = part == 'condition' && id in _rmMarkedRows(_nrHandle(ruleId), before, []).inUse
+    inUse = inUse || (part == 'condition' && id in _nmNamedConditions(before, settingsBefore.useST?.value?.toString() == 'true'))
+    if (inUse) throw new IllegalArgumentException('Referenced native conditions must be detached before deletion')
+    if (part == 'condition' && _nmCondTrigUses(settingsBefore, before.capabstrue, id)) throw new IllegalArgumentException('Referenced trigger conditions must be detached before deletion')
     List requiredRemoved = part == 'action' ? settingsBefore.keySet().findAll { it.endsWith(".${id}".toString()) }.toList() :
         [part == 'trigger' ? "tCapab${id}".toString() : "rCapab_${id}".toString()]
     if (part == 'action') {
@@ -25303,7 +25617,9 @@ Map _nmDeleteRow(Long ruleId, String part, Object rowId) {
             _nmEntry(after.eval instanceof Map ? after.eval : [:], expression) == _nmEntry(before.eval instanceof Map ? before.eval : [:], expression)
         } && after.predCapabs == before.predCapabs
     } else {
-        referencesPreserved = ['eval', 'predCapabs', 'actions', part == 'trigger' ? 'capabsfalse' : 'capabstrue'].every { after.get(it) == before.get(it) }
+        boolean bound = after.predCapabs == before.predCapabs || (part == 'condition' && before.predCapabs instanceof List && after.predCapabs instanceof List &&
+            after.predCapabs*.toString() == before.predCapabs*.toString().findAll { it != id })
+        referencesPreserved = bound && ['eval', 'actions', part == 'trigger' ? 'capabsfalse' : 'capabstrue'].every { after.get(it) == before.get(it) }
     }
     boolean verified = deleted && preserved && ordered && cleaned && settingsPreserved && callbackConsumed && referencesPreserved
     [success: verified, partial: !verified, deleted: deleted, part: part, id: id,
@@ -25356,8 +25672,9 @@ private void _nmWriteActionOrder(Long ruleId, List actionList) {
     action: ['id', 'type', 'subtype', 'fields', 'expression', 'events', 'condition'], expression: ['id', 'tokens'],
     variable: ['operation', 'name', 'type', 'value'], required: ['tokens'], delete: ['part', 'id'], order: ['ids'], terminator: ['subtype']]
 private Long _ndId(Object id) {
-    if (id == null || !id.toString().isLong() || id.toString().toLong() <= 0L) throw new IllegalArgumentException('A positive native application ID is required')
-    id.toString().toLong()
+    Integer exact = _exactIntId(id)
+    if (exact == null) throw new IllegalArgumentException("A positive native application ID is required, got: ${_idShown(id)}.".toString())
+    exact as Long
 }
 private Object _ndJson(Object value) {
     value instanceof Map || value instanceof List ? value : new groovy.json.JsonSlurper().parseText(value?.toString() ?: '{}')
@@ -25365,16 +25682,20 @@ private Object _ndJson(Object value) {
 private Object _ndRuleHealth(Long id) { _ndJson(hubInternalGet("/app/ruleBuilderJson/${id}")) }
 private Boolean _ndNativeFlag(Map health, String name) {
     if (!health.containsKey(name)) return false
-    health.get(name) instanceof Boolean ? health.get(name) : null
+    _appStateFlag(health.get(name))
 }
-private List _ndSettings(Long id) {
+private List _ndSettings(Long id, Map out = null) {
     def response = _ndJson(hubInternalGet("/installedapp/settings/${id}"))
     if (!(response instanceof Map) || !(response.settings instanceof List)) throw new IllegalStateException('Native settings are unavailable')
+    if (response.settings.any { !(it instanceof Map) || !(it.name instanceof String) }) throw new IllegalStateException('Unexpected native setting row')
+    Map lock = _ruleLockParams(response.settings.collectEntries { [(it.name): it.value] })
+    if (out != null) out.lock = lock
     response.settings.collect { row ->
-        if (!(row instanceof Map) || !(row.name instanceof String)) throw new IllegalStateException('Unexpected native setting row')
-        boolean secret = _redactsCredentials() && (row.type == 'password' || _appConfigIsSecretSetting(row.name, row.type, row.value))
-        def setting = [name: row.name, type: row.type, multiple: row.multiple, value: secret ? null : row.value, device_ids: row.deviceList instanceof Map ? row.deviceList.keySet().collect { it.toString() }.sort() : null]
-        if (secret) setting.redacted = true
+        boolean secret = _redactsCredentials() && (row.type == 'password' || _appConfigIsSecretSetting(row.name, row.type, row.value) || row.name in lock.names)
+        def setting = [name: row.name, type: row.type, multiple: row.multiple, value: secret ? null : _ruleSecretsMasked(row.value, lock), deviceIds: row.deviceList instanceof Map ? row.deviceList.keySet().collect { it.toString() }.sort() : null]
+        if (!secret && _redactsAccessTokens() && row.name ==~ /(?i)access_?token/ && row.value instanceof CharSequence) setting.value = _accessTokenRedactedMarker()
+        else if (!secret && _redactsAccessTokens() && setting.value instanceof CharSequence) setting.value = _redactAccessTokens(setting.value)
+        if (secret || setting.value != row.value) setting.redacted = true
         setting
     }
 }
@@ -25440,61 +25761,133 @@ private Map _ndRender(Long id, String page) {
     if (issues) throw new IllegalStateException(issues.join('; '))
     rendered
 }
-Map toolGetRuleDocument(Map args) {
-    Long id = _ndId(args.rule_id)
-    def allowed = ['actions', 'conditions', 'triggers', 'expressions', 'variables', 'settings']
+private Map _ndDocumentArgs(Map args, List allowed, String toolName) {
     def sections = args.sections == null ? allowed : args.sections
-    if (!(sections instanceof List) || sections.any { !(it in allowed) }) throw new IllegalArgumentException('Unknown document section')
+    String guide = "See hub_get_tool_guide(section='${toolName == 'hub_get_rule' ? 'builtin_app_tools_rules' : 'set_rule_reference'}')."
+    if (!(sections instanceof List) || sections.any { !(it in allowed) }) {
+        def bad = sections instanceof List ? sections.findAll { !(it in allowed) } : sections
+        throw new IllegalArgumentException("${sections instanceof List ? 'Unknown section' : 'sections must be a list of names, not'} ${groovy.json.JsonOutput.toJson(bad)}; ${toolName} sections are ${allowed.join(', ')}. ${guide}".toString())
+    }
     boolean paged = args.containsKey('cursor') || args.containsKey('limit')
-    if (paged && sections.size() != 1) throw new IllegalArgumentException('Paged reads require exactly one section')
+    if (paged && sections.size() != 1) throw new IllegalArgumentException("Paged reads require exactly one section, got ${groovy.json.JsonOutput.toJson(sections)}. ${guide}".toString())
     def cursor = args.containsKey('cursor') ? args.cursor : ''
     def limit = args.containsKey('limit') ? args.limit : 50
     if (paged && (!(cursor instanceof String) || !(limit instanceof Number) || !limit.toString().isLong() || limit < 1 || limit > 100))
-        throw new IllegalArgumentException('Read cursor must be a string and limit an integer from 1 to 100')
-    if (paged) _parseListCursor(cursor, Integer.MAX_VALUE, 'hub_set_rule')
-    boolean requiredEnabled = _nrHandle(id).getSetting('useST') == true
-    Map nativeState = _nrState(id)
-    def structuralIssues = _ndStructuralIssues(nativeState, requiredEnabled)
-    def document = [rule_id: id, validation: [structuralIssues: structuralIssues, uiChecked: false]]
+        throw new IllegalArgumentException("Read cursor must be a string and limit an integer from 1 to 100, got cursor ${groovy.json.JsonOutput.toJson(cursor)} and limit ${groovy.json.JsonOutput.toJson(limit)}. ${guide}".toString())
+    if (paged) _parseListCursor(cursor, Integer.MAX_VALUE, toolName)
+    [sections: sections, paged: paged, cursor: cursor, limit: limit]
+}
+private List _ndLocalVariables(Long id) {
+    def all = _nrHandle(id).getAllLocalVars()
+    if (all == null) throw new IllegalStateException("Rule ${id}'s local variables could not be read")
+    if (!(all instanceof Map)) throw new IllegalStateException("Rule ${id} returned its local variables in an unexpected shape")
+    all.collect { name, row -> _rmPublicLocalVariable(name?.toString(), row instanceof Map ? [type: row.type?.toString(), value: row.value] : [value: row]) }.sort { it.name }
+}
+private int _ndEnvelopeBytes(Map document) {
+    groovy.json.JsonOutput.toJson(jsonRpcResult(0, [content: [[type: 'text', text: groovy.json.JsonOutput.toJson(document)]]])).getBytes('UTF-8').length
+}
+Map toolGetRuleDocument(Map args, Object health = null, Map lock = null) {
+    Long id = _ndId(args.ruleId)
+    boolean withLocals = args.localVariables == true
+    String toolName = withLocals ? 'hub_get_rule' : 'hub_set_rule'
+    List allowed = withLocals ? ['actions', 'conditions', 'triggers', 'expressions', 'settings', 'localVariables'] : ['actions', 'conditions', 'triggers', 'expressions', 'variables', 'settings']
+    Map read = _ndDocumentArgs(args, allowed, toolName)
+    List sections = read.sections
+    def cursor = read.cursor
+    def limit = read.limit
+    _nrHandle(id)
     try {
-        def health = _ndRuleHealth(id)
-        if (health instanceof Map) document.validation.structuralIssues = _ndStructuralIssues(nativeState + health, requiredEnabled)
-        document.nativeHealth = health instanceof Map && health.broken instanceof Boolean ? [available: true, broken: health.broken, stopped: _ndNativeFlag(health, 'stopped'), paused: _ndNativeFlag(health, 'paused')] : [available: false]
-    } catch (Exception failure) { document.nativeHealth = [available: false, error: failure.message?.toString()] }
-    if ('actions' in sections) document.actions = (nativeState.actionList instanceof List ? nativeState.actionList : []).collect { actionId ->
-        [id: actionId.toString(), value: nativeState.actions instanceof Map ? _nmEntry(nativeState.actions, actionId.toString()) : null]
-    }
-    if ('conditions' in sections) document.conditions = nativeState.capabsfalse instanceof Map ? nativeState.capabsfalse : [:]
-    if ('triggers' in sections) document.triggers = nativeState.capabstrue instanceof Map ? nativeState.capabstrue : [:]
-    if ('expressions' in sections) document.expressions = nativeState.eval instanceof Map ? nativeState.eval : [:]
-    if ('variables' in sections) document.variables = _nrHandle(id).getAllLocalVars().collectEntries { name, row ->
-        Map shown = _rmPublicLocalVariable(name.toString(), row instanceof Map ? row : [value: row])
-        shown.remove('name')
-        [(name): row instanceof Map ? row + shown : shown]
-    }
-    if ('settings' in sections) document.settings = _ndSettings(id)
-    if (paged) {
-        String section = sections[0]
-        def complete = document.get(section)
-        List rows = complete instanceof Map ? complete.entrySet().toList().sort { a, b -> a.key.toString() <=> b.key.toString() } :
-            (section == 'settings' ? complete.sort { a, b -> a.name <=> b.name } : complete)
-        int total = rows.size()
-        int start = _parseListCursor(cursor, total, 'hub_set_rule')
-        int end = Math.min(start + limit.toInteger(), total)
-        document.page = [offset: start, limit: limit, total: total,
-            revision: _mrtrSha256(groovy.json.JsonOutput.toJson(_mrtrCanonicalArgs(complete)))]
-        int budget = _responseSizeLimitBytes() - 1024
-        while (true) {
-            List selected = rows.subList(start, end)
-            document.put(section, complete instanceof Map ? selected.collectEntries { entry -> [(entry.key): entry.value] } : selected)
-            document.nextCursor = end < total ? end.toString() : null
-            def envelope = jsonRpcResult(0, [content: [[type: 'text', text: groovy.json.JsonOutput.toJson(document)]]])
-            if (groovy.json.JsonOutput.toJson(envelope).getBytes('UTF-8').length <= budget) break
-            if (end - start <= 1) throw new IllegalArgumentException('A native document row or its validation metadata exceeds the response size limit; it cannot be returned without truncation')
-            end = start + (end - start).intdiv(2)
+        Map marked = [:]
+        def document = health == false ? [ruleId: id] : [health: health ?: _rmCheckRuleHealth(id as Integer, marked), ruleId: id]
+        Map nativeState = sections.any { it in ['actions', 'conditions', 'triggers', 'expressions'] } ? _nrState(id) : null
+        String key = withLocals ? 'localVariables' : 'variables'
+        boolean readLocals = withLocals ? !(read.paged && sections[0] != key) : key in sections
+        if (readLocals) {
+            try {
+                List locals = _ndLocalVariables(id)
+                document.put(key, withLocals ? locals : locals.collectEntries { row -> [(row.name): row.findAll { k, v -> k != 'name' }] })
+            } catch (Exception localsFailure) {
+                mcpLog('warn', 'rm-native', "${toolName}: rule ${id}'s local variables could not be read (${localsFailure.message})")
+                document.put(key, null)
+                document.localVariablesError = (localsFailure.message ?: localsFailure.toString()).toString()
+                if (read.paged && sections[0] == key) return [success: false, health: document.health, ruleId: id, localVariablesError: document.localVariablesError, cursor: cursor,
+                    error: "Rule ${id}'s local variables could not be read: ${document.localVariablesError}".toString(),
+                    note: "Nothing was read past this point; retry with the same cursor. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
+            }
         }
+        if ('actions' in sections) document.actions = (nativeState.actionList instanceof List ? nativeState.actionList : []).collect { actionId ->
+            [id: actionId.toString(), value: nativeState.actions instanceof Map ? _nmEntry(nativeState.actions, actionId.toString()) : null]
+        }
+        if ('conditions' in sections) document.conditions = nativeState.capabsfalse instanceof Map ? nativeState.capabsfalse : [:]
+        if ('triggers' in sections) document.triggers = nativeState.capabstrue instanceof Map ? nativeState.capabstrue : [:]
+        if ('expressions' in sections) document.expressions = nativeState.eval instanceof Map ? nativeState.eval : [:]
+        Map settingsRead = [:]
+        if ('settings' in sections) {
+            try { document.settings = _ndSettings(id, settingsRead) }
+            catch (Exception settingsFailure) {
+                String why = (settingsFailure.message ?: settingsFailure.toString()).toString()
+                return [success: false, health: document.health, ruleId: id, settings: null, settingsError: why, error: "Rule ${id} could not be read: ${why}".toString(),
+                    note: "The read does not open the rule's page or change its configuration, so retrying once is safe. If it fails again, check that the hub answers with hub_get_info. See hub_get_tool_guide(section='builtin_app_tools_rules')."]
+            }
+        }
+        _ndMaskRows(document, lock ?: marked.lock ?: settingsRead.lock)
+        int budget = _responseSizeLimitBytes() - 1024
+        String section = read.paged ? sections[0] : null
+        boolean overCap = !read.paged && _ndEnvelopeBytes(document) > budget
+        Map parts = [:]
+        if (overCap) {
+            for (part in new ArrayList(document.keySet())) {
+                def value = document.get(part)
+                boolean listed = value instanceof Collection || value instanceof Map
+                if (listed && part != 'health') parts.put(part, document.remove(part))
+            }
+            List omitted = []
+            for (part in parts.keySet()) {
+                document.put(part, parts.get(part))
+                if (_ndEnvelopeBytes(document) > budget) { document.remove(part); omitted << part }
+            }
+            if (omitted) {
+                section = omitted.remove(0)
+                document.put(section, parts.get(section))
+                document.pagedSection = section
+                document.omittedSections = omitted
+                document.note = 'The whole rule does not fit in one response: read on with the same tool, naming only pagedSection in sections and passing nextCursor as cursor, then each of omittedSections from cursor "".'
+            }
+        }
+        boolean paging = section != null && document.get(section) != null
+        if (!paging) return document
+        Closure cut = { unused ->
+            def complete = document.get(section)
+            List rows = complete instanceof Map ? complete.entrySet().toList().sort { a, b -> a.key.toString() <=> b.key.toString() } :
+                (section == 'settings' ? complete.sort { a, b -> a.name <=> b.name } : complete)
+            int total = rows.size()
+            int start = _parseListCursor(cursor, total, toolName)
+            int end = Math.min(start + limit.toInteger(), total)
+            document.page = [offset: start, limit: limit, total: total,
+                revision: _mrtrSha256(groovy.json.JsonOutput.toJson(_mrtrCanonicalArgs(complete)))]
+            while (true) {
+                List selected = rows.subList(start, end)
+                document.put(section, complete instanceof Map ? selected.collectEntries { entry -> [(entry.key): entry.value] } : selected)
+                document.nextCursor = end < total ? end.toString() : null
+                if (_ndEnvelopeBytes(document) <= budget) break
+                if (end - start > 1) { end = start + (end - start).intdiv(2); continue }
+                def kept = parts.keySet().find { it != section && document.containsKey(it) }
+                if (kept == null) return [success: false, health: document.health, ruleId: id, section: section,
+                    error: 'A native document row or its health exceeds the response size limit; it cannot be returned without truncation',
+                    note: "Nothing was cut. Read the other sections one at a time; the rule's page in the Hubitat UI shows this row."]
+                document.remove(kept)
+                document.omittedSections = document.omittedSections + [kept]
+            }
+            document
+        }
+        cut.call(null)
+    } catch (IllegalArgumentException refused) {
+        throw refused
+    } catch (Exception failure) {
+        mcpLogError('rm-native', "${toolName} read failed for rule ${id}: ${failure.message}".toString(), failure)
+        [success: false, ruleId: id, error: "Rule ${id} could not be read: ${failure.message ?: failure.toString()}".toString(),
+         note: "The read does not open the rule's page or change its configuration, so retrying once is safe. If it fails again, check that the hub answers with hub_get_info. See hub_get_tool_guide(section='builtin_app_tools_rules').".toString()]
     }
-    document
 }
 private List _ndChanges(Object changes, boolean allowEmpty = false) {
     if (!(changes instanceof List) || (!allowEmpty && changes.isEmpty()) || changes.size() > 100) throw new IllegalArgumentException(allowEmpty ? 'changes must contain between 0 and 100 changes' : 'changes must contain between 1 and 100 changes')
@@ -25516,52 +25909,60 @@ private void _ndValidateFields(Object fields, List selectors, String selectorMes
     if (names.any { it in selectors }) throw new IllegalArgumentException(selectorMessage)
 }
 private void _ndValidateChange(Object change) {
-    if (!(change instanceof Map) || change.keySet().any { !(it in ['part', 'value']) } || !(change.value instanceof Map)) throw new IllegalArgumentException('Each change requires part and value')
-    def value = change.value
-    if (!ND_CHANGE_KEYS.containsKey(change.part) || value.keySet().any { !(it in ND_CHANGE_KEYS.get(change.part)) }) throw new IllegalArgumentException('Unknown change part or field')
-    if (value.containsKey('id') && (value.id == null || !value.id.toString().isInteger() || value.id.toString().toInteger() < (change.part == 'expression' ? 0 : 1))) throw new IllegalArgumentException('Invalid native row ID')
-    if (change.part in ['condition', 'trigger']) {
-        if (!(value.capability instanceof String) || !value.capability.trim()) throw new IllegalArgumentException('Native capability is required')
-        _ndValidateFields(value.get('fields'), ['tCapab1', 'rCapab_1'], 'Capability selector must not be repeated in fields')
-    }
-    if (change.part == 'action') {
-        if (!(value.type instanceof String) || !value.type.trim() || !(value.subtype instanceof String) || !value.subtype.trim() || (value.subtype.toLowerCase().contains('wait') && !(value.subtype in ['getWaitEvents', 'getWaitRule']))) throw new IllegalArgumentException('A supported native action type and subtype are required')
-        _ndValidateFields(value.get('fields'), ['actType.1', 'actSubType.1'], 'Action selectors must not be repeated')
-        if (value.containsKey('expression') && (!(value.expression instanceof List) || !value.expression || !(value.subtype in ND_EXPRESSION_SUBTYPES))) throw new IllegalArgumentException('Invalid action expression')
-        if (!value.containsKey('id') && value.subtype in ND_EXPRESSION_SUBTYPES && !value.containsKey('expression')) throw new IllegalArgumentException('New expression actions require expression tokens')
-        if (value.containsKey('condition')) {
-            _nmId(value.condition)
-            if (value.containsKey('expression') || value.type in ['condActs', 'repeatActs', 'delayActs']) throw new IllegalArgumentException('A simple condition requires an ordinary native action')
+    Closure checks = { wrapped ->
+        if (!(change instanceof Map) || change.keySet().any { !(it in ['part', 'value']) } || !(change.value instanceof Map)) throw new IllegalArgumentException('Each change requires part and value')
+        def value = change.value
+        if (!ND_CHANGE_KEYS.containsKey(change.part) || value.keySet().any { !(it in ND_CHANGE_KEYS.get(change.part)) }) throw new IllegalArgumentException('Unknown change part or field')
+        if (value.containsKey('id') && (!_nmCanonicalId(value.id) || value.id.toString().toInteger() < (change.part == 'expression' ? 0 : 1))) throw new IllegalArgumentException("Invalid native row ID ${groovy.json.JsonOutput.toJson(value.id)}: send the row's id as a plain number such as 3, with no sign or leading zero".toString())
+        if (change.part in ['condition', 'trigger']) {
+            if (!(value.capability instanceof String) || !value.capability.trim()) throw new IllegalArgumentException('Native capability is required')
+            _ndValidateFields(value.get('fields'), ['tCapab1', 'rCapab_1'], 'Capability selector must not be repeated in fields')
         }
-        if (value.subtype == 'getWaitEvents') {
-            if (!(value.events instanceof List) || !value.events || value.events.size() > 16) throw new IllegalArgumentException('Wait events require between 1 and 16 events')
-            value.events.eachWithIndex { event, index ->
-                try {
-                    if (!(event instanceof Map) || event.keySet().any { !(it in ['capability', 'fields']) } || !(event.capability instanceof String) || !event.capability.trim()) throw new IllegalArgumentException('Wait events require a capability and typed fields')
-                    _ndValidateFields(event.get('fields'), ['tCapab1'], 'Wait fields must not repeat selectors or native inputs')
-                } catch (IllegalArgumentException failure) { throw new IllegalArgumentException("events[${index}]: ${failure.message}".toString()) }
+        if (change.part == 'action') {
+            if (!(value.type instanceof String) || !value.type.trim() || !(value.subtype instanceof String) || !value.subtype.trim() || (value.subtype.toLowerCase().contains('wait') && !(value.subtype in ['getWaitEvents', 'getWaitRule']))) throw new IllegalArgumentException('A supported native action type and subtype are required')
+            _ndValidateFields(value.get('fields'), ['actType.1', 'actSubType.1'], 'Action selectors must not be repeated')
+            if (value.containsKey('expression') && (!(value.expression instanceof List) || !value.expression || !(value.subtype in ND_EXPRESSION_SUBTYPES))) throw new IllegalArgumentException('Invalid action expression')
+            if (!value.containsKey('id') && value.subtype in ND_EXPRESSION_SUBTYPES && !value.containsKey('expression')) throw new IllegalArgumentException('New expression actions require expression tokens')
+            if (value.containsKey('condition')) {
+                _nmId(value.condition)
+                if (value.containsKey('expression') || value.type in ['condActs', 'repeatActs', 'delayActs']) throw new IllegalArgumentException('A simple condition requires an ordinary native action')
             }
-        } else if (value.containsKey('events')) throw new IllegalArgumentException('Only wait-event actions accept events')
+            if (value.subtype == 'getWaitEvents') {
+                if (!(value.events instanceof List) || !value.events || value.events.size() > 16) throw new IllegalArgumentException('Wait events require between 1 and 16 events')
+                value.events.eachWithIndex { event, index ->
+                    try {
+                        if (!(event instanceof Map) || event.keySet().any { !(it in ['capability', 'fields']) } || !(event.capability instanceof String) || !event.capability.trim()) throw new IllegalArgumentException('Wait events require a capability and typed fields')
+                        _ndValidateFields(event.get('fields'), ['tCapab1'], 'Wait fields must not repeat selectors or native inputs')
+                    } catch (IllegalArgumentException failure) { throw new IllegalArgumentException("events[${index}]: ${failure.message}".toString()) }
+                }
+            } else if (value.containsKey('events')) throw new IllegalArgumentException('Only wait-event actions accept events')
+        }
+        if (change.part == 'expression' && (!value.containsKey('id') || !(value.tokens instanceof List) || !value.tokens)) throw new IllegalArgumentException('Expression ID and tokens are required')
+        if (change.part == 'expression' && value.id.toString().toInteger() == 0) throw new IllegalArgumentException("Expression 0 is the Required Expression: change it with {part:'required', value:{tokens}}, which also updates the conditions it uses")
+        if (change.part == 'delete' && (!(value.part in ['action', 'condition', 'trigger']) || !value.containsKey('id'))) throw new IllegalArgumentException('Deletion requires a native collection and ID')
+        if (change.part == 'order') {
+            if (!(value.ids instanceof List) || value.ids.any { !_nmCanonicalId(it) || it.toString().toInteger() <= 0 } || value.ids.collect { it.toString() }.unique(false).size() != value.ids.size()) throw new IllegalArgumentException('Ordering requires unique positive native action IDs, each a plain number with no sign or leading zero')
+        }
+        if (change.part == 'required' && (!(value.tokens instanceof List) || !value.tokens)) throw new IllegalArgumentException('Required expression tokens are required')
+        if (change.part == 'terminator' && !(value.subtype in ND_TERMINATOR_METHODS.keySet())) throw new IllegalArgumentException('Unsupported terminator')
+        def tokens = change.part in ['expression', 'required'] ? value.tokens : (change.part == 'action' ? value.expression : null)
+        if (tokens instanceof List) {
+            def operands = [:]
+            tokens.each { token -> if (token != null && token.toString().isInteger() && token.toString().toInteger() > 0) operands.put(token.toString(), 'condition') }
+            _nmTokens(tokens, operands)
+        }
+        if (change.part == 'variable') {
+            if (!(value.operation in ['create', 'set', 'delete']) || !(value.name instanceof String) || !(value.name ==~ /[A-Za-z_][A-Za-z0-9_ ]{0,79}/) || value.name != value.name.trim()) throw new IllegalArgumentException('Invalid native variable change')
+            if (value.operation in ['create', 'set'] && !value.containsKey('value')) throw new IllegalArgumentException('Variable value is required')
+            if (value.operation != 'create' && value.containsKey('type')) throw new IllegalArgumentException('Variable type is accepted only when creating a local variable')
+            if (_isRedactionMarker(value.value)) throw new IllegalArgumentException("Local variable ${value.name}'s value contains a redaction marker from a masked read, not its real value; send the real value, or leave the variable out of the changes to keep the stored one".toString())
+            if (value.operation == 'create') _nmLocalValue(value.type?.toString(), value.value)
+        }
+        List rows = (value.get('fields') instanceof List ? value.get('fields') : []) + (value.events instanceof List ? value.events.collectMany { event -> event instanceof Map && event.get('fields') instanceof List ? event.get('fields') : [] } : [])
+        def masked = rows.find { row -> row instanceof Map && _isRedactionMarker(row.value) }
+        if (masked != null) throw new IllegalArgumentException("Field ${masked.name} contains a redaction marker from a masked read, not its real value; send the real value, or omit the field to keep the stored one".toString())
     }
-    if (change.part == 'expression' && (!value.containsKey('id') || !(value.tokens instanceof List) || !value.tokens)) throw new IllegalArgumentException('Expression ID and tokens are required')
-    if (change.part == 'delete' && (!(value.part in ['action', 'condition', 'trigger']) || !value.containsKey('id'))) throw new IllegalArgumentException('Deletion requires a native collection and ID')
-    if (change.part == 'order') {
-        if (!(value.ids instanceof List) || value.ids.any { it == null || !it.toString().isInteger() || it.toString().toInteger() <= 0 } || value.ids.collect { it.toString() }.unique(false).size() != value.ids.size()) throw new IllegalArgumentException('Ordering requires unique positive native action IDs')
-    }
-    if (change.part == 'required' && (!(value.tokens instanceof List) || !value.tokens)) throw new IllegalArgumentException('Required expression tokens are required')
-    if (change.part == 'terminator' && !(value.subtype in ND_TERMINATOR_METHODS.keySet())) throw new IllegalArgumentException('Unsupported terminator')
-    def tokens = change.part in ['expression', 'required'] ? value.tokens : (change.part == 'action' ? value.expression : null)
-    if (tokens instanceof List) {
-        def operands = [:]
-        tokens.each { token -> if (token != null && token.toString().isInteger() && token.toString().toInteger() > 0) operands.put(token.toString(), 'condition') }
-        _nmTokens(tokens, operands)
-    }
-    if (change.part == 'variable') {
-        if (!(value.operation in ['create', 'set', 'delete']) || !(value.name instanceof String) || !(value.name ==~ /[A-Za-z_][A-Za-z0-9_ ]{0,79}/) || value.name != value.name.trim()) throw new IllegalArgumentException('Invalid native variable change')
-        if (value.operation in ['create', 'set'] && !value.containsKey('value')) throw new IllegalArgumentException('Variable value is required')
-        if (value.operation != 'create' && value.containsKey('type')) throw new IllegalArgumentException('Variable type is accepted only when creating a local variable')
-        if (value.operation == 'create') _nmLocalValue(value.type?.toString(), value.value)
-    }
+    checks.call(null)
 }
 private boolean _ndKnownRow(Map rows, String rowId, String missing) {
     if (rowId in rows.deleted) throw new IllegalArgumentException(missing)
@@ -25590,7 +25991,9 @@ private void _ndDropRow(Map rows, String rowId, String missing) {
     else { rows.predicted.remove(rowId); rows.added-- }
     rows.deleted << rowId
 }
-private void _ndPreflight(Long id, List changes) {
+private void _ndPreflight(Long id, List changes, Map marked = null) {
+    List inUse = marked?.inUse
+    List emptied = (marked?.emptied ?: []).collect { it.toString() }
     Map before = id == null ? [:] : _nrState(id)
     Map conditions = before.capabsfalse instanceof Map ? [:] + before.capabsfalse : [:]
     Map triggers = before.capabstrue instanceof Map ? [:] + before.capabstrue : [:]
@@ -25598,7 +26001,6 @@ private void _ndPreflight(Long id, List changes) {
     List actionOrder = before.actionList instanceof List ? before.actionList.collect { it.toString() } : []
     Map projectedActions = before.actions instanceof Map ? before.actions.collectEntries { key, value -> [(key.toString()): value] } : [:]
     List projectedOrder = new ArrayList(actionOrder)
-    List projectedPredicate = before.predCapabs instanceof List ? before.predCapabs.collect { it?.toString() } : []
     Map rows = [action: [ids: (actionOrder + projectedActions.keySet()) as Set, added: 0, deleted: [] as Set, predicted: [] as Set],
                 condition: [ids: conditions.keySet().collect { it.toString() } as Set, added: 0, deleted: [] as Set, predicted: [] as Set],
                 trigger: [ids: triggers.keySet().collect { it.toString() } as Set, added: 0, deleted: [] as Set, predicted: [] as Set]]
@@ -25606,10 +26008,30 @@ private void _ndPreflight(Long id, List changes) {
     boolean hasRequired = expressions.get('0') instanceof List && !expressions.get('0').isEmpty()
     boolean appendedActions = false
     Map locals = id == null ? [:] : null
-    Map inventory = null
+    boolean deletes = changes.any { it.part == 'delete' && it.value?.part == 'condition' }
+    Map condTrigs = null
+    boolean requiredOn = false
+    Set freed = [] as Set
+    Closure references = { unused ->
+        List names = requiredOn && expressions.get('0') instanceof List ? expressions.get('0')*.toString() : []
+        projectedOrder.each { actionId ->
+            def action = projectedActions.get(actionId)
+            def tokens = action instanceof Map ? (action.containsKey('tokens') ? action.tokens : expressions.get(action.rule?.toString())) : null
+            if (action instanceof Map && action.cond != null) names << action.cond.toString()
+            if (tokens instanceof List) names.addAll(tokens*.toString())
+        }
+        names + condTrigs.values().findAll { it.ticked && it.cond != null }*.cond
+    }
     changes.eachWithIndex { change, index ->
         try {
             Map value = change.value
+            if (deletes && condTrigs == null) {
+                condTrigs = [:]
+                Map inventory = id == null ? [:] : _nmSettingsInventory(id)
+                triggers.keySet().each { trigger -> condTrigs.put(trigger.toString(), [ticked: inventory.get('isCondTrig.' + trigger)?.value?.toString() == 'true', cond: inventory.get('condTrig.' + trigger)?.value?.toString()]) }
+                requiredOn = id != null && _nrHandle(id).getSetting('useST') == true
+            }
+            List was = deletes ? references(null) : []
             if (change.part in ['condition', 'trigger'] && value.containsKey('id')) _ndKnownRow(rows.get(change.part), value.id.toString(), 'Native row does not exist')
             if (change.part == 'action' && value.containsKey('id') && _ndKnownRow(rows.action, value.id.toString(), 'Native action does not exist')) {
                 def prior = projectedActions.get(value.id.toString())
@@ -25619,6 +26041,13 @@ private void _ndPreflight(Long id, List changes) {
             List named = change.part in ['expression', 'required'] ? value.tokens :
                 (change.part == 'action' ? (value.expression instanceof List ? value.expression : []) + (value.containsKey('condition') ? [value.condition] : []) : [])
             named.findAll { it != null && it.toString().isInteger() }.each { token -> _ndKnownRow(rows.condition, token.toString(), 'Expression references an unknown condition') }
+            def gone = named.find { it?.toString() in emptied }
+            if (gone != null) throw new IllegalArgumentException("${change.part == 'action' ? 'Action' : 'Expression'} names condition ${gone}, whose device is gone, so Rule Machine would mark it broken; name another condition, or give condition ${gone} a device first (earlier in the same batch works)".toString())
+            def kept = change.part == 'action' && value.containsKey('id') ? projectedActions.get(value.id.toString()) : null
+            if (kept instanceof Map && !value.containsKey('condition') && kept.cond?.toString() in emptied) {
+                throw new IllegalArgumentException("Action ${value.id} stays gated on condition ${kept.cond}, whose device is gone, so Rule Machine would mark it broken; move it to another condition in this change, or give condition ${kept.cond} a device first (earlier in the same batch works)".toString())
+            }
+            if (change.part == 'condition' && value.containsKey('id') && value.get('fields')?.any { it instanceof Map && it.name == 'rDev_#' && it.type?.toString()?.startsWith('capability') && it.value }) emptied.remove(value.id.toString())
             if (change.part == 'variable') {
                 if (locals == null) {
                     def fresh = _nrHandle(id).getAllLocalVars()
@@ -25636,7 +26065,7 @@ private void _ndPreflight(Long id, List changes) {
                     } else locals.remove(value.name)
                 }
             }
-            if (change.part in ['condition', 'trigger'] && !value.containsKey('id')) _ndPredictAppend(rows, counters, change.part)
+            String appended = change.part in ['condition', 'trigger'] && !value.containsKey('id') ? _ndPredictAppend(rows, counters, change.part) : null
             if (change.part in ['action', 'terminator']) {
                 boolean newRow = !value.containsKey('id')
                 String actionId = newRow ? _ndPredictAppend(rows, counters, 'action') : value.id.toString()
@@ -25663,31 +26092,35 @@ private void _ndPreflight(Long id, List changes) {
                 projectedActions.remove(target)
                 actionOrder = actionOrder.findAll { it != target }
             }
-            if (change.part == 'required' && !hasRequired) { counters.put('condition', _ndCounter(counters.get('condition'), !(rows.condition.ids.isEmpty() && rows.trigger.ids.isEmpty())) + 1); hasRequired = true }
             if (change.part in ['expression', 'required']) {
                 String evalId = change.part == 'required' ? '0' : value.id.toString()
                 expressions.put(evalId, value.tokens)
+                if (change.part == 'required') requiredOn = true
                 projectedActions.each { key, action ->
                     if (action instanceof Map && action.containsKey('tokens') && action.rule?.toString() == evalId) projectedActions.put(key, action.findAll { it.key != 'tokens' })
                 }
-                if (change.part == 'required') projectedPredicate = value.tokens.findAll { it?.toString()?.isInteger() }.collect { it.toString() }
             }
+            if (change.part == 'trigger' && deletes) {
+                String trigger = value.containsKey('id') ? value.id.toString() : appended
+                Map binding = condTrigs.get(trigger) ?: [ticked: false, cond: null]
+                value.get('fields').each { field ->
+                    String name = field?.name?.toString()
+                    if (name?.startsWith('isCondTrig')) binding.ticked = field.value?.toString() == 'true'
+                    if (name?.startsWith('condTrig')) binding.cond = field.value?.toString()
+                }
+                condTrigs.put(trigger, binding)
+            }
+            if (change.part == 'delete' && value.part == 'trigger' && deletes) condTrigs.remove(value.id.toString())
+            if (change.part == 'required' && !hasRequired) { counters.put('condition', _ndCounter(counters.get('condition'), !(rows.condition.ids.isEmpty() && rows.trigger.ids.isEmpty())) + 1); hasRequired = true }
             if (change.part == 'delete' && value.part == 'condition') {
                 String target = value.id.toString()
                 _ndKnownRow(rows.condition, target, 'Native row does not exist')
-                List live = [expressions.get('0')] + projectedActions.values().findAll { it instanceof Map }.collect { action ->
-                    action.tokens instanceof List ? action.tokens : (action.rule != null ? expressions.get(action.rule.toString()) : null)
-                }
-                boolean referenced = live.any { tokens -> tokens instanceof List && tokens.any { it?.toString() == target } }
-                referenced = referenced || projectedPredicate.any { it == target }
-                referenced = referenced || projectedActions.values().any { it instanceof Map && it.cond?.toString() == target }
-                if (referenced) throw new IllegalArgumentException('Referenced native conditions must be detached before deletion')
-                if (id != null) {
-                    if (inventory == null) inventory = _nmSettingsInventory(id)
-                    if (inventory.any { name, setting -> name.startsWith('condTrig.') && setting.value?.toString() == target }) throw new IllegalArgumentException('Referenced trigger conditions must be detached before deletion')
-                }
+                if (target in condTrigs.values().findAll { it.ticked }*.cond) throw new IllegalArgumentException('Referenced trigger conditions must be detached before deletion')
+                boolean held = target in references(null) || (inUse != null && target in inUse && !(target in freed))
+                if (held) throw new IllegalArgumentException('Referenced native conditions must be detached before deletion')
                 _ndDropRow(rows.condition, target, 'Native row does not exist')
             }
+            if (deletes) freed.addAll(was - references(null))
             if (change.part == 'delete' && value.part == 'trigger') _ndDropRow(rows.trigger, value.id.toString(), 'Native row does not exist')
         } catch (IllegalArgumentException failure) {
             throw new IllegalArgumentException("changes[${index}]: ${failure.message}".toString())
@@ -25696,9 +26129,17 @@ private void _ndPreflight(Long id, List changes) {
     List blockIssues = _ndBlockIssues(projectedOrder, projectedActions)
     if (blockIssues) throw new IllegalArgumentException(blockIssues.join('; '))
 }
-private Map _ndApply(Long id, List changes, boolean created) {
+private Map _ndMarkedNow(Long id) {
+    Map state = _nrState(id)
+    List settings = _nmSettingsInventory(id).collect { name, row -> [name: name, type: row.type?.toString(), value: row.value, deviceIds: row.deviceList instanceof Map ? row.deviceList.keySet().toList() : []] }
+    _rmMarkedRows(_nrHandle(id), state, settings)
+}
+private Map _ndApply(Long id, List changes, boolean created, Map before = null) {
+    Map writeLock = _ndWriteLock(before, changes, created)
+    Map applied = { wrapped ->
     def outcomes = []
     boolean started = created
+    int stage = 0
     try {
         def beforeHealth = _ndRuleHealth(id)
         if (!(beforeHealth instanceof Map) || !(beforeHealth.broken instanceof Boolean)) throw new IllegalStateException('Native rule health is unavailable before changes')
@@ -25713,55 +26154,96 @@ private Map _ndApply(Long id, List changes, boolean created) {
         }
         for (change in changes) {
             def value = change.value
-            started = true
             Map outcome
-            switch (change.part) {
-                case 'condition': outcome = _nmUpsertCondition(id, false, value); break
-                case 'trigger': outcome = _nmUpsertCondition(id, true, value); break
-                case 'action': outcome = _nmUpsertAction(id, value); break
-                case 'expression': outcome = _nmSetExpression(id, value.id, value.tokens); break
-                case 'delete': outcome = _nmDeleteRow(id, value.part, value.id); break
-                case 'order': outcome = _nmOrderActions(id, value.ids); break
-                case 'required': outcome = _nmSetRequired(id, value.tokens); break
-                case 'variable': outcome = _nmLocal(id, value.operation, value.name, value.value, value.type); break
-                case 'terminator': outcome = _nmAddTerminator(id, value.subtype); break
-            }
+            boolean wrote = started
+            started = true
+            try {
+                switch (change.part) {
+                    case 'condition': outcome = _nmUpsertCondition(id, false, value); break
+                    case 'trigger': outcome = _nmUpsertCondition(id, true, value); break
+                    case 'action': outcome = _nmUpsertAction(id, value); break
+                    case 'expression': outcome = _nmSetExpression(id, value.id, value.tokens); break
+                    case 'delete': outcome = _nmDeleteRow(id, value.part, value.id); break
+                    case 'order': outcome = _nmOrderActions(id, value.ids); break
+                    case 'required': outcome = _nmSetRequired(id, value.tokens); break
+                    case 'variable': outcome = _nmLocal(id, value.operation, value.name, value.value, value.type); break
+                    case 'terminator': outcome = _nmAddTerminator(id, value.subtype); break
+                }
+            } catch (IllegalArgumentException refused) { started = wrote; throw refused }
+            if (outcome?.success == true && change.part == 'condition' && value.containsKey('id') && value.id.toString() in (before?.emptied ?: [])*.toString()
+                    && value.id.toString() in (_ndMarkedNow(id).emptied ?: [])*.toString())
+                outcome = outcome + [success: false, partial: true, error: "Condition ${value.id} still has no device after the change, so the repair did not take".toString()]
             outcomes << [part: change.part, result: outcome]
             if (outcome?.success != true) {
                 boolean landed = created || outcomes.size() > 1 || outcome?.partial == true
-                return [success: false, partial: landed, rule_id: id, created: created, results: outcomes, remaining: changes.drop(outcomes.size()),
+                return [success: false, partial: landed, ruleId: id, created: created, results: outcomes, remaining: changes.drop(outcomes.size()),
                     error: outcome?.error?.toString() ?: "Native ${change.part} change did not verify".toString(), note: _ndFailureNote(landed, created)]
             }
         }
+        stage = 1
         ['selectTriggers', pages.actions, pages.primary].unique().each { page -> _ndRender(id, page) }
         def health = _ndRuleHealth(id)
         Map renderedState = _nrState(id) + (health instanceof Map ? health : [:])
         def structuralIssues = _ndStructuralIssues(renderedState, _nrHandle(id).getSetting('useST') == true)
         structuralIssues.addAll(_nmValidateStructure(id, renderedState).structuralIssues ?: [])
-        Map renderedActions = renderedState.actions instanceof Map ? renderedState.actions : [:]
-        (renderedState.actionList instanceof List ? renderedState.actionList : []).collect { it.toString() }.each { actionId ->
-            def row = _nmEntry(renderedActions, actionId)
-            if (row instanceof Map && row.cond && !_nmActionLabel(id, actionId)) structuralIssues << "Native action ${actionId} is broken: its condition renders nothing".toString()
+        Map marks = before ?: (created ? [rows: [], marks: [:]] : null)
+        List added = []
+        if (marks != null) {
+            Map after = _ndMarkedNow(id)
+            added = after.rows.findAll { row -> row.id != null && !marks.rows.any { it.kind == row.kind && it.id == row.id } }.collect { "${it.kind} ${it.id}".toString() }
+            List grown = []
+            after.marks.each { kind, count -> if (count > (marks.marks.get(kind) ?: 0)) { grown << kind; added << "${kind} (${count} marked, ${marks.marks.get(kind) ?: 0} before)".toString() } }
+            List was = marks.rows.findAll { it.id == null }.collect { "${it.kind} ('${it.text}')".toString() }
+            List lost = marks.rows.findAll { row -> row.id != null && !after.rows.any { it.kind == row.kind && it.id == row.id } }*.kind
+            after.rows.findAll { it.id == null && !(it.kind in grown) }.each { row -> String key = "${row.kind} ('${row.text}')".toString(); if (!was.remove(key) && !lost.remove(row.kind)) added << key }
         }
+        if (added) structuralIssues << "The write adds rows Rule Machine marks broken: ${added.join('; ')}".toString()
         if (structuralIssues) throw new IllegalStateException(structuralIssues.join('; '))
-        if (!(health instanceof Map) || health.broken != false) return [success: false, partial: true, rule_id: id, created: created, results: outcomes, broken: health instanceof Map ? health.broken : null, error: 'Native rule health is broken or unverified', note: _ndFailureNote(true, created)]
-        def done = hubInternalPostFormRaw('/installedapp/update/json', 'id=' + id.toString() + '&_action_update=Done&_cancellable=true')
-        def doneStatus = done instanceof Map ? done.get('status') : null
-        if (doneStatus != null && doneStatus.toString().isInteger() && doneStatus.toInteger() >= 400) throw new IllegalStateException('Native Done was rejected')
-        def doneBody = done instanceof Map ? done.get('data') : null
-        if (doneBody instanceof Map || (doneBody != null && doneBody.toString().trim())) _nfJson(doneBody)
-        def finalHealth = _ndRuleHealth(id)
-        if (!(finalHealth instanceof Map) || finalHealth.broken != false) throw new IllegalStateException('Native rule health failed after Done')
-        boolean stopped = _ndNativeFlag(finalHealth, 'stopped') == true
-        boolean paused = _ndNativeFlag(finalHealth, 'paused') == true
-        if (!created) {
-            if (wasStopped != stopped) _nrHandle(id).appButtonHandler('stopRule')
-            if (wasPaused != paused) _nrHandle(id).appButtonHandler('pausRule')
+        def flag = _nrHandle(id).broken()
+        boolean healthy = health instanceof Map && flag == false
+        String unhealthy = flag == true ? "The change was written, but Rule Machine's own broken() check now calls rule ${id} broken, so Done was not pressed".toString() : 'Native rule health is broken or unverified'
+        if (!healthy) return [success: false, partial: true, ruleId: id, created: created, results: outcomes, broken: flag, error: unhealthy, note: _ndFailureNote(true, created, 1)]
+        stage = 2
+        String failed = null
+        try {
+            def done = hubInternalPostFormRaw('/installedapp/update/json', 'id=' + id.toString() + '&_action_update=Done&_cancellable=true')
+            def doneStatus = done instanceof Map ? done.get('status') : null
+            failed = doneStatus != null && doneStatus.toString().isInteger() && doneStatus.toInteger() >= 400 ? 'Native Done was rejected' : null
+            def doneBody = done instanceof Map ? done.get('data') : null
+            if (failed == null && (doneBody instanceof Map || (doneBody != null && doneBody.toString().trim()))) _nfJson(doneBody)
+        } catch (Exception doneError) { failed = 'Native Done failed: ' + (doneError.message ?: doneError.toString()) }
+        boolean doneFailed = failed != null
+        def finalHealth = null
+        boolean readable = false
+        boolean pressed = false
+        String unread = null
+        try {
             finalHealth = _ndRuleHealth(id)
-            stopped = finalHealth instanceof Map && _ndNativeFlag(finalHealth, 'stopped') == true
-            paused = finalHealth instanceof Map && _ndNativeFlag(finalHealth, 'paused') == true
-            if (!(finalHealth instanceof Map) || finalHealth.broken != false || wasStopped != stopped || wasPaused != paused) throw new IllegalStateException('Native stopped or paused state was not preserved')
+            readable = finalHealth instanceof Map && finalHealth.broken instanceof Boolean
+            if (!created && readable) {
+                Boolean nowStopped = _ndNativeFlag(finalHealth, 'stopped')
+                Boolean nowPaused = _ndNativeFlag(finalHealth, 'paused')
+                if (nowStopped != null && nowStopped != wasStopped) { pressed = true; _nrHandle(id).appButtonHandler('stopRule') }
+                if (nowPaused != null && nowPaused != wasPaused) { pressed = true; _nrHandle(id).appButtonHandler('pausRule') }
+                finalHealth = _ndRuleHealth(id)
+                readable = finalHealth instanceof Map && finalHealth.broken instanceof Boolean
+            }
+        } catch (Exception restoreError) {
+            mcpLogError('rm-native', "Reading or restoring rule ${id}'s stopped and paused state after Done failed: ${restoreError.message}".toString(), restoreError)
+            readable = false
+            unread = " (${restoreError.message ?: restoreError.toString()}${pressed ? '; a stop or pause button press was already sent' : ''})".toString()
         }
+        Boolean finalStopped = readable ? _ndNativeFlag(finalHealth, 'stopped') : null
+        Boolean finalPaused = readable ? _ndNativeFlag(finalHealth, 'paused') : null
+        boolean stopped = finalStopped == true
+        boolean paused = finalPaused == true
+        boolean lifecycleKept = finalStopped != null && finalPaused != null && wasStopped == stopped && wasPaused == paused
+        if (!created && (doneFailed || unread != null)) failed = (failed ?: 'Native Done was sent') + (lifecycleKept ? "; the rule's stopped and paused state was verified unchanged" : "; the rule's stopped and paused state could not be verified unchanged: check it with hub_get_rule" + (unread ?: ''))
+        else if (unread != null) failed = (failed ?: 'Native rule health failed after Done') + unread
+        if (failed == null && !(readable && _nrHandle(id).broken() == false)) failed = 'Native rule health failed after Done'
+        if (failed == null && (finalStopped == null || finalPaused == null)) failed = 'Native stopped or paused state could not be read after Done'
+        if (failed == null && !created && !lifecycleKept) failed = 'Native stopped or paused state was not preserved'
+        if (failed != null) throw new IllegalStateException(failed)
         def status = _ndJson(hubInternalGet("/installedapp/statusJson/${id}"))
         if (!(status instanceof Map) || !status.containsKey('eventSubscriptions') || !status.containsKey('scheduledJobs')) throw new IllegalStateException('Native activation status is unavailable')
         def subscriptions = status.get('eventSubscriptions')
@@ -25782,20 +26264,46 @@ private Map _ndApply(Long id, List changes, boolean created) {
             persistedState.stPrimed == false
         if (actualTriggers && !stopped && !paused && !suppressed && subscriptions.empty && jobs.empty) throw new IllegalStateException('Native triggers have no active subscriptions or scheduled jobs')
         if (created && getAppByAppId(id)?.installed != true) throw new IllegalStateException('Native rule is not installed after Done')
-        [success: true, rule_id: id, created: created, results: outcomes, broken: false, stopped: stopped, paused: paused, eventSubscriptions: subscriptions, scheduledJobs: jobs, verification: 'Native persistence, compilation and activation checks passed; verify intended device behavior independently.', document: toolGetRuleDocument([rule_id: id, sections: ['actions', 'conditions', 'triggers', 'expressions', 'variables']])] +
-            (suppressed ? [subscriptionSettle: 'SUPPRESSED: Required Expression is false'] : [:])
+        Map lists = _appStatusLists(subscriptions, jobs)
+        Map written = [success: true, ruleId: id, created: created, results: outcomes, broken: false, stopped: stopped, paused: paused, eventSubscriptions: lists.eventSubscriptions, scheduledJobs: lists.scheduledJobs, verification: 'Native persistence, compilation and activation checks passed; verify intended device behavior independently.']
+        if (suppressed) written.subscriptionSettle = 'SUPPRESSED: Required Expression is false'
+        int budget = _responseSizeLimitBytes() - 3072
+        if (_ndEnvelopeBytes(written) > budget) {
+            written.remove('eventSubscriptions')
+            written.remove('scheduledJobs')
+            written.eventSubscriptionCount = subscriptions.size()
+            written.scheduledJobCount = jobs.size()
+            written.results = outcomes.collect { [part: it.part, success: it.result?.success] }
+            written.trimmed = "The receipt is too large to return whole: results keep each change's part and success, and the activation lists are counts. hub_get_app_config(appId: ${id}, includeStatus: true) lists the subscriptions and jobs.".toString()
+        }
+        Map document
+        try { document = toolGetRuleDocument([ruleId: id, sections: ['actions', 'conditions', 'triggers', 'expressions', 'variables']], false, writeLock) }
+        catch (Exception readBack) { document = [success: false, error: readBack.message ?: readBack.toString()] }
+        if (document.success == false) {
+            written.documentReadError = document.error
+            written.note = "The changes were written and verified; only reading the rule back failed. Do not send them again: read the rule with hub_set_rule(operation:'read') or hub_get_rule. See hub_get_tool_guide(section='set_rule_reference')."
+        } else if (document.pagedSection != null || _ndEnvelopeBytes(written + [document: document]) > budget) {
+            written.documentOmitted = true
+            written.note = "The changes were written and verified; the rule's document is too large to return with them. Do not send them again: read it one section at a time with hub_set_rule(operation:'read', args:{sections:['actions'], cursor:'', limit:50}) and follow nextCursor. See hub_get_tool_guide(section='set_rule_reference')."
+        } else written.document = document
+        written
     } catch (Exception failure) {
-        mcpLogError('rm-native', "hub_set_rule ${created ? 'create' : 'update'} failed for rule ${id}: ${failure.message}".toString(), failure)
-        [success: false, partial: started, rule_id: id, created: created, results: outcomes, remaining: changes.drop(outcomes.size()), error: failure.message?.toString(), note: _ndFailureNote(started, created)]
+        Map masked = _nfFailureLogged(id, "hub_set_rule ${created ? 'create' : 'update'} failed for rule ${id}".toString(), failure, writeLock, true, true)
+        [success: false, partial: started, ruleId: id, created: created, results: outcomes, remaining: changes.drop(outcomes.size()), error: masked.error,
+         note: _ndFailureNote(started, created, stage) + (masked.unchecked ? ' ' + masked.unchecked : '')]
     }
+    }.call(null)
+    _ndMaskResults(applied, writeLock)
 }
-private String _ndFailureNote(boolean landed, boolean created) {
-    String written = landed ? "Changes before the failure may have been written; read the rule with hub_set_rule(operation:'read') and resubmit only what is missing." : 'No change was written.'
+private String _ndFailureNote(boolean landed, boolean created, int stage = 0) {
+    String written = stage == 2 ? "Every change was written and Done was sent, but it may or may not have taken, or a check after it failed. Do not send the changes again: read the rule with hub_get_rule before anything else." :
+        stage == 1 ? "Every change was written, but a check after the write failed, so Done was not pressed. Do not send the changes again: read the rule with hub_get_rule, then repair it or restore the backup." :
+        landed ? "Changes before the failure may have been written; read the rule with hub_set_rule(operation:'read') and resubmit only what is missing." : 'No change was written.'
     String recovery = created ? ' The new rule exists; delete it with hub_delete_native_app if it is not wanted.' : " An update's response carries backup.backupKey for hub_restore_backup when pre-edit backups are on."
     (written + recovery + " See hub_get_tool_guide(section='set_rule_reference').").toString()
 }
 Map toolUpdateRuleDocument(Map args) {
-    Long id = _ndId(args.rule_id)
+    Long id = _ndId(args.ruleId)
     List changes = _ndChanges(args.changes)
     requireDestructiveConfirm(args.confirm)
     _requireUnprotectedAppMutation(id, 'edit native rule document')
@@ -25805,17 +26313,85 @@ Map toolUpdateRuleDocument(Map args) {
     try {
         _nrHandle(id)
         if (getAppByAppId(id)?.disabled == true) throw new IllegalArgumentException('Enable the native rule before editing its document')
-        try { _ndPreflight(id, changes) }
-        catch (Exception failure) { return [success: false, partial: false, rule_id: id, error: failure.message?.toString()] }
+        Map marked = [:]
+        Map beforeHealth = _rmCheckRuleHealth(id as Integer, marked)
+        if (beforeHealth.broken == true) {
+            String rows = beforeHealth.brokenRows ? ': ' + beforeHealth.brokenRows.collect { "${it.kind} ${it.id}" + (it.text ? " ('${it.text}')" : '') }.unique().join('; ') : ''
+            return [success: false, partial: false, ruleId: id, broken: true, brokenRows: beforeHealth.brokenRows, checkErrors: beforeHealth.checkErrors,
+                error: "Rule ${id} is already broken${rows}; no change was written.".toString(),
+                note: "Repair the broken rows first: open the rule with hub_set_rule(operation:'form') or in the Hubitat UI and replace or remove what refers to the missing device or variable, then retry. hub_get_rule lists the broken rows; see hub_get_tool_guide(section='set_rule_reference').".toString()]
+        }
+        boolean unread = beforeHealth.broken == null || beforeHealth.disabledActions == null || beforeHealth.brokenRows == null || !marked.containsKey('rows')
+        if (unread) {
+            String why = beforeHealth.broken == null ? "broken flag could not be read before the write, so whether it is already broken is unknown" :
+                beforeHealth.disabledActions == null ? "compiled state could not be read before the write, so it is not known to be intact" :
+                "marked rows could not be read before the write, so a newly marked row would go unnoticed"
+            return [success: false, partial: false, ruleId: id, broken: beforeHealth.broken, checkErrors: beforeHealth.checkErrors,
+                error: "Rule ${id}'s ${why}; no change was written.".toString(),
+                note: "checkErrors says why. Check that the hub answers with hub_get_info, then read the rule with hub_get_rule: send the update once its health reads broken:false and lists disabledActions and brokenRows. If it stays unreadable, check the rule in the Hubitat UI or with hub_set_rule(operation:'form') before editing it. See hub_get_tool_guide(section='set_rule_reference')."]
+        }
+        try { _ndPreflight(id, changes, marked) }
+        catch (Exception failure) { return [success: false, partial: false, ruleId: id, error: failure.message?.toString()] }
         Map backup
         try { backup = _ndEditBackup(id, 'pre-document-update') }
-        catch (Exception failure) { return [success: false, partial: false, rule_id: id, error: "Pre-edit backup failed; no document changes were applied: ${failure.message}".toString()] }
+        catch (Exception failure) { return [success: false, partial: false, ruleId: id, error: "Pre-edit backup failed; no document changes were applied: ${failure.message}".toString()] }
         attempted = true
-        _ndApply(id, changes, false) + [backup: backup]
+        Map written = _ndApply(id, changes, false, marked) + [backup: backup]
+        if (marked.rows) written.brokenRowsBefore = marked.rows
+        written
     } finally {
-        if (attempted) NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.app_id?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
+        if (attempted) NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.appId?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
         NATIVE_FORM_BUSY.remove(appKey)
     }
+}
+private void _ndMaskRows(Map document, Map lock) {
+    Closure body = { wrapped ->
+        List keys = ['actions', 'conditions', 'triggers', 'expressions'].findAll { document.get(it) != null }
+        if (!keys || !_redactsCredentials()) return
+        String marker = _appConfigRedactedMarker()
+        Closure digits
+        digits = { node -> node instanceof Map ? node.collectEntries { k, v -> [(k): digits.call(v)] } : node instanceof List ? node.collect { digits.call(it) } :
+            node instanceof CharSequence ? node.toString().replaceAll(/(?<![\w.])\d{4,}(?![\w.])/, marker) : node }
+        keys.each { key ->
+            try { document.put(key, lock == null && key == 'actions' ? digits.call(_ruleSecretsMasked(document.get(key), [names: [], codes: []])) : _ruleSecretsMasked(document.get(key), lock ?: [names: [], codes: []])) }
+            catch (Exception failure) {
+                document.put(key, null)
+                document.put("${key}Error".toString(), "The ${key} could not be masked (${failure.class.name}), so they are left out; read them again.".toString())
+            }
+        }
+        if (lock == null && 'actions' in keys) document.lockCodesNote = "The rule's settings went unread, so a lock code could not be told apart: every standalone number of four or more digits in the actions reads ${marker}.".toString()
+    }
+    body.call(null)
+}
+Map _ndWriteLock(Map before, List changes, boolean created) {
+    return { wrapped ->
+        Map base = before?.lock instanceof Map ? before.lock : (created ? [names: [], codes: []] : null)
+        if (base == null) return null
+        List sent = (changes ?: []).findAll { it instanceof Map && it.part == 'action' && it.value instanceof Map && it.value.get('fields') instanceof List }
+            .collectMany { change -> change.value.get('fields').findAll { row -> row instanceof Map && row.name ==~ /cpVal\d+\.#/ && row.value?.toString() ==~ /\d{4,}/ }*.value*.toString() }
+        [names: base.names ?: [], codes: ((base.codes ?: []) + sent).unique()]
+    }.call(null)
+}
+private Map _ndMaskResults(Map result, Map lock) {
+    return { wrapped ->
+        if (!(result?.results instanceof List) || !result.results) return result
+        String why = null
+        try {
+            result.results.each { row ->
+                def variable = row instanceof Map && row.result instanceof Map ? row.result.variable : null
+                if (variable instanceof Map && variable.name instanceof CharSequence) row.result.variable = variable + _rmPublicLocalVariable(variable.name.toString(), variable)
+            }
+            if (_redactsCredentials()) {
+                if (lock == null) why = "the rule's lock-code parameters were not read"
+                else result.results = _ruleSecretsMasked(result.results, lock)
+            }
+        } catch (Exception failure) { why = "masking them failed (${failure.message ?: failure.toString()})".toString() }
+        if (why == null) return result
+        mcpLog('warn', 'rm-native', "hub_set_rule: rule ${result.ruleId}'s per-change results were cut to part and success: ${why}".toString())
+        result.results = result.results.collect { row -> [part: row instanceof Map ? row.part : null, success: row instanceof Map && row.result instanceof Map ? row.result.success : null] }
+        result.resultsNote = "Each change's result keeps only its part and success, because ${why}; read the rule with hub_get_rule for its rows.".toString()
+        result
+    }.call(null)
 }
 private Map _ndEditBackup(Long id, String reason) {
     if (_effectiveBackupSetting('backupBeforeRuleEdits') == 'false') return [skipped: true, reason: 'Automatic pre-edit backups are disabled']
@@ -25824,7 +26400,7 @@ private Map _ndEditBackup(Long id, String reason) {
     backup
 }
 Map toolCreateRuleDocument(Map args) {
-    Long parentId = _ndId(args.parent_id)
+    Long parentId = _ndId(args.parentId)
     def requestedName = args.get('name')
     if (!(requestedName instanceof String) || !requestedName.trim() || requestedName.size() > 200) throw new IllegalArgumentException('A rule name is required (maximum 200 characters)')
     String name = requestedName.trim()
@@ -25832,7 +26408,7 @@ Map toolCreateRuleDocument(Map args) {
     requireDestructiveConfirm(args.confirm)
     _requireUnprotectedAppMutation(parentId, 'create native rule child')
     def parent = getAppByAppId(parentId)
-    if (parent?.appType?.namespace != 'hubitat' || parent?.appType?.name != 'Rule Machine') throw new IllegalArgumentException('parent_id must identify native Rule Machine')
+    if (parent?.appType?.namespace != 'hubitat' || parent?.appType?.name != 'Rule Machine') throw new IllegalArgumentException('parentId must identify native Rule Machine: hub_list_apps(scope:"instances") lists its app id')
     try { _ndPreflight(null, changes) }
     catch (IllegalArgumentException failure) { return [success: false, partial: false, error: failure.message?.toString()] }
     Long id = null
@@ -25849,8 +26425,9 @@ Map toolCreateRuleDocument(Map args) {
         _nrHandle(id).updateLabel(name)
         _ndApply(id, changes, true)
     } catch (Exception failure) {
-        mcpLogError('rm-native', "hub_set_rule create failed for rule ${id} under parent ${parentId}: ${failure.message}".toString(), failure)
-        [success: false, partial: true, rule_id: verifiedChild ? id : null, created: verifiedChild, error: failure.message?.toString(), note: verifiedChild ? _ndFailureNote(true, true) : 'No rule was created.']
+        Map masked = _nfFailureLogged(verifiedChild ? id : null, "hub_set_rule create failed for rule ${id} under parent ${parentId}".toString(), failure, null, true, true)
+        [success: false, partial: true, ruleId: verifiedChild ? id : null, created: verifiedChild, error: masked.error,
+         note: (verifiedChild ? _ndFailureNote(true, true) : 'No rule was created.') + (masked.unchecked ? ' ' + masked.unchecked : '')]
     }
 }
 boolean _isRuleReadCall(String toolName, args) {
@@ -25869,15 +26446,15 @@ private Map _ndOperationSchema(String operation) {
         properties.cursor = [type: 'string']
         properties.limit = [type: 'integer', minimum: 1, maximum: 100]
     } else if (operation == 'create') {
-        properties = [parent_id: [type: 'integer', minimum: 1], name: [type: 'string', minLength: 1, maxLength: 200], changes: changes]
-        required = ['parent_id', 'name', 'changes']
+        properties = [parentId: [type: 'integer', minimum: 1, description: 'The installed Rule Machine app id (the parent of every rule): hub_list_apps(scope:"instances") lists it as "Rule Machine".'], name: [type: 'string', minLength: 1, maxLength: 200], changes: changes]
+        required = ['parentId', 'name', 'changes']
     } else if (operation == 'update') {
         properties.changes = changes
         required = ['changes']
     } else if (operation == 'form') {
         properties = [steps: [type: 'array', minItems: 1, maxItems: 16, items: [type: 'object', additionalProperties: false,
-            properties: [kind: [type: 'string', enum: ['open', 'submit']], page: [type: 'string'], from: [type: 'string'], expect_page: [type: 'string'], fields: [type: 'object'], activate: [type: 'string']], required: ['kind']]],
-            options_for: [type: 'array', maxItems: 32, items: [type: 'string']]]
+            properties: [kind: [type: 'string', enum: ['open', 'submit']], page: [type: 'string'], from: [type: 'string'], expectPage: [type: 'string'], fields: [type: 'object'], activate: [type: 'string']], required: ['kind']]],
+            optionsFor: [type: 'array', maxItems: 32, items: [type: 'string']]]
         required = ['steps']
     } else throw new IllegalArgumentException('Unknown rule operation; use read, create, update or form')
     [type: 'object', additionalProperties: false, properties: properties, required: required]
@@ -25886,21 +26463,26 @@ private void _ndValidateSchema(Object value, Map schema, String path, boolean co
     boolean valid = schema.type == 'object' ? value instanceof Map : schema.type == 'array' ? value instanceof List :
         schema.type == 'string' ? value instanceof String : schema.type == 'boolean' ? value instanceof Boolean :
         schema.type == 'integer' ? value instanceof Number && value.toString().isLong() : true
-    if (!valid || (schema.enum != null && !(value in schema.enum))) throw new IllegalArgumentException("Invalid ${path}")
+    if (!valid) throw new IllegalArgumentException("Invalid ${path}")
+    if (schema.enum != null && !(value in schema.enum)) throw new IllegalArgumentException("Invalid ${path}: ${groovy.json.JsonOutput.toJson(value)} is not one of ${schema.enum.join(', ')}".toString())
     if (schema.type == 'object') {
-        if (schema.additionalProperties == false && value.keySet().any { !schema.properties.containsKey(it) }) throw new IllegalArgumentException("Unknown ${path} property")
-        if (complete && schema.required?.any { !value.containsKey(it) }) throw new IllegalArgumentException("Missing required ${path} property")
+        def unknown = schema.additionalProperties == false ? value.keySet().find { !schema.properties.containsKey(it) } : null
+        if (unknown != null) throw new IllegalArgumentException("Unknown ${path} property: ${unknown}. Valid: ${schema.properties.keySet().join(', ')}.".toString())
+        def missing = complete ? schema.required?.find { !value.containsKey(it) } : null
+        if (missing != null) throw new IllegalArgumentException("Missing required ${path}.${missing} property".toString())
         value.each { key, item -> if (schema.properties?.containsKey(key)) _ndValidateSchema(item, schema.properties.get(key), "${path}.${key}".toString(), complete) }
     } else if (schema.type == 'array') {
         if ((schema.minItems != null && value.size() < schema.minItems) || (schema.maxItems != null && value.size() > schema.maxItems)) throw new IllegalArgumentException("Invalid ${path} length")
-        value.each { item -> _ndValidateSchema(item, schema.items, path, complete) }
+        value.eachWithIndex { item, i -> _ndValidateSchema(item, schema.items, "${path}[${i}]".toString(), complete) }
     } else if (schema.type == 'string') {
         if ((schema.minLength != null && value.trim().size() < schema.minLength) || (schema.maxLength != null && value.size() > schema.maxLength)) throw new IllegalArgumentException("Invalid ${path} length")
-    } else if (schema.minimum != null && value < schema.minimum) throw new IllegalArgumentException("Invalid ${path}")
+    } else if (schema.minimum != null) {
+        if (value < schema.minimum) throw new IllegalArgumentException("Invalid ${path}")
+    }
 }
 Map toolSetRule(Map request) {
     if (request.containsKey('confirm') && !(request.confirm instanceof Boolean)) throw new IllegalArgumentException('confirm must be boolean')
-    if (request.containsKey('rule_id')) _ndValidateSchema(request.rule_id, [type: 'integer', minimum: 1], 'rule_id', true)
+    if (request.containsKey('ruleId')) _ndId(request.ruleId)
     if (request.containsKey('args') && !(request.args instanceof Map)) throw new IllegalArgumentException('args must be an object')
     if (!request.containsKey('operation')) {
         if (request.args) throw new IllegalArgumentException('Choose an operation before supplying args')
@@ -25912,27 +26494,28 @@ Map toolSetRule(Map request) {
     Map arguments = request.args ?: [:]
     boolean execute = operation == 'read' || request.confirm == true
     _ndValidateSchema(arguments, schema, 'args', execute)
-    if (operation == 'create' && request.containsKey('rule_id')) throw new IllegalArgumentException('create uses args.parent_id, not rule_id')
+    if (operation == 'create' && request.containsKey('ruleId')) throw new IllegalArgumentException('create uses args.parentId, not ruleId')
     if (!execute) {
         Map properties = [operation: [type: 'string', enum: [operation]], args: schema, confirm: [type: 'boolean'], bestPracticeKey: [type: 'string']]
         List required = ['operation', 'args', 'confirm']
-        if (operation != 'create') { properties.rule_id = [type: 'integer', minimum: 1]; required << 'rule_id' }
-        return [operation: operation, confirm_required: true, inputSchema: [type: 'object', additionalProperties: false, properties: properties, required: required],
+        if (operation != 'create') { properties.ruleId = [type: 'integer', minimum: 1]; required << 'ruleId' }
+        return [operation: operation, confirmRequired: true, inputSchema: [type: 'object', additionalProperties: false, properties: properties, required: required],
             usage: 'Supply these arguments with confirm=true and a recent backup to execute. See set_rule_reference.']
     }
-    if (operation != 'create' && !request.containsKey('rule_id')) throw new IllegalArgumentException('rule_id is required')
-    if (operation == 'read') return toolGetRuleDocument(arguments + [rule_id: request.rule_id])
+    if (operation != 'create' && !request.containsKey('ruleId')) throw new IllegalArgumentException('ruleId is required')
+    if (operation == 'read') return toolGetRuleDocument(arguments + [ruleId: request.ruleId])
     if (operation == 'create') return toolCreateRuleDocument(arguments + [confirm: true])
-    if (operation == 'update') return toolUpdateRuleDocument(arguments + [rule_id: request.rule_id, confirm: true])
-    Long id = _ndId(request.rule_id)
+    if (operation == 'update') return toolUpdateRuleDocument(arguments + [ruleId: request.ruleId, confirm: true])
+    Long id = _ndId(request.ruleId)
     def target = getAppByAppId(id)
-    if (target?.id?.toString() != id.toString() || target?.appType?.namespace != 'hubitat' || !(target?.appType?.name in ['Rule-5.1', 'Button Rule-5.1', 'Rule Machine'])) throw new IllegalArgumentException('rule_id must identify native Rule-5.1, Button Rule-5.1 or Rule Machine')
-    toolCallAppForm(arguments + [app_id: request.rule_id, confirm: true])
+    boolean rmParent = target?.appType?.namespace == 'hubitat' && target?.appType?.name == 'Rule Machine'
+    if (target?.id?.toString() != id.toString() || !rmParent) _nrRequireEditableRule(target, id)
+    toolCallAppForm(arguments + [ruleId: request.ruleId, confirm: true], 'hub_set_rule')
 }
 def _getAllToolDefinitions_partNativeDocuments() {
     return [[
       name: 'hub_set_rule', description: 'Read, create or update native Rule Machine rules, or use their native forms. Omit operation for help; select a write operation without confirm for its schema. Writes require confirm=true and a recent backup; partial changes can remain. Guide: set_rule_reference.',
-      inputSchema: [type: 'object', additionalProperties: false, properties: [operation: [type: 'string', enum: ['read', 'create', 'update', 'form']], rule_id: [type: 'integer', minimum: 1], args: [type: 'object'], confirm: [type: 'boolean'], bestPracticeKey: [type: 'string']]]]]
+      inputSchema: [type: 'object', additionalProperties: false, properties: [operation: [type: 'string', enum: ['read', 'create', 'update', 'form']], ruleId: [type: 'integer', minimum: 1], args: [type: 'object'], confirm: [type: 'boolean'], bestPracticeKey: [type: 'string']]]]]
 }
 def _readOnlyToolNames_partNativeDocuments() { [] }
 def _toolDisplayMeta_partNativeDocuments() {
@@ -25941,49 +26524,51 @@ def _toolDisplayMeta_partNativeDocuments() {
 String _ndGuide() {
     return '''## Set Rule Reference
 
-Call hub_set_rule without operation for help, or choose a write operation without confirm to inspect its schema without changing the rule. Top-level rule_id identifies the target; args cannot override it or confirm. When mandatory guide acknowledgment is enabled, pass its key as top-level bestPracticeKey alongside operation, rule_id, args and confirm.
+Call hub_set_rule without operation for help, or choose a write operation without confirm to inspect its schema without changing the rule. Top-level ruleId identifies the target; args cannot override it or confirm. When mandatory guide acknowledgment is enabled, pass its key as top-level bestPracticeKey alongside operation, ruleId, args and confirm.
 
-Read hub_set_rule(operation:"read",rule_id,args:{sections:[...]}) before editing an existing native rule. Reads use native state and typed settings without rendering its editor. Sections: actions, conditions, triggers, expressions, variables, settings. Action IDs and order are native IDs, preserved for in-place edits; omitted parts and unknown settings remain native-owned.
+Read hub_set_rule(operation:"read",ruleId,args:{sections:[...]}) before editing an existing native rule; hub_get_rule returns the same document from the read-only tools, with the local variables as a localVariables list in place of the variables section. A read does not open the rule's page: it returns health, the same report hub_get_rule returns (broken from the rule's own check, brokenRows for the rows its page marks, paused, stopped, privateBoolean, structuralIssues; see builtin_app_tools_rules). The sections come from native state and typed settings. Sections: actions, conditions, triggers, expressions, variables, settings. variables and settings mask secrets as hub_get_rule does; every row that carries a marker has redacted:true, and its value must never be written back. Action IDs and order are native IDs, preserved for in-place edits; omitted parts and unknown settings remain native-owned.
 
-For large rules, read one section with args:{sections:["settings"],cursor:"",limit:50}. Paging requires exactly one section; limit is 1..100 (default 50). The section keeps its usual map or list shape. Pass the returned top-level nextCursor into args.cursor until nextCursor is null. page returns offset, limit, total and revision, a hash of the complete section; restart if revision changes. Pages may contain fewer than limit rows to fit the response size cap; an individual oversized row is refused explicitly without truncation. Actions retain native order, settings sort by name, and map sections sort by string key. Omit cursor and limit for an unpaged read.
+For large rules, read one section with args:{sections:["settings"],cursor:"",limit:50}. Paging requires exactly one section; limit is 1..100 (default 50). The section keeps its usual map or list shape. Pass the returned top-level nextCursor into args.cursor until nextCursor is null. page returns offset, limit, total and revision, a hash of the complete section; restart if revision changes. Pages may contain fewer than limit rows to fit the response size cap; a row too large to send beside the health alone returns success:false with the health, never truncated. Actions retain native order, settings sort by name, and map sections sort by string key. Omit cursor and limit for an unpaged read; one too large for the response cap returns health and the parts that fit whole, pages the first part that does not (pagedSection, nextCursor) and lists the other parts that do not fit in omittedSections.
 
-Writes require confirm=true and a recent hub backup. Automatic pre-edit recovery is enabled by default: an update captures one recovery point for its whole changes batch, and a rule form captures one before its first render and reuses it through that workflow. Recovery metadata is returned as backup, including after partial failure; capture failure stops the requested edit. Rule Machine parent creation/navigation has no existing child configuration to recover; opening the child starts its own protected workflow. hub_set_rule(operation:"update",rule_id,args:{changes:[...]},confirm:true) applies changes in order. hub_set_rule(operation:"create",args:{parent_id,name,changes:[...]},confirm:true) creates a Rule-5.1 child under native Rule Machine. A failed creation can leave a native child: inspect returned rule_id and parent before retrying. A partial update can leave preceding changes committed; inspect before resubmitting.
+Writes require confirm=true and a recent hub backup. Automatic pre-edit recovery is enabled by default: an update captures one recovery point for its whole changes batch, and a rule form captures one before its first render and reuses it through that workflow. Recovery metadata is returned as backup, including after partial failure; capture failure stops the requested edit. Rule Machine parent creation/navigation has no existing child configuration to recover; opening the child starts its own protected workflow. hub_set_rule(operation:"update",ruleId,args:{changes:[...]},confirm:true) applies changes in order. hub_set_rule(operation:"create",args:{parentId,name,changes:[...]},confirm:true) creates a Rule-5.1 child under native Rule Machine; parentId is the installed Rule Machine app's id, which hub_list_apps(scope:"instances") lists. A failed creation can leave a native child: inspect returned ruleId and parent before retrying. A partial update can leave preceding changes committed; inspect before resubmitting. An update first reads the same health and, before any backup or write, refuses a rule that is already broken (its own broken() check), naming each marked row by kind and native id (trigger 2), or a rule whose broken flag, compiled state or marked rows cannot be read, with checkErrors saying why: repair broken rows with operation:"form" or in the Hubitat UI. A rule whose page marks rows without being broken (a condition whose device was deleted) is updated: brokenRowsBefore lists the rows marked before the write, and the write fails only if it adds a newly marked row, so it can also repair them. An expression or action that names a condition whose device is gone, or an action edit that keeps its simple condition on one (sent without condition), is refused before any backup. An action change whose action comes back marked or with no label is refused and rolled back, even when it was marked before: its results entry reads {part:"action",result:{success:false,rolledBack:true}}. An action left gated on a marked condition turns the rule's own broken() check true, so move the action to another condition, or repair or delete that condition, first. If that rollback does not verify (result.rolledBack:false in that entry, and the update reads partial:true), read the rule and repair it, or restore the pre-edit backup if one was returned. After a check that follows the writes fails, every change is on the rule: do not send them again, read the rule and repair it or restore the backup.
 
 Each change is {part,value}. Supported parts:
 - condition or trigger: {id?,capability,fields:[{name,type,value}]}.
 - action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action.
-- expression: {id,tokens}; required: {tokens}.
+- expression: {id,tokens}, id 1 or more; required: {tokens} sets the Required Expression (expression 0, which an expression change refuses).
 - getWaitEvents actions accept events:[{capability,fields}] (1 through 16 native event rows); an edit preserves the event count. Duration fields remain native typed fields.
 - getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF and Wait for Expression actions require expression tokens.
 - variable: {operation:create|set|delete,name,type?,value?}. Create types: integer,bigdecimal,boolean,string,datetime. DateTime uses native ISO text, e.g. 2026-01-01T12:30:00.000-0500; native date-only/time-only sentinels are accepted.
 - terminator: {subtype:endIf|else|endRep}.
-- delete: {part:action|condition|trigger,id}; referenced conditions must be detached first.
+- delete: {part:action|condition|trigger,id}; a condition still in use (Rule Machine lists it, a ticked Conditional Trigger, the Required Expression, an IF or wait expression or a conditional action uses it) must be detached first. Detaching and deleting can share a batch.
 - order: {ids:[native action IDs]}; a complete exact permutation is required.
 
 Typed fields use exact native names containing # for the allocated ID, for example logmsg.#. Expressions use existing native condition IDs and (, ), NOT, AND, OR, XOR. Omit an id to append; provide an existing native id to edit. Field names and capability/action variants require verified native contracts; not every capability-specific variant is supported. Discover native options through operation:"form" when a document contract is unavailable. Unknown fields cannot be assumed to compile correctly merely because a setting persists. A successful result establishes native model checks, typed readback, native editor diagnostics, expression-reference checks and nonbroken health with activation status; independently verify device behavior and native UI editing for the intended automation.
 
-Example changes: [{part:"action",value:{type:"messageActs",subtype:"getLogMsg",fields:[{name:"logmsg.#",type:"textarea",value:"Document action"}]}}]. Writes render the native trigger/action/main pages, check health, submit native Done, and read subscriptions plus a fresh document. These pages can mutate native state and are never part of document reads.
+Example changes: [{part:"action",value:{type:"messageActs",subtype:"getLogMsg",fields:[{name:"logmsg.#",type:"textarea",value:"Document action"}]}}]. Writes render the native trigger/action/main pages, check health, submit native Done, and read subscriptions plus a fresh document (without health: the write's own checks stand for it); a document too large to send with the result is left out (documentOmitted:true), so read it by section, and a receipt still too large keeps each change's part and success and counts the subscriptions and jobs (trimmed says so). These pages can mutate native state; a document read renders none of them.
+
+A read and a write's per-change results mask secrets as hub_get_rule does (a secret URL parameter, a lock code; no redacted flag on the sections; lockCodesNote and <section>Error as there). When a write's per-change results cannot be masked, each keeps only its part and success and resultsNote says why; the write's verdict and backup stand, so read the rule with hub_get_rule for its rows. A field or variable value that contains a marker from such a read, whole or inside a URL, is refused before anything is written: send the real value, or leave the field or variable out to keep the stored one.
 
 ## Native Rule Forms
 
-hub_set_rule(operation:"form",rule_id,args:{steps:[{kind:"open"}]},confirm:true) operates an enabled Rule-5.1 or Button Rule-5.1 rule, or its Rule Machine parent; hub_set_native_app(operation:"form",app_id,...) runs the same steps on any other classic app. Read action variants, input names and option values from the returned forms instead of guessing them. Even open renders execute app code and can change state or cause side effects. An open's optional page names a registered native page, and from names the page that links to it, so a sub-page opened directly offers its Done back to that parent. Follow returned controls for page parameters and breadcrumbs. A create_child control creates the parent's native child type, returns created_app_id and closes the parent context; open the child separately to configure it. Apps are deleted with hub_delete_native_app.
+hub_set_rule(operation:"form",ruleId,args:{steps:[{kind:"open"}]},confirm:true) operates an enabled Rule-5.1 or Button Rule-5.1 rule, or its Rule Machine parent; hub_set_native_app(operation:"form",appId,...) runs the same steps, with the same keys, on any other classic app. Read action variants, input names and option values from the returned forms instead of guessing them. Even open renders execute app code and can change state or cause side effects. An open's optional page names a registered native page, and from names the page that links to it, so a sub-page opened directly offers its Done back to that parent. Follow returned controls for page parameters and breadcrumbs. A create_child control creates the parent's native child type, returns createdAppId and closes the parent context; open the child separately to configure it. Apps are deleted with hub_delete_native_app.
 
-Submit with {kind:"submit",expect_page:"last returned page",fields:{"native field name":value},activate:"returned control_id"}; without activate it saves the fields and refreshes the page. Control IDs tell apart native buttons that share a name, such as editing and deleting the same variable. With Hide passwords and credentials on (the default), form results mask password-typed fields and fields whose names look like credentials (API keys, tokens, passwords, PINs, lock codes) with the same marker hub_get_app_config uses; with it off they read as stored, except for a per-client token. A page with both a next page and a done page renders its Done as the _action_done control, which the hub answers by saving the page and rendering that same page again. An app without pages also shows the hub's default fields, label (the app's name) and mode[mode] (a list of mode IDs from its options), and a page's own label and mode elements are the same two fields; the hub does not always keep the label posted with mode[mode], so after such a submit the label is checked and posted again on its own when the hub put back an older one (label_restored). Native enum keys, device IDs, booleans and single/multiple cardinality are checked before the request. A file-text input takes the file's text, not a path. Each submit posts the supplied settings and, as the browser does, the shown default of every other input with no stored value; a password's default is never posted, and page code can still change its own settings. args.options_for:["device field name"] expands device choices on the final returned page.
+Submit with {kind:"submit",expectPage:"last returned page",fields:{"native field name":value},activate:"returned controlId"}; without activate it saves the fields and refreshes the page. Control IDs tell apart native buttons that share a name, such as editing and deleting the same variable. Form results mask the page much as hub_get_app_config does. With Hide passwords and credentials on (the default), password-typed fields and fields whose names look like credentials (API keys, tokens, passwords, PINs, lock codes) read the same marker, and so do, in field values, option and device labels, control titles, messages, unsupported entries and a failed step's error, a secret-named URL parameter, a URL's user:password@ password, a lock-code action's parameters, a rule's credential-named local variable values and the stored value of a password or credential-named field on the page wherever else the page prints it; with it off they read as stored, except for a per-client token. Unlike hub_get_app_config, a form does not search the page text for settings that are not on the page or for App Status values other than a rule's locals. Access tokens, an accessToken local's value included, follow Hide access tokens. A field whose value carries a marker has redacted:true. When a rule's local variables cannot be read the form still returns, and localVariablesError says their values are not masked in the page text. A field value that contains a marker, whole or inside a URL, is refused: send the real value, or omit the field to keep the stored one. A page with both a next page and a done page renders its Done as the _action_done control, which the hub answers by saving the page and rendering that same page again. An app without pages also shows the hub's default fields, label (the app's name) and mode[mode] (a list of mode IDs from its options), and a page's own label and mode elements are the same two fields; the hub does not always keep the label posted with mode[mode], so after such a submit the label is checked and posted again on its own when the hub put back an older one (labelRestored). Native enum keys, device IDs, booleans and single/multiple cardinality are checked before the request. A file-text input takes the file's text, not a path. Each submit posts the supplied settings and, as the browser does, the shown default of every other input with no stored value; a password's default is never posted, and page code can still change its own settings. args.optionsFor:["device field name"] expands device choices on the final returned page.
 
 A batch holds 1 through 16 steps, each using the form the step before it returned, so dependent fields require another submit after they appear. A button handler runs before its step's fields are saved, as in the browser: submit the fields it needs in an earlier step. A button without submitOnChange reloads and needs a separate field submission.
 
-The context expires after five minutes or an app reload and keeps no field values, messages or option labels; limits are 24 KiB of descriptors per app, 96 KiB in all, and eight caller workflows. Opening another app replaces only that caller's context; reopen the previous app before submitting it again. expect_page guards the caller's latest context, not edits in a browser, so avoid editing concurrently. After an error, completed operations stay and the last can be uncertain: inspect the app and reopen instead of replaying buttons. Terminal navigation closes the context without following redirects; a local link or script navigation to the same app or its direct child returns navigated_app_id and navigated_page with closed:true, to open separately. No script is evaluated: app JavaScript, custom HTML inputs, external links and other unsupported browser controls are listed in unsupported. Success means the native form operation returned, not that the app's intended runtime behavior was independently verified.'''
+The context expires after five minutes or an app reload and keeps no field values, messages or option labels; limits are 24 KiB of descriptors per app, 96 KiB in all, and eight caller workflows. Opening another app replaces only that caller's context; reopen the previous app before submitting it again. expectPage guards the caller's latest context, not edits in a browser, so avoid editing concurrently. After an error, completed operations stay and the last can be uncertain: inspect the app and reopen instead of replaying buttons. Terminal navigation closes the context without following redirects; a local link or script navigation to the same app or its direct child returns navigatedAppId and navigatedPage with closed:true, to open separately. No script is evaluated: app JavaScript, custom HTML inputs, external links and other unsupported browser controls are listed in unsupported. Success means the native form operation returned, not that the app's intended runtime behavior was independently verified.'''
 }
 @groovy.transform.Field static final Map NATIVE_FORM_CONTEXTS = new java.util.concurrent.ConcurrentHashMap()
 @groovy.transform.Field static final Map NATIVE_FORM_BUSY = new java.util.concurrent.ConcurrentHashMap()
 private String _nfEncode(Object value) { java.net.URLEncoder.encode(value == null ? '' : value.toString(), 'UTF-8') }
 private String _nfBody(Map values) { values.collect { key, value -> "${_nfEncode(key)}=${_nfEncode(value)}" }.join('&') }
 private boolean _nfTrue(Object value) { value == true || value == 'true' }
-private String _nfText(Object value) { _nfEntities(value?.toString()?.replaceAll(/(?s)<\/?[A-Za-z!][^>]*>/, '') ?: '') }
+private String _nfText(Object value) { _nfEntities(stripHtmlTags(value?.toString()) ?: '') }
 private String _nfEntities(String value) {
     value.replace('&quot;', '"').replace('&#39;', "'").replace('&apos;', "'").replace('&lt;', '<').replace('&gt;', '>').replace('&nbsp;', ' ').replace('&amp;', '&')
 }
-private String _nfKey(Long id) { "${app.id}:${id}".toString() }
+private String _nfKey(Long id) { "${app?.id}:${id}".toString() }
 private String _nfCallerKey() { "${app.id}:caller:${callerClient == null ? 'main' : 'client:' + callerClient.id}".toString() }
 private Map _nfJson(Object value) {
     def parsed
@@ -26018,11 +26603,11 @@ private Map _nfAttrs(String html) {
 }
 private Map _nfLocalPath(String path) {
     def match = path =~ /^\/installedapp\/configure\/([1-9][0-9]*)\/([A-Za-z_][A-Za-z0-9_.-]*)\?resetScroll=true$/
-    match.matches() && match.group(1).isLong() ? [app_id: match.group(1).toLong(), page: match.group(2)] : null
+    match.matches() && match.group(1).isLong() ? [appId: match.group(1).toLong(), page: match.group(2)] : null
 }
 private Map _nfLocalNavigation(String html) {
     def match = html =~ /(?s)^\s*<script>\s*\{\s*window\.open\('\/installedapp\/configure\/([1-9][0-9]*)\/([A-Za-z_][A-Za-z0-9_.-]*)\?resetScroll=true',\s*'_self'\)\s*;?\s*\}\s*<\/script>\s*$/
-    match.matches() && match.group(1).isLong() ? [app_id: match.group(1).toLong(), page: match.group(2)] : null
+    match.matches() && match.group(1).isLong() ? [appId: match.group(1).toLong(), page: match.group(2)] : null
 }
 private void _nfNavigationTargets(Object node, List targets) {
     if (node instanceof List) { node.each { _nfNavigationTargets(it, targets) }; return }
@@ -26045,12 +26630,12 @@ private Map _nfNavigation(Long sourceId, Map model) {
     _nfVerifyNavigation(sourceId, targets[0])
 }
 private Map _nfVerifyNavigation(Long sourceId, Map target) {
-    def nativeApp = getAppByAppId(target.app_id as Long)
-    if (nativeApp?.id?.toString() != target.app_id.toString() || nativeApp.disabled == true ||
-        (target.app_id != sourceId && nativeApp.parentAppId?.toString() != sourceId.toString())) {
+    def nativeApp = getAppByAppId(target.appId as Long)
+    if (nativeApp?.id?.toString() != target.appId.toString() || nativeApp.disabled == true ||
+        (target.appId != sourceId && nativeApp.parentAppId?.toString() != sourceId.toString())) {
         throw new IllegalStateException('Native navigation target must be the enabled app or its direct child')
     }
-    _requireUnprotectedAppMutation(target.app_id, 'open native form navigation')
+    _requireUnprotectedAppMutation(target.appId, 'open native form navigation')
     target
 }
 private void _nfHtml(String html, Map controls, List unsupported) {
@@ -26077,7 +26662,7 @@ private void _nfHtml(String html, Map controls, List unsupported) {
             }
             if (known && paired) {
                 Map control = [name: button.name, kind: 'button', title: attrs['aria-label'] ?: attrs.title ?: _nfText(click.group(3)), disabled: attrs.containsKey('disabled') || (click.group(2) =~ /(?i)(?:^|\s)disabled(?:\s|$)/).find(),
-                               stateAttribute: attrs['data-stateattribute'], submit_on_change: (attrs.get('class') ?: '').tokenize().contains('submitOnChange')]
+                               stateAttribute: attrs['data-stateattribute'], submitOnChange: (attrs.get('class') ?: '').tokenize().contains('submitOnChange')]
                 if (attrs['data-confirm']) control.confirmation = attrs['data-confirm']
                 _nfControl(controls, control)
                 found = true
@@ -26090,14 +26675,14 @@ private void _nfHtml(String html, Map controls, List unsupported) {
     while (links.find()) {
         Map attrs = _nfAttrs(links.group(1))
         Map target = attrs.href instanceof String ? _nfLocalPath(attrs.href) : null
-        if (target && !attrs.onclick) _nfControl(controls, [name: '_native_app', value: target.app_id.toString(),
+        if (target && !attrs.onclick) _nfControl(controls, [name: '_native_app', value: target.appId.toString(),
             stateAttribute: target.page, page: target.page, kind: 'local_app', title: _nfText(links.group(2))])
         else if (attrs.href && attrs.href != '#') unsupported << 'HTML navigation link'
     }
 }
 private void _nfControl(Map controls, Map control) {
     String key = [control.name, control.value ?: '', control.stateAttribute ?: ''].collect { _nfEncode(it) }.join('|')
-    control.control_id = key
+    control.controlId = key
     if (controls.containsKey(key) && controls[key] != control) throw new IllegalStateException('Native form contains ambiguous controls')
     controls.put(key, control)
 }
@@ -26109,31 +26694,32 @@ private Object _nfAppValue(Map model, boolean mode) {
 private void _nfAppField(Map fields, Map model, boolean mode, Map node) {
     def current = _nfAppValue(model, mode)
     Map field = [name: mode ? 'mode[mode]' : 'label', title: mode ? 'Set for specific mode(s)' : (_nfText(node.title) ?: 'Assign a name'), type: mode ? 'mode' : 'text',
-                 multiple: mode, required: !mode && _nfTrue(node.required), submit_on_change: !mode && _nfTrue(node.submitOnChange), supported: true, device: false,
-                 disabled: false, app_field: true, value: current, value_source: 'stored', present: current != null && current != '' && !(current instanceof Collection && current.isEmpty())]
+                 multiple: mode, required: !mode && _nfTrue(node.required), submitOnChange: !mode && _nfTrue(node.submitOnChange), supported: true, device: false,
+                 disabled: false, appField: true, value: current, valueSource: 'stored', present: current != null && current != '' && !(current instanceof Collection && current.isEmpty())]
     if (mode) field.options = _nfOptions(model.modeMap)
     field.sidecars = mode ? ['mode[mode].multiple': 'true'] : (node.name && node.type ? [("${node.name}.type".toString()): node.type.toString()] : [:])
     if (fields.containsKey(field.name) && fields[field.name] != field) throw new IllegalStateException('Native form contains ambiguous fields')
     fields.put(field.name, field)
 }
 private Map _nfWire(Map field, String encoded) {
-    if (field.app_field) return [(field.name): encoded] + (field.sidecars ?: [:])
+    if (field.appField) return [(field.name): encoded] + (field.sidecars ?: [:])
     [("settings[${field.name}]".toString()): encoded, ("${field.name}.type".toString()): field.type, ("${field.name}.multiple".toString()): field.multiple.toString()]
 }
 private void _nfWalk(Object node, Map fields, Map controls, List messages, List unsupported, Map model, int position = 0) {
     if (node instanceof List) { node.eachWithIndex { item, index -> _nfWalk(item, fields, controls, messages, unsupported, model, index) }; return }
     if (!(node instanceof Map)) return
+    boolean childApp = node.element == 'app' && node.namespace == 'hubitat' && node.appName instanceof String && node.appName && node.name && node.appId?.toString() == model.app?.id?.toString()
     if (node.element == 'input' && node.name && node.type) {
         String name = node.name.toString()
         String type = node.type.toString()
         if (type == 'button') {
             _nfControl(controls, [name: name, kind: 'button', title: _nfText(node.title), stateAttribute: node.state, disabled: _nfTrue(node.disabled),
-                                  submit_on_change: _nfTrue(node.submitOnChange)])
+                                  submitOnChange: _nfTrue(node.submitOnChange)])
         } else {
             boolean device = _nrIsDeviceType(type)
             boolean supported = type != 'download-text'
             Map field = [name: name, title: _nfText(node.title), type: type, multiple: _nfTrue(node.multiple), required: _nfTrue(node.required),
-                         submit_on_change: type == 'menu' || _nfTrue(node.submitOnChange), supported: supported, device: device, disabled: _nfTrue(node.disabled)]
+                         submitOnChange: type == 'menu' || _nfTrue(node.submitOnChange), supported: supported, device: device, disabled: _nfTrue(node.disabled)]
             if (!supported) {
                 field.filename = node.filename
                 field.value = node.filecontent
@@ -26144,16 +26730,16 @@ private void _nfWalk(Object node, Map fields, Map controls, List messages, List 
                 def current = exists ? stored : ((device || type == 'menu') ? null : node.defaultValue)
                 if (device && current instanceof Map) current = current.keySet().collect { it.toString() }
                 if (device && !field.multiple && current instanceof List) current = current ? current[0] : null
-                if (type == 'password') field.has_value = current != null && current != ''
-                if (type != 'password' || (exists && !_redactsCredentials())) { field.value = current; field.value_source = exists ? 'stored' : 'default' }
-                if (!exists && type != 'password' && current != null && current != '' && !(current instanceof Collection && current.isEmpty())) field.default_value = current
+                if (type == 'password') field.hasValue = current != null && current != ''
+                if (type != 'password' || (exists && !_redactsCredentials())) { field.value = current; field.valueSource = exists ? 'stored' : 'default' }
+                if (!exists && type != 'password' && current != null && current != '' && !(current instanceof Collection && current.isEmpty())) field.defaultValue = current
                 field.present = exists && current != null && current != '' && (!(current instanceof Collection) || !current.empty)
                 if (field.present && !device) {
                     Map checks = [:], storedValue = [:]
                     checks.put(name, [type: type, range: field.range, pattern: node.pattern])
                     storedValue.put(name, current)
                     List problems = _uiNavigationViolations(checks, storedValue)
-                    if (problems) field.nav_problem = _appConfigIsSecretSetting(name, type, current) ? 'the stored value fails the page check' : problems[0].problem.toString().take(200)
+                    if (problems) field.navProblem = _appConfigIsSecretSetting(name, type, current) ? 'the stored value fails the page check' : problems[0].problem.toString().take(200)
                 }
                 field.options = _nfOptions(type == 'mode' ? model.modeMap : node.options)
                 if (device) {
@@ -26164,7 +26750,7 @@ private void _nfWalk(Object node, Map fields, Map controls, List messages, List 
             if (fields.containsKey(name) && fields[name] != field) throw new IllegalStateException('Native form contains ambiguous fields')
             fields.put(name, field)
         }
-    } else if (node.element == 'app' && node.namespace == 'hubitat' && node.appName instanceof String && node.appName && node.name && node.appId?.toString() == model.app?.id?.toString()) {
+    } else if (childApp) {
         _nfControl(controls, [name: node.name.toString(), value: node.appName, kind: 'create_child', title: _nfText(node.title)])
     } else if (node.element in ['label', 'mode']) {
         _nfAppField(fields, model, node.element == 'mode', node)
@@ -26192,7 +26778,7 @@ private Map _nfContext(Long id, Map model, String from = null) {
     _nfWalk(page, fields, controls, messages, unsupported, model)
     if (model.defaultFields) [false, true].each { mode ->
         String name = mode ? 'mode[mode]' : 'label'
-        if (!fields.containsKey(name)) { _nfAppField(fields, model, mode, [:]); fields[name].hub_default = true }
+        if (!fields.containsKey(name)) { _nfAppField(fields, model, mode, [:]); fields[name].hubDefault = true }
     }
     String trail = model.pageBreadcrumbs && model.pageBreadcrumbs != '%5B%5D' ? model.pageBreadcrumbs.toString() :
         (from ? _nfEncode(groovy.json.JsonOutput.toJson([from])) : '%5B%5D')
@@ -26210,7 +26796,7 @@ private Map _nfContext(Long id, Map model, String from = null) {
     if (model.app.containsKey('version')) envelope.version = model.app.version
     if (model.cancelButton != null) envelope._cancellable = model.cancelButton
     if (model.paramsForPage instanceof Map) envelope.paramsForPage = _nfEncode(groovy.json.JsonOutput.toJson(model.paramsForPage))
-    Map context = [app_id: id, page: [name: page.name ?: '', title: _nfText(page.title)], fields: fields, controls: controls, messages: messages.unique(),
+    Map context = [appId: id, page: [name: page.name ?: '', title: _nfText(page.title)], fields: fields, controls: controls, messages: messages.unique(),
                    unsupported: unsupported.unique(), envelope: envelope, expires: now() + 300000L]
     context
 }
@@ -26223,16 +26809,16 @@ private String _nfReloadPath(Long id, Map context) {
 }
 private void _nfCache(String key, Map context) {
     if (context.get('fields').size() > 256 || context.controls.size() > 256) throw new IllegalStateException('Native form exceeds 256 fields or controls')
-    Map cached = [app_id: context.app_id, page: [name: context.page.name], envelope: context.envelope, expires: context.expires,
+    Map cached = [appId: context.appId, page: [name: context.page.name], envelope: context.envelope, expires: context.expires,
                   fields: [:], controls: [:], backup: context.backup]
     context.get('fields').each { name, field ->
-        Map descriptor = field.findAll { k, v -> k in ['name', 'type', 'multiple', 'required', 'supported', 'device', 'disabled', 'present', 'capability', 'ignore', 'range', 'min', 'max', 'step', 'pattern', 'default_value', 'app_field', 'sidecars', 'hub_default', 'nav_problem'] }
-        descriptor.option_keys = field.options == null ? null : field.options*.value
-        if (field.app_field && name == 'label') descriptor.value = field.value
+        Map descriptor = field.findAll { k, v -> k in ['name', 'type', 'multiple', 'required', 'supported', 'device', 'disabled', 'present', 'capability', 'ignore', 'range', 'min', 'max', 'step', 'pattern', 'defaultValue', 'appField', 'sidecars', 'hubDefault', 'navProblem'] }
+        descriptor.optionKeys = field.options == null ? null : field.options*.value
+        if (field.appField && name == 'label') descriptor.value = field.value
         cached.get('fields').put(name, descriptor)
     }
     context.controls.each { name, control ->
-        cached.controls.put(name, control.findAll { k, v -> k in ['name', 'value', 'kind', 'stateAttribute', 'submit_on_change', 'params', 'disabled', 'page'] })
+        cached.controls.put(name, control.findAll { k, v -> k in ['name', 'value', 'kind', 'stateAttribute', 'submitOnChange', 'params', 'disabled', 'page'] })
     }
     int size = groovy.json.JsonOutput.toJson(cached).getBytes('UTF-8').length
     if (size > 24576) throw new IllegalStateException('Native execution descriptors exceed the 24 KiB per-app context bound')
@@ -26250,14 +26836,14 @@ private List _nfDevices(Map field) {
     }
 }
 private String _nfValue(Map field, Object value) {
-    if (!field.supported || field.disabled || (!field.app_field && field.name =~ /[\[\]\r\n]/)) throw new IllegalArgumentException("Unsupported or disabled native field: ${field.name}")
-    if (_isRedactionMarker(value)) throw new IllegalArgumentException("${field.name} is the redaction marker, not a value; omit the field to keep the stored one")
+    if (!field.supported || field.disabled || (!field.appField && field.name =~ /[\[\]\r\n]/)) throw new IllegalArgumentException("Unsupported or disabled native field: ${field.name}")
+    if (_isRedactionMarker(value)) throw new IllegalArgumentException("${field.name} contains a redaction marker, not its real value; send the real value, or omit the field to keep the stored one")
     if (field.device && value instanceof Map) {
         List ids = value.keySet().collect { it.toString() }
         value = field.multiple ? ids : (ids.size() == 1 ? ids[0] : ids)
     }
     Map descriptor = [:] + field
-    descriptor.option_keys = field.containsKey('option_keys') ? field.option_keys : (field.options == null ? null : field.options*.value)
+    descriptor.optionKeys = field.containsKey('optionKeys') ? field.optionKeys : (field.options == null ? null : field.options*.value)
     _nrValidateInput(descriptor, value, true)
     List values = value instanceof List ? value : [value]
     if (field.device) return values.collect { it.toString() }.join(',')
@@ -26272,27 +26858,121 @@ private String _nfValue(Map field, Object value) {
 private Map _nfPublic(Map context, List optionsFor) {
     List fields = context.get('fields').values().collect { field ->
         Map result = [:] + field
-        ['device', 'ignore', 'capability', 'present', 'default_value', 'app_field', 'sidecars', 'hub_default', 'nav_problem'].each { result.remove(it) }
+        ['device', 'ignore', 'capability', 'present', 'defaultValue', 'appField', 'sidecars', 'hubDefault', 'navProblem'].each { result.remove(it) }
         if (field.type == 'password' && _redactsCredentials()) result.redacted = true
-        else if (field.name ==~ /(?i)access_?token/ && result.value instanceof CharSequence && result.value && _redactsAccessTokens()) result.value = _accessTokenRedactedMarker()
+        else if (field.name ==~ /(?i)access_?token/ && result.value instanceof CharSequence && result.value && _redactsAccessTokens()) { result.value = _accessTokenRedactedMarker(); result.redacted = true }
         else if (_appConfigMasksSetting(field.name, field.type, result.value)) { result.value = _appConfigRedactedMarker(); result.redacted = true }
         if (field.device && field.name in optionsFor) result.options = _nfDevices(field)
-        if (field.device) result.options_available = true
+        if (field.device) result.optionsAvailable = true
         result
     }
     [page: context.page, fields: fields, controls: context.controls.values().collect { control ->
         control.findAll { key, value -> !(key in ['params', 'stateAttribute']) }
     }, messages: context.messages, unsupported: context.unsupported]
 }
+void _nfLocalSecrets(Long id, Map hidden) {
+    def locals = _nrHandle(id).getAllLocalVars()
+    (locals instanceof Map ? locals : [:]).each { name, row ->
+        def value = row instanceof Map ? row.value : row
+        if (value?.toString()?.size() < 4) return
+        if (_appConfigMasksSetting(name?.toString(), row instanceof Map && row.type?.toString() == 'boolean' ? 'bool' : 'text', value)) hidden.put(value.toString(), _appConfigRedactedMarker())
+        else if (_redactsAccessTokens() && name?.toString() ==~ /(?i)access_?token/ && value instanceof CharSequence) hidden.put(value.toString(), _accessTokenRedactedMarker())
+    }
+}
+private Map _nfPageMask(Long id, def nativeApp, Map lock, Map context, Map stored = null) {
+    Map hidden = [:]
+    String unread = null
+    if (_rmIsEditableRuleType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)) {
+        try { _nfLocalSecrets(id, hidden) }
+        catch (Exception failure) {
+            mcpLog('warn', 'rm-native', "form on app ${id}: local variables unreadable (${failure.message}); page text not checked for them")
+            unread = (failure.message ?: failure.toString()).toString()
+        }
+    }
+    Map fields = context?.get('fields') instanceof Map ? context.get('fields') : [:]
+    fields.values().each { Map field ->
+        if (_appConfigMasksSetting(field.name, field.type, field.value)) _appConfigMaskedLeaves(field.value, _appConfigRedactedMarker(), hidden, 1)
+    }
+    _appConfigStoredSecrets(stored?.findAll { k, v -> fields.containsKey(k?.toString()) }, fields.collectEntries { k, f -> [(k): f.type] }, hidden)
+    [mask: (lock ?: [names: [], codes: []]) + [texts: hidden], unread: unread]
+}
+Map _nfFailureMask(Long id, Map mask, Map known = null) {
+    Map hidden = [:] + (mask.texts ?: [:])
+    String unread = _appStatusSecrets(id as Integer, [:], hidden, known)
+    if (unread) mcpLog('warn', 'rm-native', "app ${id}: stored secrets could not be checked against a failure's text (${unread})")
+    [mask: mask + [texts: hidden], unread: unread]
+}
+String _nfUncheckedNote(String unread) {
+    "Stored secrets could not be checked against this error text (App Status unreadable: ${unread}), so only URL secrets and lock codes are masked in it; retry for a fully masked error.".toString()
+}
+Map _nfFailureLogged(Long id, String what, Throwable failure, Map lock = null, boolean locals = false, boolean always = false) {
+    String error
+    Map mask = null
+    String unread = null
+    try {
+        Map hidden = [:]
+        if (id != null && locals) {
+            try { _nfLocalSecrets(id, hidden) }
+            catch (Exception unreadLocals) { mcpLog('warn', 'rm-native', "app ${id}: local variables unreadable (${unreadLocals.message}); the failure's text not checked for them") }
+        }
+        mask = (lock ?: [names: [], codes: []]) + [texts: hidden]
+        if (id != null && (always || failure.message?.contains('Native form reported an error'))) {
+            Map checked = _nfFailureMask(id, mask)
+            mask = checked.mask
+            unread = checked.unread
+        }
+        error = failure.message == null ? null : _ruleSecretsMasked(failure.message.toString(), mask)
+    } catch (Exception unmasked) {
+        mask = null
+        error = "The operation failed, and its error text could not be masked (${unmasked.class.name}), so it is left out.".toString()
+    }
+    _nfLogFailure("${what}: ${error}".toString(), failure, mask)
+    [error: error] + (unread ? [unchecked: _nfUncheckedNote(unread)] : [:])
+}
+void _nfLogFailure(String message, Throwable failure, Map mask) {
+    String stack
+    if (mask == null) stack = "${failure.class.name} (message withheld: masking failed)\n${_nfFrames(failure)}".toString()
+    else {
+        try {
+            String trace = null
+            try { trace = getStackTrace(failure)?.toString() } catch (Exception ignored) { }
+            if (!trace) trace = "${failure.class.name}: ${failure.message}\n${_nfFrames(failure)}".toString()
+            String line = _exceptionWithLine(failure)
+            stack = _ruleSecretsMasked(trace.startsWith(line) ? trace : "${line}\n${trace}".toString(), mask).take(2000)
+        } catch (Exception unmasked) { stack = 'stack withheld: masking failed' }
+    }
+    mcpLog('error', 'rm-native', message, null, [stackTrace: stack])
+}
+private String _nfFrames(Throwable failure) {
+    try { return failure.getStackTrace()?.take(5)?.collect { it.toString() }?.join('\n') ?: '' }
+    catch (Exception ignored) { return '' }
+}
+private Map _nfMaskPage(Map pub, Map pageMask) {
+    Map mask = pageMask.mask
+    if (pageMask.unread) pub.localVariablesError = "The rule's local variables could not be read (${pageMask.unread}), so a credential-named local's value is not masked where the page prints it.".toString()
+    Closure scrub = { Map row, List keys -> row + _ruleSecretsMasked(row.findAll { k, v -> k in keys || k == 'name' }, mask).findAll { k, v -> k != 'name' } }
+    pub.put('fields', pub.get('fields').collect { Map field ->
+        Map out = scrub(field, _appConfigChoiceInput(field) ? ['title', 'description'] : ['title', 'description', 'value'])
+        if (_redactsAccessTokens() && out.value instanceof CharSequence) out.value = _redactAccessTokens(out.value)
+        if (out.value != field.value) out.redacted = true
+        if (out.options instanceof List) out.options = out.options.collect { it instanceof Map ? it + [label: _ruleSecretsMasked(it.label, mask)] : it }
+        out
+    })
+    pub.controls = pub.controls.collect { scrub(it, ['title', 'confirmation']) }
+    pub.page = scrub(pub.page, ['title'])
+    pub.messages = _ruleSecretsMasked(pub.messages, mask)
+    pub.unsupported = _ruleSecretsMasked(pub.unsupported, mask)
+    pub
+}
 private Map _nfBackup(Long id, def nativeApp, String page) {
     boolean builtIn = nativeApp?.appType?.namespace == 'hubitat'
     if (builtIn && nativeApp.appType.name == 'Rule Machine') return [skipped: true, reason: 'Parent creation/navigation has no existing child state to restore; opening a child starts its own protected workflow']
-    if (builtIn && nativeApp.appType.name in ['Rule-5.1', 'Button Rule-5.1']) return _ndEditBackup(id, 'pre-native-form')
+    if (_rmIsEditableRuleType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)) return _ndEditBackup(id, 'pre-native-form')
     if (_effectiveBackupSetting('backupBeforeRuleEdits') == 'false') return [skipped: true, reason: 'Automatic pre-edit backups are disabled']
     _rmBackupBeforeEdit(id.toInteger(), 'pre-native-form', page)
 }
 private Map _nfDefaultsReport(List posted, List rejected) {
-    (posted ? [defaults_posted: posted.unique()] : [:]) + (rejected ? [defaults_not_posted: rejected] : [:])
+    (posted ? [defaultsPosted: posted.unique()] : [:]) + (rejected ? [defaultsNotPosted: rejected] : [:])
 }
 private void _nfAcquire(Long id) {
     String key = _nfCallerKey()
@@ -26310,19 +26990,19 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
     Map body = [:] + context.envelope
     supplied.each { name, value ->
         Map field = context.get('fields').get(name)
-        if (!field && context.controls.values().any { it.kind == 'button' && it.name == name }) throw new IllegalArgumentException("${name} is a button on the current native page, not a field; activate its control_id instead")
+        if (!field && context.controls.values().any { it.kind == 'button' && it.name == name }) throw new IllegalArgumentException("${name} is a button on the current native page, not a field; activate its controlId instead")
         if (!field) throw new IllegalArgumentException("Field is not present on the current native page: ${name}")
         body.putAll(_nfWire(field, _nfValue(field, value)))
     }
     Map label = context.get('fields').get('label')
-    if (body.containsKey('mode[mode]') && !body.containsKey('label') && label?.app_field && label.present) body.putAll(_nfWire(label, _nfValue(label, label.value)))
-    Map relabel = body.containsKey('mode[mode]') && body.containsKey('label') && label?.hub_default ? [field: label, value: body.label] : null
+    if (body.containsKey('mode[mode]') && !body.containsKey('label') && label?.appField && label.present) body.putAll(_nfWire(label, _nfValue(label, label.value)))
+    Map relabel = body.containsKey('mode[mode]') && body.containsKey('label') && label?.hubDefault ? [field: label, value: body.label] : null
     List defaults = []
     List rejected = []
     context.get('fields').each { name, field ->
-        if (supplied.containsKey(name) || field.present || !field.containsKey('default_value') || field.disabled || !field.supported) return
+        if (supplied.containsKey(name) || field.present || !field.containsKey('defaultValue') || field.disabled || !field.supported) return
         String encoded
-        try { encoded = _nfValue(field, field.default_value) }
+        try { encoded = _nfValue(field, field.defaultValue) }
         catch (IllegalArgumentException refused) {
             mcpLog('debug', 'rm-native', "${toolName} form: page default of ${name} on app ${id} not posted: ${refused.message}")
             rejected << [name: name, reason: refused.message]
@@ -26335,19 +27015,19 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
     String reloadPath = null
     if (activate) {
         control = context.controls[activate]
-        if (!control) throw new IllegalArgumentException('Choose one exact returned native control_id')
+        if (!control) throw new IllegalArgumentException('Choose one exact returned native controlId')
         if (control.disabled) throw new IllegalArgumentException('The native control is disabled')
         if (control.kind == 'local_app' && supplied) throw new IllegalArgumentException('Submit fields separately before opening another native app form')
         if (control.kind == 'create_child' && supplied) throw new IllegalArgumentException('Submit parent fields separately before creating a child')
-        if (control.kind == 'button' && !control.submit_on_change && supplied) throw new IllegalArgumentException('Submit fields separately before a button that reloads the native page')
-        if (control.kind == 'button' && !control.submit_on_change) reloadPath = _nfReloadPath(id, context)
+        if (control.kind == 'button' && !control.submitOnChange && supplied) throw new IllegalArgumentException('Submit fields separately before a button that reloads the native page')
+        if (control.kind == 'button' && !control.submitOnChange) reloadPath = _nfReloadPath(id, context)
         if (control.kind in ['href', 'navigation'] && control.value != 'Cancel') {
             Map schema = [:], values = [:]
             List stored = []
             context.get('fields').each { name, field ->
                 String key = _nfWire(field, '').keySet().first()
                 if (!body.containsKey(key) && field.present) {
-                    if (field.nav_problem && !field.disabled) stored << [name: name, problem: field.nav_problem]
+                    if (field.navProblem && !field.disabled) stored << [name: name, problem: field.navProblem]
                     return
                 }
                 schema.put(name, [type: field.type, required: field.required, range: field.range, pattern: field.pattern, disabled: field.disabled])
@@ -26363,14 +27043,14 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
 private Map _nfExecute(Long id, Map plan) {
     Map control = plan.control
     Map body = plan.body
-    if (control?.kind == 'local_app') return [model: [location: 'local_app'], navigation: _nfVerifyNavigation(id, [app_id: control.value.toString().toLong(), page: control.stateAttribute])]
+    if (control?.kind == 'local_app') return [model: [location: 'local_app'], navigation: _nfVerifyNavigation(id, [appId: control.value.toString().toLong(), page: control.stateAttribute])]
     if (control?.kind == 'create_child') {
         Long createdId = _nrCreatedAppId(hubInternalGetRaw("/installedapp/createchild/hubitat/${control.value}/parent/${id}"))
         if (createdId == null) throw new IllegalStateException('Native child creation did not return an app ID; inspect the parent before retrying')
         def child = getAppByAppId(createdId)
         boolean matches = child?.parentAppId?.toString() == id.toString() && child?.appType?.namespace == 'hubitat' && child?.appType?.name == control.value
-        return [model: [location: 'child_created'], created_id: createdId,
-                created_mismatch: matches ? null : "Created app ${createdId} did not match the native parent and child type".toString()]
+        return [model: [location: 'child_created'], createdId: createdId,
+                createdMismatch: matches ? null : "Created app ${createdId} did not match the native parent and child type".toString()]
     }
     if (control?.kind == 'button') {
         Map button = [id: id, name: control.name]
@@ -26378,7 +27058,7 @@ private Map _nfExecute(Long id, Map plan) {
         button["${control.name}.type".toString()] = 'button'
         if (control.stateAttribute) button.stateAttribute = control.stateAttribute
         _nfPost('/installedapp/btn', button)
-        if (!control.submit_on_change) return [model: _nfJson(hubInternalGet(plan.reload))]
+        if (!control.submitOnChange) return [model: _nfJson(hubInternalGet(plan.reload))]
     } else if (control) {
         body = [:] + body
         body.put(control.name, control.value ?: '')
@@ -26409,45 +27089,48 @@ private Map _nfRelabel(Long id, Map plan, Map answer) {
         shown = _nfLabelText(field, app?.trueLabel ?: app?.label)
     }
     Map current = answer.location != null ? [:] : (rendered ? [model: rendered] : (answer.configPage instanceof Map ? [model: answer + [app: app]] : [:]))
-    (shown == wanted ? [label_restored: true] : [label_lost: [posted: wanted, shown: shown]]) + current
+    (shown == wanted ? [labelRestored: true] : [labelLost: [posted: wanted, shown: shown]]) + current
 }
 private String _nfLabelRestoredNote() { "The hub's mode write put back an older label, so the label was posted again on its own." }
 private String _nfLabelLostError(Map lost) {
     "The hub's mode write put back the label '${lost.shown}', and posting '${lost.posted}' again on its own did not change it.".toString()
 }
 private Map _nfLabelReport(Map outcome) {
-    if (outcome?.label_lost) return [success: false, fields_not_landed: ['label'], error: _nfLabelLostError(outcome.label_lost)]
-    outcome?.label_restored ? [label_restored: true, note: _nfLabelRestoredNote()] : [:]
+    if (outcome?.labelLost) return [success: false, fieldsNotLanded: ['label'], error: _nfLabelLostError(outcome.labelLost)]
+    outcome?.labelRestored ? [labelRestored: true, note: _nfLabelRestoredNote()] : [:]
 }
 private void _nfForget(Long id) {
     String key = _nfCallerKey()
-    if (NATIVE_FORM_CONTEXTS[key]?.app_id == id) NATIVE_FORM_CONTEXTS.remove(key)
+    if (NATIVE_FORM_CONTEXTS[key]?.appId == id) NATIVE_FORM_CONTEXTS.remove(key)
 }
-Map toolCallAppForm(Map args, String toolName = 'hub_set_rule') {
-    if (args.keySet().any { !(it in ['app_id', 'steps', 'options_for', 'confirm', 'bestPracticeKey']) } || !args.app_id?.toString()?.isLong() || args.app_id.toString().toLong() < 1) throw new IllegalArgumentException('A positive app_id is required')
+Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
+    String idKey = toolName == 'hub_set_rule' ? 'ruleId' : 'appId'
+    def rawId = args.get(idKey)
+    if (args.keySet().any { !(it in [idKey, 'steps', 'optionsFor', 'confirm', 'bestPracticeKey']) } || _exactIntId(rawId) == null) throw new IllegalArgumentException("A positive ${idKey} is required".toString())
     if (!(args.steps instanceof List) || args.steps.size() < 1 || args.steps.size() > 16) throw new IllegalArgumentException('Provide 1 through 16 open/submit steps')
-    List optionsFor = args.options_for ?: []
-    if (!(optionsFor instanceof List) || optionsFor.size() > 32 || optionsFor.any { !(it instanceof String) }) throw new IllegalArgumentException('options_for must contain at most 32 field names')
+    List optionsFor = args.optionsFor ?: []
+    if (!(optionsFor instanceof List) || optionsFor.size() > 32 || optionsFor.any { !(it instanceof String) }) throw new IllegalArgumentException('optionsFor must contain at most 32 field names')
     args.steps.each { step ->
         if (!(step instanceof Map) || !(step.kind in ['open', 'submit'])) throw new IllegalArgumentException('Unknown form step')
-        List keys = step.kind == 'open' ? ['kind', 'page', 'from'] : ['kind', 'expect_page', 'fields', 'activate']
-        if (step.keySet().any { !(it in keys) }) throw new IllegalArgumentException('Unknown form step property')
+        List keys = step.kind == 'open' ? ['kind', 'page', 'from'] : ['kind', 'expectPage', 'fields', 'activate']
+        def unknownKey = step.keySet().find { !(it in keys) }
+        if (unknownKey != null) throw new IllegalArgumentException("Unknown form step property: ${unknownKey}. Valid for ${step.kind}: ${keys.join(', ')}.".toString())
         if (step.kind == 'open' && step.page != null && (!(step.page instanceof String) || !(step.page ==~ /[A-Za-z_][A-Za-z0-9_.-]*/))) throw new IllegalArgumentException('A registered native page name is required')
         if (step.kind == 'open' && step.from != null && (step.page == null || !(step.from instanceof String) || !(step.from ==~ /[A-Za-z_][A-Za-z0-9_.-]*/))) throw new IllegalArgumentException('from names the parent page of the opened page and requires page')
-        if (step.kind == 'submit' && (!(step.expect_page instanceof String) || (step.get('fields') != null && !(step.get('fields') instanceof Map)))) throw new IllegalArgumentException('Submit requires expect_page and an optional fields object')
-        if (step.activate != null && !(step.activate instanceof String)) throw new IllegalArgumentException('activate requires a returned control_id string')
+        if (step.kind == 'submit' && (!(step.get('expectPage') instanceof String) || (step.get('fields') != null && !(step.get('fields') instanceof Map)))) throw new IllegalArgumentException('Submit requires expectPage and an optional fields object')
+        if (step.activate != null && !(step.activate instanceof String)) throw new IllegalArgumentException('activate requires a returned controlId string')
         def marked = step.get('fields') instanceof Map ? step.get('fields').find { k, v -> _isRedactionMarker(v) } : null
-        if (marked) throw new IllegalArgumentException("${marked.key} is the redaction marker, not a value; omit the field to keep the stored one")
+        if (marked) throw new IllegalArgumentException("${marked.key} contains a redaction marker, not its real value; send the real value, or omit the field to keep the stored one")
     }
     requireDestructiveConfirm(args.confirm)
-    Long id = args.app_id.toString().toLong()
+    Long id = _exactIntId(rawId) as Long
     _requireUnprotectedAppMutation(id, 'edit native form')
     def nativeApp = getAppByAppId(id)
-    if (nativeApp?.id?.toString() != id.toString()) throw new IllegalArgumentException('app_id must identify an installed app')
+    if (nativeApp?.id?.toString() != id.toString()) throw new IllegalArgumentException("${idKey} must identify an installed app".toString())
     if (nativeApp.disabled == true) throw new IllegalArgumentException('Enable the app before editing its form')
     String key = _nfCallerKey()
     try { _nfAcquire(id) }
-    catch (IllegalStateException busy) { return [success: false, app_id: id, error: busy.message, note: 'Wait for the running form operation to finish, then retry.'] }
+    catch (IllegalStateException busy) { return [success: false, (idKey): id, error: busy.message, note: 'Wait for the running form operation to finish, then retry.'] }
     List completed = []
     List defaultsPosted = []
     List defaultsNotPosted = []
@@ -26457,9 +27140,11 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_rule') {
     Map labelOutcome = [:]
     Map context = NATIVE_FORM_CONTEXTS[key]
     Map backup = null
+    Map pageLock = null
+    Map pageSettings = null
     try {
         if (context && context.expires < now()) { NATIVE_FORM_CONTEXTS.remove(key); context = null }
-        if (context && context.app_id != id) context = null
+        if (context && context.appId != id) context = null
         backup = args.steps[0].kind == 'open' ? null : context?.backup
         args.steps.eachWithIndex { step, index ->
             Map model
@@ -26471,16 +27156,16 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_rule') {
                 model = _nfPage(id, step.page)
             } else {
                 if (!context) throw new IllegalArgumentException('Open the native form first; its context has expired or is unavailable')
-                if (step.expect_page != context.page.name) throw new IllegalArgumentException('expect_page does not match the last returned native page')
+                if (step.get('expectPage') != context.page.name) throw new IllegalArgumentException('expectPage does not match the last returned native page')
                 Map plan = _nfPrepare(id, context, step.get('fields') ?: [:], step.activate, toolName)
                 if (backup == null) backup = _nfBackup(id, nativeApp, context.page.name ?: null)
                 attempted = true
                 Map answer = _nfExecute(id, plan)
                 model = answer.model
                 if (answer.navigation) navigation = answer.navigation
-                if (answer.created_id != null) createdId = answer.created_id
-                if (answer.created_mismatch) throw new IllegalStateException(answer.created_mismatch)
-                if (answer.label_restored || answer.label_lost) labelOutcome = answer.findAll { k, v -> k in ['label_restored', 'label_lost'] }
+                if (answer.createdId != null) createdId = answer.createdId
+                if (answer.createdMismatch) throw new IllegalStateException(answer.createdMismatch)
+                if (answer.labelRestored || answer.labelLost) labelOutcome = answer.findAll { k, v -> k in ['labelRestored', 'labelLost'] }
                 if (answer.posted) {
                     defaultsPosted.addAll(plan.defaults)
                     defaultsNotPosted.addAll(plan.rejected)
@@ -26489,21 +27174,39 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_rule') {
             if (!navigation) navigation = _nfNavigation(id, model)
             if (model.location || navigation) {
                 NATIVE_FORM_CONTEXTS.remove(key); context = null
-                completed << [kind: step.kind, navigation_ended: true]
+                completed << [kind: step.kind, navigationEnded: true]
                 if (index + 1 < args.steps.size()) throw new IllegalStateException('Native navigation ended the form; remaining steps were not executed')
             } else {
                 context = _nfContext(id, model, step.kind == 'open' ? step.from : null)
+                pageSettings = model.settings instanceof Map ? model.settings : [:]
+                pageLock = _ruleLockParams(pageSettings)
                 context.backup = backup
                 _nfCache(key, context)
                 completed << [kind: step.kind, page: context.page.name]
             }
         }
-        [success: true, app_id: id, completed: completed, backup: backup] + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (navigation ? [navigated_app_id: navigation.app_id, navigated_page: navigation.page] : [:]) + (createdId == null ? [:] : [created_app_id: createdId]) + (context ? _nfPublic(context, optionsFor) : [closed: true]) + _nfLabelReport(labelOutcome)
+        [success: true, (idKey): id, completed: completed, backup: backup] + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page] : [:]) + (createdId == null ? [:] : [createdAppId: createdId]) + (context ? _nfMaskPage(_nfPublic(context, optionsFor), _nfPageMask(id, nativeApp, pageLock, context, pageSettings)) : [closed: true]) + _nfLabelReport(labelOutcome)
     } catch (Exception failure) {
-        mcpLogError('rm-native', "${toolName} form failed for app ${id}: ${failure.message}".toString(), failure)
         if (attempted) NATIVE_FORM_CONTEXTS.remove(key)
-        [success: false, app_id: id, partial: attempted, completed: completed, error: failure.message?.toString(),
-         reopen_required: attempted, remaining_steps: args.steps.size() - completed.size()] + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (backup == null ? [:] : [backup: backup]) + (navigation ? [navigated_app_id: navigation.app_id, navigated_page: navigation.page, closed: true] : [:]) + (createdId == null ? [:] : [created_app_id: createdId])
+        String error
+        String unread = null
+        Map mask = null
+        try {
+            mask = _nfPageMask(id, nativeApp, pageLock, context, pageSettings).mask
+            if (failure.message?.contains('Native form reported an error')) {
+                Map checked = _nfFailureMask(id, mask, pageSettings)
+                mask = checked.mask
+                unread = checked.unread
+            }
+            error = failure.message == null ? null : _ruleSecretsMasked(failure.message.toString(), mask)
+        }
+        catch (Exception unmasked) {
+            mask = null
+            error = "The form failed, and its error text could not be masked (${unmasked.class.name}), so it is left out.".toString()
+        }
+        _nfLogFailure("${toolName} form failed for app ${id}: ${error}".toString(), failure, mask)
+        [success: false, (idKey): id, partial: attempted, completed: completed, error: error,
+         reopenRequired: attempted, remainingSteps: args.steps.size() - completed.size()] + (unread ? [note: _nfUncheckedNote(unread)] : [:]) + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (backup == null ? [:] : [backup: backup]) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page, closed: true] : [:]) + (createdId == null ? [:] : [createdAppId: createdId])
     } finally { _nfRelease(id) }
 }
 preferences {
@@ -26671,6 +27374,11 @@ private Long _snapshotFetchedAt(part) {
 }
 private boolean _isWholeNumberIn(value, long min, long max) {
     return (value instanceof Integer || value instanceof Long) && (value as Long) >= min && (value as Long) <= max
+}
+String stripHtmlTags(String s) {
+    if (s == null || !s.contains("<")) return s
+    return s.replaceAll(/(?is)<(style|script)\b[^>]*>.*?<\/\1\s*>/, "")
+        .replaceAll(/<(?:\/?[A-Za-z][A-Za-z0-9:_-]*(?:\s+(?:[A-Za-z_:@][\w:.-]*\s*=|(?i:checked|selected|disabled|readonly|multiple|required|hidden|open|nowrap)(?![\w:.=-]))[^<>]*)?\s*\/?|![^<>]*)>/, "")
 }
 def formatTimestamp(timestamp) {
     if (!timestamp) return "Never"
@@ -26841,17 +27549,17 @@ Set _alwaysGrantedToolNames() { ["hub_get_tool_guide", "hub_search_tools"] as Se
 private Set _installedAppTargetTools() {
     return ["hub_get_app_config", "hub_export_native_app", "hub_clone_native_app",
             "hub_set_native_app", "hub_delete_native_app", "hub_set_app_disabled",
-            "hub_get_rule_health", "hub_list_rule_local_variables", "hub_get_visual_rule",
-            "hub_set_visual_rule", "hub_delete_visual_rule", "hub_call_rule", "hub_set_rule_paused",
+            "hub_get_rule", "hub_get_visual_rule",
+            "hub_set_visual_rule", "hub_delete_visual_rule", "hub_call_rule",
             "hub_set_rule_private_boolean", "hub_set_rule"] as Set
 }
 private boolean _targetsThisApp(Map args) {
     String self = app?.id?.toString()
     if (!self || args == null) return false
-    return ["appId", "app_id", "sourceAppId", "ruleId", "rule_id", "parent_id"].any { key ->
+    return ["appId", "sourceAppId", "ruleId", "parentId"].any { key ->
         def target = args.get(key)
         def ids = (target instanceof Collection) ? target : [target]
-        ids.any { it?.toString() == self }
+        ids.any { it != null && (it.toString() == self || _exactIntId(it)?.toString() == self) }
     }
 }
 Map _createClientToken(String rawLabel) {
@@ -27540,7 +28248,7 @@ mappings {
     }
 }
 def hubResponseCapBytes() { 131072 }
-def _responseSizeLimitBytes() { _isCloudRequest() ? 99000 : hubResponseCapBytes() - 11072 }
+def _responseSizeLimitBytes() { (mrtrWorkerSliceStartedAt == null && REQUEST_SETTINGS == null ? _isCloudRequest() : _requestSetting('requestSource') != 'local') ? 99000 : hubResponseCapBytes() - 11072 }
 def handleHealth() {
     if (!_transportEnabled()) {
         return render(status: 403, contentType: "application/json",
@@ -28704,9 +29412,9 @@ private void _writeAuditLog(Map audit, String phase, Map extra) {
     } catch (Exception ignored) { }
 }
 private List _writeTargetKeys() {
-    return ["appId", "nativeAppId", "ruleId", "deviceId", "device_id",
-        "driverId", "roomId", "room_id", "variableName", "name", "id", "jobId", "type", "action", "scope",
-        "backupKey", "ref", "mode", "fileName", "filename", "path"]
+    return ["appId", "nativeAppId", "ruleId", "deviceId", "itemId", "fromDeviceId", "toDeviceId", "oldDeviceId",
+        "newDeviceId", "nodeId", "driverId", "roomId", "name", "id", "jobId", "type", "action", "scope",
+        "backupKey", "ref", "mode", "fileName", "path"]
 }
 private Map _writeTargetSummary(String leaf, String outer, args) {
     try {
@@ -28797,7 +29505,7 @@ def _budgetAwareTools() {
             "hub_get_logs", "hub_get_info",
             "hub_report_issue", "hub_get_custom_rule",
             "hub_get_device", "hub_list_devices", "hub_get_device_health", "hub_list_libraries",
-            "hub_list_rules"] as Set
+            "hub_list_rules", "hub_get_rule"] as Set
 }
 def _mrtrWriteTools() {
     return ["hub_set_native_app", "hub_set_rule", "hub_call_rule",
@@ -28809,9 +29517,9 @@ def _mrtrWriteTools() {
 def _mrtrReadTools() {
     return ["hub_get_logs", "hub_get_info",
             "hub_report_issue", "hub_get_custom_rule", "hub_get_device", "hub_list_devices",
-            "hub_get_device_health", "hub_list_libraries", "hub_list_rules"] as Set
+            "hub_get_device_health", "hub_list_libraries", "hub_list_rules", "hub_get_rule"] as Set
 }
-private Set _mrtrSnapshotReadTools() { ["hub_get_device", "hub_list_devices", "hub_get_device_health", "hub_list_rules"] as Set }
+private Set _mrtrSnapshotReadTools() { ["hub_get_device", "hub_list_devices", "hub_get_device_health", "hub_list_rules", "hub_get_rule"] as Set }
 private boolean _deviceSnapshotRead(leaf, leafArgs) {
     return _mrtrSnapshotReadTools().contains(leaf?.toString()) && !(leafArgs instanceof Map && leafArgs.waitFor != null)
 }
@@ -28850,7 +29558,7 @@ def _mrtrEligibleCall(outerToolName, leafToolName, args) {
     if (leaf == "hub_call_rule") {
         def ids = leafArgs.ruleId
         def idCount = (ids instanceof List) ? ids.size() : (ids == null ? 0 : 1)
-        return leafArgs.action in ["stop", "start"] && idCount > 1
+        return leafArgs.action in ["stop", "start", "pause", "resume"] && idCount > 1
     }
     return true
 }
@@ -29625,8 +30333,8 @@ private Map _mrtrContinuation(String leafTool, Map executionArgs, result, Map re
     if (leafTool == "hub_call_rule" && result.remainingRuleIds instanceof List
             && !result.remainingRuleIds.isEmpty()) {
         def retryIds = []
-        if (result.failedRuleIds instanceof List) retryIds.addAll(result.failedRuleIds)
         retryIds.addAll(result.remainingRuleIds)
+        if (result.failedRuleIds instanceof List) retryIds.addAll(result.failedRuleIds)
         nextLeaf.ruleId = retryIds.unique()
         kind = "call_rule"
     } else if (leafTool == "hub_create_driver" && result.status == "in_progress" &&
@@ -29723,7 +30431,9 @@ private Map _mrtrCommitSlice(String stateId, Map rec, Map claim, Map executionAr
                 }
                 if (result instanceof Map && result.remainingRuleIds instanceof List
                         && !(result.remainingRuleIds as List).isEmpty()) {
-                    capped.remainingRuleIds = result.remainingRuleIds
+                    Set reached = banked.collect { it instanceof Map ? it.ruleId?.toString() : null } as Set
+                    def unreached = (result.remainingRuleIds as List).findAll { !(it?.toString() in reached) }
+                    if (unreached) capped.remainingRuleIds = unreached
                 }
                 capped.partial = banked.any { it instanceof Map && it.success == true }
                 def reissue = (((capped.failedRuleIds ?: []) as List) +
@@ -29791,6 +30501,7 @@ private def _mrtrAggregateTerminal(Map rec, result) {
                 out.remove("ruleId")
                 out.remove("rmAction")
                 out.remove("error")
+                if (!(result.results instanceof List)) out.remove("note")
             }
             def failed = out.results.findAll { it instanceof Map && it.success != true }
             out.success = out.success == true && failed.isEmpty()
@@ -29995,7 +30706,7 @@ def _mrtrRecentOperations(int limit = 10) {
         if (callerClient == null && rec.clientLabel) row.client = rec.clientLabel
         if (status == "terminal" && rec.terminalResult instanceof Map) {
             Map result = rec.terminalResult as Map
-            ["success", "appId", "ruleId", "rule_id", "newAppId", "deviceId", "driverId", "error"].each {
+            ["success", "appId", "ruleId", "newAppId", "deviceId", "driverId", "error"].each {
                 if (result.containsKey(it)) row.put(it, result.get(it))
             }
             if (result.device instanceof Map && result.device.id != null) row.deviceId = result.device.id
@@ -30192,7 +30903,7 @@ private List _mrtrCollapseRuleResults(List entries) {
         def rid = (entry instanceof Map) ? entry.ruleId : null
         if (rid == null) {
             unkeyed << entry
-        } else {
+        } else if (entry.dispatched != false || !lastByRule.containsKey(rid.toString())) {
             lastByRule.put(rid.toString(), entry)
         }
     }
@@ -30225,7 +30936,7 @@ private boolean _isProtocolValidation(String message) {
 private Map _toolLogDetails(reactiveToolName, toolName, args, Map extra = [:]) {
     def details = [tool: reactiveToolName, gateway: (reactiveToolName != toolName) ? toolName : null]
     def leafArgs = (reactiveToolName != toolName && args instanceof Map && args.args instanceof Map) ? args.args : args
-    def appId = leafArgs instanceof Map ? (leafArgs.appId ?: leafArgs.nativeAppId ?: leafArgs.rule_id) : null
+    def appId = leafArgs instanceof Map ? (leafArgs.appId ?: leafArgs.nativeAppId ?: (reactiveToolName == 'hub_set_rule' ? leafArgs.ruleId : null)) : null
     if (appId != null && appId.toString()) details.appId = appId.toString()
     return details + extra
 }
@@ -30244,8 +30955,9 @@ private def _renderValidationError(id, toolName, reactiveToolName, args, String 
                 [details: _toolLogDetails(reactiveToolName, toolName, args)])
         }
     }
+    String joint = text =~ /[.!?]\s*$/ ? ' ' : '. '
     def failure = [success: false, isError: true, tool: _externalToolName(reactiveToolName as String),
-                   error: hint ? "${text} ${hint}".toString() : text, __validation: true]
+                   error: hint ? "${text}${joint}${hint}".toString() : text, __validation: true]
     _mrtrAttachLedger(failure, rec)
     return _renderToolResult(id, toolName, reactiveToolName, args,
         _mrtrMarkRejoined(failure, rejoined), true)
@@ -30309,7 +31021,7 @@ private def _renderToolResult(id, toolName, reactiveToolName, args, result, bool
     int wireBytes = candidateJson.getBytes("UTF-8").length
     final int responseSizeLimit = _responseSizeLimitBytes()
     if (wireBytes > responseSizeLimit) {
-        mcpLog("warn", "server", "Tool ${reactiveToolName} response too large (${wireBytes} > ${responseSizeLimit} bytes) -- returning response_too_large envelope", null, [
+        mcpLog("warn", "server", "Tool ${reactiveToolName} response too large (${wireBytes} > ${responseSizeLimit} bytes) -- returning responseTooLarge envelope", null, [
             details: _toolLogDetails(reactiveToolName, toolName, args, [bytes: wireBytes, limit: responseSizeLimit])
         ])
         String tooLarge = groovy.json.JsonOutput.toJson(
@@ -30324,7 +31036,10 @@ private String _accessTokenRedactedMarker() { return "***redacted (access token)
 private boolean _redactsAccessTokens() { settings.redactAccessTokens == true || callerClient != null }
 private boolean _redactsCredentials() { settings.redactCredentials != false || callerClient != null }
 private String _appConfigRedactedMarker() { return "***redacted (password)***" }
-private boolean _isRedactionMarker(value) { value instanceof CharSequence && value.toString() == _appConfigRedactedMarker() }
+private boolean _isRedactionMarker(value) {
+    if (value instanceof Collection) return value.any { _isRedactionMarker(it) }
+    value instanceof CharSequence && (value.toString().contains(_appConfigRedactedMarker()) || value.toString().contains(_accessTokenRedactedMarker()))
+}
 private boolean _appConfigMasksSetting(name, type, value) { _redactsCredentials() && _appConfigIsSecretSetting(name, type, value) }
 private boolean _appConfigIsSecretSetting(name, type, value) {
     if (_appConfigEmptyValue(value)) return false
@@ -30346,7 +31061,8 @@ private boolean _appConfigSecretName(name) {
     if (raw ==~ /(?i)access_?token/) return false
     String lower = raw.toLowerCase()
     if (!(lower.contains("pass") || lower.contains("pwd") || lower.contains("secret") || lower.contains("token") ||
-          lower.contains("key") || lower.contains("credential") || lower.contains("psk") || lower.contains("pin") || lower.contains("code"))) return false
+          lower.contains("key") || lower.contains("credential") || lower.contains("psk") || lower.contains("pin") || lower.contains("code") ||
+          lower.contains("psw") || lower.contains("cookie") || lower.contains("session") || lower.contains("bearer"))) return false
     String spaced = raw.replaceAll(/([a-z0-9])([A-Z])/, '$1 $2').replaceAll(/([A-Z]+)([A-Z][a-z])/, '$1 $2')
     List words = spaced.toLowerCase().split(/[^a-z]+/).findAll { part -> part }
     Set metadata = ["count", "counter", "cnt", "expiry", "expires", "expire", "expired", "expiration", "time",
@@ -30367,7 +31083,8 @@ private boolean _appConfigSecretName(name) {
         boolean hit = w.contains("password") || w.contains("passwd") || w.contains("passphrase") ||
             w.contains("passcode") || w.contains("pwd") || w.contains("apikey") || w.contains("privatekey") ||
             w.contains("accesskey") || (w.contains("secret") && !w.startsWith("secretar")) ||
-            w.endsWith("token") || w.endsWith("tokens") || w.startsWith("credential") || w == "psk" ||
+            w.endsWith("token") || w.endsWith("tokens") || w.startsWith("credential") || w == "psk" || w == "psw" ||
+            w.endsWith("cookie") || w.endsWith("cookies") || w == "session" || w == "sessions" || w.startsWith("bearer") ||
             (w == "pass" && prev != "by" && (next == null || next in ["word", "phrase", "code", "key"])) ||
             (keyQualifiers.contains(w) && (next == "key" || next == "keys")) ||
             (w in ["pin", "pins", "pincode", "pincodes"] && (qualified ? !(prev in boardPins) : !(prev in hardwarePins))) ||
@@ -30390,11 +31107,13 @@ private boolean _appConfigQualifiedSuffix(String word, Set qualifiers) {
 private def _redactAccessTokens(value) {
     String marker = _accessTokenRedactedMarker()
     if (value instanceof Map) {
+        boolean tokenRow = value.name?.toString() ==~ /(?i)access_?token/ && value.containsKey('value')
         return value.collectEntries { k, v ->
             if (k?.toString() == "clientTokens" && v instanceof Map) {
                 return [(k): v.collectEntries { id, c -> [(id): (c instanceof Map) ? c + [token: marker] : marker] }]
             }
-            boolean tokenKey = k?.toString() ==~ /(?i)access_?token/
+            boolean tokenKey = k?.toString() ==~ /(?i)access_?token/ || (tokenRow && k == 'value')
+            if (tokenKey && v instanceof Map && v.value instanceof CharSequence) return [(k): v + [value: marker]]
             [(k): (tokenKey && v instanceof CharSequence) ? marker : _redactAccessTokens(v)]
         }
     }
@@ -30403,7 +31122,7 @@ private def _redactAccessTokens(value) {
         String text = value.toString()
         boolean clientTokens = text.contains("clientTokens")
         if (!clientTokens && !text.toLowerCase().contains("access")) return value
-        String masked = text.replaceAll(/(?i)(access_token=)[^&\s"'<>#]+/, '$1' + marker)
+        String masked = text.replaceAll(/(?i)(access_?token=)(?!\*\*\*redacted|\$)[^&\s"'<>#]+/, '$1' + marker)
                             .replaceAll(/(?i)("access_?token"\s*:\s*")[^"]*(")/, '$1' + marker + '$2')
         return clientTokens ? masked.replaceAll(/("token"\s*:\s*")[^"]*(")/, '$1' + marker + '$2') : masked
     }
@@ -30424,7 +31143,7 @@ def _resumableBudgetExceeded(Long requestT0) {
 }
 def _responseTooLargeEnvelope(String toolName, int actualBytes, int limitBytes) {
     return [
-        response_too_large: true,
+        responseTooLarge: true,
         truncated: true,
         estimatedBytes: actualBytes,
         sizeLimitBytes: limitBytes,
@@ -30460,11 +31179,13 @@ def _responseTooLargeSuggestion(String toolName) {
         case "hub_get_source":
             return "Source file exceeds the inline cap. Use offset/length to read it in chunks, use hub_list_files / hub_read_file via the File Manager bridge, or fetch the source from version control instead."
         case "hub_set_rule":
-            return "operation:'read': page one section, args:{sections:['actions'], cursor:'', limit:50}, and follow nextCursor. A create/update/form write was applied before its response was measured: do NOT resend it. Find a created rule with hub_list_rules(labelFilter:<name>); confirm what landed with hub_set_rule(operation:'read', rule_id, args:{sections:[...]}). An update's pre-edit backup, when pre-edit backups are on, is listed by hub_list_backups(scope:'source'). Smaller batches keep write responses under the cap."
+            return "operation:'read': page one section, args:{sections:['actions'], cursor:'', limit:50}, and follow nextCursor. A create/update/form write was applied before its response was measured: do NOT resend it. Find a created rule with hub_list_rules(labelFilter:<name>); confirm what landed with hub_set_rule(operation:'read', ruleId, args:{sections:[...]}). An update's pre-edit backup, when pre-edit backups are on, is listed by hub_list_backups(scope:'source'). Smaller batches keep write responses under the cap."
+        case "hub_get_rule":
+            return "For a Rule Machine rule or Button Rule, page one section at a time, localVariables included: sections:['localVariables'], cursor:'', limit:20, then follow nextCursor; a smaller limit returns fewer rows per page, and health returns with every page. A Basic Rule's settings come back whole: read them with hub_get_app_config(appId, includeSettings: true)."
         case "hub_get_hub_mesh":
-            return "This tool has no filters or pagination -- the payload is driven by the shared/linked device and hub-variable lists on a large multi-hub mesh. Read the full device inventory via hub_list_devices (which does paginate) instead; note include_token is off by default and does not affect size."
+            return "This tool has no filters or pagination -- the payload is driven by the shared/linked device and hub-variable lists on a large multi-hub mesh. Read the full device inventory via hub_list_devices (which does paginate) instead; note includeToken is off by default and does not affect size."
         default:
-            mcpLog("info", "server", "response_too_large for tool ${toolName} hit the generic suggestion branch -- consider adding a specific case", null, [details: [tool: toolName]])
+            mcpLog("info", "server", "responseTooLarge for tool ${toolName} hit the generic suggestion branch -- consider adding a specific case", null, [details: [tool: toolName]])
             return "Narrow your query (filters, smaller limit, or projection of fields) or pass cursor if this tool supports pagination."
     }
 }
@@ -30575,7 +31296,7 @@ def getGatewayConfig() {
             tools: ["hub_list_variables", "hub_get_variable", "hub_set_variable", "hub_create_variable", "hub_delete_variable", "hub_create_connector", "hub_delete_connector"],
             summaries: [
                 hub_list_variables: "List all hub variables (with type, connector and Hub Mesh sharing) and rule-engine variables. Args: type, cursor",
-                hub_get_variable: "Get a variable's value + metadata (type, deviceId, attribute). includeDependents=true also lists the apps that reference a hub variable plus its connector and Hub Mesh details. Change history: hub_get_logs(mode='locationEvents'). Args: name, includeDependents?",
+                hub_get_variable: "Get a variable's value + metadata (type, deviceId, attribute). includeDependents=true also lists the apps that reference a hub variable plus its connector and Hub Mesh details. Change history: hub_get_logs(mode='locationEvents', pattern='^variable:\\Q<name>\\E\$'). Args: name, includeDependents?",
                 hub_set_variable: "Set an existing variable's value, or add to a Number/Decimal hub variable atomically. Falls back to rule_engine namespace when no hub var matches. meshShared shares a hub variable over Hub Mesh. Args: name, value | increment, meshShared?",
                 hub_create_variable: "Create a new hub variable, or several at once. Single: name, type (Number|Decimal|String|Boolean|DateTime), value, confirm=true. Bulk: variables=[{name,type,value},...], confirm=true (mutually exclusive with the single form)",
                 hub_delete_variable: "Permanently delete a variable (DESTRUCTIVE — also removes its connector if any). Args: name, confirm=true, [force=true if apps or rules use it]",
@@ -30638,7 +31359,7 @@ def getGatewayConfig() {
                 hub_list_backups: "List backups. scope=source (code) | hub_local | hub_cloud | hub | all (hub scopes also return the automatic-backup schedule and network-share settings). Args: scope?, cursor?",
                 hub_get_backup: "Get source from a backup. Args: backupKey",
                 hub_list_device_dependents: "List all apps that reference a device (Room Lighting, Rule Machine, Groups, etc.). Args: deviceId",
-                hub_get_app_config: "Read an installed app's configuration page (sections, inputs, current values), its form controls and the pages it links to (page.hrefs). Works for Rule Machine, Room Lighting, Basic Rules, HPM, etc. Args: appId, pageName?, includeSettings?, summary?",
+                hub_get_app_config: "Read an installed app's configuration page (sections, inputs, current values), its form controls and the pages it links to (page.hrefs). Works for Rule Machine, Room Lighting, Basic Rules, HPM, etc. includeStatus adds the app's state, subscriptions and scheduled jobs. Args: appId, pageName?, includeSettings?, includeStatus?, summary?",
                 hub_list_hpm_packages: "List all HPM-tracked packages (name, version, beta flag, apps, drivers, files). includeDrift=true surfaces missing-required/orphan components. Args: hpmAppId?, includeDrift?, packageFilter?"
             ],
             searchHints: [
@@ -30676,9 +31397,9 @@ def getGatewayConfig() {
             summaries: [
                 hub_create_app: "Install new app code (source|sourceFile|importUrl), OR with codeAppId=<id> create a running instance from already-installed code (mutually exclusive). To save context prefer importUrl (hub fetches the source itself) or hub_write_file + sourceFile; inline source for stubs only. confirm=true",
                 hub_create_driver: "Install new driver. To save context prefer importUrl (hub fetches the source) or hub_write_file + sourceFile; inline source for stubs only. For 1: source|sourceFile|importUrl. For >1: USE BULK (single round-trip: installs=[{source|sourceFile|importUrl},...]). confirm=true",
-                hub_update_app: "Modify existing app code (CRITICAL), and/or enable OAuth on it. To save context prefer importUrl (hub fetches the source itself) or hub_write_file + sourceFile over inline source. Args: appId, source|sourceFile|importUrl|resave, oauth ({enabled,client_id?,client_secret?,refresh_secret?} -- enable/configure OAuth, returns the clientId/secret), confirm=true",
+                hub_update_app: "Modify existing app code (CRITICAL), and/or enable OAuth on it. To save context prefer importUrl (hub fetches the source itself) or hub_write_file + sourceFile over inline source. Args: appId, source|sourceFile|importUrl|resave, oauth ({enabled,clientId?,clientSecret?,refreshSecret?} -- enable/configure OAuth, returns the clientId/secret), confirm=true",
                 hub_update_driver: "Modify existing driver code (CRITICAL). For 1 driver: driverId+source|sourceFile|importUrl|resave. For >1 drivers: USE BULK (single round-trip: updates=[{driverId,sourceFile|importUrl},...]). To save context prefer importUrl (hub fetches) or hub_write_file + sourceFile over inline. confirm=true",
-                hub_delete_item: "Permanently delete an app/driver/library (DESTRUCTIVE, auto-backs up). Args: type (app|driver|library), item_id, confirm=true",
+                hub_delete_item: "Permanently delete an app/driver/library (DESTRUCTIVE, auto-backs up). Args: type (app|driver|library), itemId, confirm=true",
                 hub_create_library: "Install new Groovy library (#include namespace.Name). To save context prefer importUrl (hub fetches the source) or hub_write_file + sourceFile; inline source for stubs only. Args: source|sourceFile|importUrl, confirm=true",
                 hub_update_library: "Modify existing library code. To save context prefer importUrl (hub fetches) or hub_write_file + sourceFile over inline. Args: libraryId, source|sourceFile|importUrl|resave, confirm=true",
                 hub_install_bundle: "Install a code bundle (.zip) from a URL the way HPM does (hub fetches+unpacks into Libraries/Apps/Drivers Code); returns the new bundleId. Args: importUrl (zip), installer?, confirm=true",
@@ -30702,7 +31423,7 @@ def getGatewayConfig() {
             description: "The hub's Logs page and MCP log settings: log history, device/app runtime stats, cloud calls, location and hub events, scheduled and running jobs, hub actions, the MCP log, deleting a scheduled job, and the MCP log level. (Device and app event history: use hub_list_device_events.)",
             tools: ["hub_get_logs", "hub_delete_logs", "hub_set_log_level"],
             summaries: [
-                hub_get_logs: "Read Logs page tabs or the MCP log. Args: mode (one tab or a list: past default, devices, apps, cloudCalls, locationEvents, hubEvents, scheduledJobs, runningJobs, hubActions, mcp, status), level, deviceId|appId, pattern/patterns, since/until, sortBy, limit, cursor, pageSize (50 per tab when several are listed)",
+                hub_get_logs: "Read Logs page tabs or the MCP log. Args: mode (one tab or a list: past default, devices, apps, cloudCalls, locationEvents, hubEvents, scheduledJobs, runningJobs, hubActions, mcp, status), level, deviceId|appId, pattern/patterns, since/until, sortBy (devices/apps only), limit, cursor, pageSize (50 per tab when several are listed); each mode takes its own subset",
                 hub_delete_logs: "Clear the MCP log, delete one scheduled job like the Logs page's Delete button, or reset the hub's app runtime statistics (the per-app load limiter's busy counter); past logs have no delete, only the reboot's log purge: hub_reboot(confirm=true, purgeLogs=true). Args: mode (mcp|scheduledJobs|appRuntimeStats), jobId, confirm",
                 hub_set_log_level: "Set minimum log level threshold. Args: level (debug/info/warn/error)"
             ],
@@ -30720,7 +31441,7 @@ def getGatewayConfig() {
                 hub_get_memory_history: "Get free OS memory and CPU load history. Returns most recent entries with summary stats. Args: limit (default 100, 0 for all). Requires Read master",
                 hub_call_gc: "Force JVM garbage collection to reclaim memory. Returns before/after free memory. Requires the Write master",
                 hub_get_device_health: "Check device staleness; run network diagnostics: ICMP-ping arbitrary IPs (router, NAS, server), traceroute to one IPv4, WAN download speedtest; and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts (max 5 IPv4), pingCount (1-5), tracerouteHost (IPv4), speedtest (bool), identifyHub",
-                hub_get_radio_details: "Z-Wave/Zigbee/Matter radio info + the read-only radio surface (topology, per-node state, status pollers, channel scan, SmartStart, firmware lists, Zigbee last-message times, Z-Wave backup jobs, Matter Wi-Fi). Args: radio (zwave|zigbee|matter, omit for Z-Wave+Zigbee), node_id?, include_topology/status/logs/channel_scan/smartstart/firmware/devices?, backup_job_id?. Requires Read master",
+                hub_get_radio_details: "Z-Wave/Zigbee/Matter radio info + the read-only radio surface (topology, per-node state, status pollers, channel scan, SmartStart, firmware lists, Zigbee last-message times, Z-Wave backup jobs, Matter Wi-Fi). Args: radio (zwave|zigbee|matter, omit for Z-Wave+Zigbee), nodeId?, includeTopology/includeStatus/includeLogs/includeChannelScan/includeSmartStart/includeFirmware/includeDevices?, backupJobId?. Requires Read master",
                 hub_list_captured_states: "List saved device state snapshots",
                 hub_delete_captured_state: "Delete a captured state by stateId, or ALL captured states when stateId is omitted. Args: stateId (optional)"
             ],
@@ -30738,12 +31459,12 @@ def getGatewayConfig() {
             description: "Manage the Z-Wave, Zigbee, and Matter radios: configure (enable/disable, region, channel, power, Z-Wave JS stack) and run lifecycle operations (repair, inclusion/exclusion, node maintenance, replace/remove, Z-Wave JS re-interview/link test/CC commands, Z-Wave network backup and import, Zigbee reboot/rebuild/scan, Matter pair/cancel/window). Reads live in hub_get_radio_details (also in hub_read_diagnostics). DESTRUCTIVE resets + firmware flashes live in hub_manage_destructive_ops (hub_call_destructive_ops).",
             tools: ["hub_get_radio_details", "hub_set_zwave", "hub_set_zigbee", "hub_call_zwave", "hub_call_zigbee", "hub_call_matter"],
             summaries: [
-                hub_get_radio_details: "Z-Wave/Zigbee/Matter radio info + read-only radio surface (topology, per-node state, status pollers, channel scan, SmartStart, firmware lists, Zigbee last-message times, Z-Wave backup jobs, Matter Wi-Fi). Args: radio?, node_id?, include_topology/status/logs/channel_scan/smartstart/firmware/devices?, backup_job_id?",
-                hub_set_zwave: "Configure the Z-Wave radio: enable/disable, region, long-range channel, or switch the stack to/from Z-Wave JS (reboots). Args: enabled?, region?, long_range_channel?, zwave_js?, confirm (to disable or switch stacks)",
-                hub_set_zigbee: "Configure the Zigbee radio (idempotent): enable/disable, channel + power, radio settings (rebuild-on-reboot, ping-inactive), per-device keep-alive ping. Args: enabled?, channel?, power_level?, rebuild_on_reboot?, ping_inactive?, ping_device?, confirm (to disable)",
-                hub_call_zwave: "Z-Wave lifecycle ops. Args: action (repair_start/cancel, repair_node, inclusion_start/stop, grant_keys/grant_code, exclusion_start/stop ⚠️, node_refresh/rediscover/reinitialize, refresh_stats, node_replace, node_replace_stop, node_remove ⚠️, antenna_test_start/continue, smartstart_delete; Z-Wave JS: reinterview, link_test_start/stop, cc_command ⚠️, local_backup_create/download/import/keys), node_id? (per-node), confirm (exclusion_start/node_remove/link_test_start/cc_command/local_backup_download/local_backup_import)",
+                hub_get_radio_details: "Z-Wave/Zigbee/Matter radio info + read-only radio surface (topology, per-node state, status pollers, channel scan, SmartStart, firmware lists, Zigbee last-message times, Z-Wave backup jobs, Matter Wi-Fi). Args: radio?, nodeId?, includeTopology/includeStatus/includeLogs/includeChannelScan/includeSmartStart/includeFirmware/includeDevices?, backupJobId?",
+                hub_set_zwave: "Configure the Z-Wave radio: enable/disable, region, long-range channel, or switch the stack to/from Z-Wave JS (reboots). Args: enabled?, region?, longRangeChannel?, zwaveJs?, confirm (to disable or switch stacks)",
+                hub_set_zigbee: "Configure the Zigbee radio (idempotent): enable/disable, channel + power, radio settings (rebuild-on-reboot, ping-inactive), per-device keep-alive ping. Args: enabled?, channel?, powerLevel?, rebuildOnReboot?, pingInactive?, pingDevice?, confirm (to disable)",
+                hub_call_zwave: "Z-Wave lifecycle ops. Args: action (repair_start/cancel, repair_node, inclusion_start/stop, grant_keys/grant_code, exclusion_start/stop ⚠️, node_refresh/rediscover/reinitialize, refresh_stats, node_replace, node_replace_stop, node_remove ⚠️, antenna_test_start/continue, smartstart_delete; Z-Wave JS: reinterview, link_test_start/stop, cc_command ⚠️, local_backup_create/download/import/keys), nodeId? (per-node), confirm (exclusion_start/node_remove/link_test_start/cc_command/local_backup_download/local_backup_import)",
                 hub_call_zigbee: "Zigbee ops. Args: action (radio_reboot, rebuild_network, channel_scan)",
-                hub_call_matter: "Matter ops. Args: action (enable/disable — needs hub reboot, pair, cancel_pair, open_pairing_window), setup_code? + wifi_ssid?/wifi_password? (pair), node_id? (cancel_pair/open_pairing_window), confirm (disable)"
+                hub_call_matter: "Matter ops. Args: action (enable/disable — needs hub reboot, pair, cancel_pair, open_pairing_window), setupCode? + wifiSsid?/wifiPassword? (pair), nodeId? (cancel_pair/open_pairing_window), confirm (disable)"
             ],
             searchHints: [
                 hub_get_radio_details: "zwave zigbee matter thread fabric mesh network firmware channel pan coordinator radio commissioned node topology smartstart status read zwave js interview last message stale wifi backup job",
@@ -30774,7 +31495,7 @@ def getGatewayConfig() {
             description: "Read-only hub health, logs, and diagnostics: the Logs page (log history, runtime stats, cloud calls, location and hub events, jobs, hub actions), the MCP log, hub metrics, free-memory/CPU history, device health/staleness, Z-Wave/Zigbee radio details, and saved state snapshots. All operations are read-only; the matching writes (gc, Z-Wave repair, clear the MCP log, delete a scheduled job, set log level, delete snapshots) live in hub_manage_logs / hub_manage_diagnostics.",
             tools: ["hub_get_logs", "hub_get_metrics", "hub_get_memory_history", "hub_get_device_health", "hub_get_radio_details", "hub_list_captured_states"],
             summaries: [
-                hub_get_logs: "Read Logs page tabs or the MCP log. Args: mode (one tab or a list: past default, devices, apps, cloudCalls, locationEvents, hubEvents, scheduledJobs, runningJobs, hubActions, mcp, status), level, deviceId|appId, pattern/patterns, since/until, sortBy, limit, cursor, pageSize (50 per tab when several are listed)",
+                hub_get_logs: "Read Logs page tabs or the MCP log. Args: mode (one tab or a list: past default, devices, apps, cloudCalls, locationEvents, hubEvents, scheduledJobs, runningJobs, hubActions, mcp, status), level, deviceId|appId, pattern/patterns, since/until, sortBy (devices/apps only), limit, cursor, pageSize (50 per tab when several are listed); each mode takes its own subset",
                 hub_get_metrics: "Get hub metrics (memory, temp, DB) with CSV trend history + the hub's own health alerts (radio offline, backup failures, low memory, DB bloat, safeMode). Read-only by default; pass recordSnapshot=true to also append a snapshot to the File Manager. Args: recordSnapshot?, trendPoints?",
                 hub_get_memory_history: "Get free OS memory and CPU load history with summary stats. Args: limit",
                 hub_get_device_health: "Check device staleness; run network diagnostics (ICMP-ping arbitrary IPs, traceroute to one IPv4, WAN download speedtest); and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts, pingCount, tracerouteHost, speedtest, identifyHub",
@@ -30792,46 +31513,42 @@ def getGatewayConfig() {
         ],
         hub_read_rules: [
             description: "Read-only inspection of automation rules: list/inspect MCP custom rules (legacy engine), list native Rule Machine rules + check rule health, and list/read Visual Rules Builder rules. All operations are read-only; rule writes live in hub_manage_custom_rules, hub_manage_rule_machine, and hub_manage_native_rules_and_apps.",
-            tools: ["hub_get_custom_rule", "hub_test_custom_rule", "hub_list_rules", "hub_get_rule_health", "hub_list_rule_local_variables", "hub_get_visual_rule"],
+            tools: ["hub_get_custom_rule", "hub_test_custom_rule", "hub_list_rules", "hub_get_rule", "hub_get_visual_rule"],
             summaries: [
                 hub_get_custom_rule: "List MCP custom rules (omit ruleId) or get one rule's detail; detailed=true (with ruleId) adds diagnostics. Args: ruleId?, detailed?, cursor?",
                 hub_test_custom_rule: "Dry-run an MCP custom rule without executing actions. Args: ruleId",
-                hub_list_rules: "List all native Rule Machine rules (RM 4.x + 5.x) with IDs and labels",
-                hub_get_rule_health: "Inspect a rule (Rule Machine OR Visual Rules Builder) for broken state — compiled `broken` boolean / graph validationErrors, plus BROKEN markers, configPage errors, multiple-flag corruption. Args: appId, source? (auto|ruleBuilderJson|configPage)",
-                hub_list_rule_local_variables: "List a Rule Machine rule's local variables with their current values. Distinct from hub_list_variables (hub globals). Args: appId",
+                hub_list_rules: "List the Rule Machine 5.x rules with IDs, labels and status. Button Rules are listed by hub_list_apps and Visual Rules by hub_get_visual_rule",
+                hub_get_rule: "Read one Rule Machine rule, Button Rule or Basic Rule without opening its page: its health (broken, broken rows by native id, paused, stopped, private boolean, disabled rows, block structure, live subscription and job counts) and, for a Rule Machine 5.1 rule or Button Rule, its actions, conditions, triggers, expressions, settings and local variables; a Basic Rule's settings. Any other app returns its health alone. Args: ruleId, sections?, cursor?, limit?",
                 hub_get_visual_rule: "List Visual Rules Builder rules (omit appId) or read one rule's full JSON definition + format. Args: appId?"
             ],
             searchHints: [
                 hub_get_custom_rule: "read fetch inspect list show custom mcp sandbox rule automation diagnostics",
                 hub_test_custom_rule: "simulate preview validate check automation custom dry run",
                 hub_list_rules: "rule machine rules native builtin automation list enumerate",
-                hub_get_rule_health: "broken validate inspect rule health diagnostic broken trigger broken action multiple flag corruption visual rules builder button controller basic rule classic app validationErrors",
-                hub_list_rule_local_variables: "rule local variables list allLocalVars per-rule variable name type value rule machine RM setLocalVariable",
+                hub_get_rule: "read get show inspect rule machine rule document actions conditions triggers expressions settings local variables allLocalVars broken validate health diagnostic broken trigger broken action stopped paused private boolean disabled actions visual rules builder button controller basic rule classic app validationErrors",
                 hub_get_visual_rule: "visual rules builder VRB read list show inspect automation json definition when then else nodes graph"
             ]
         ],
         hub_manage_native_rules_and_apps: [
             description: "Native app lifecycle and Rule Machine control. Use hub_set_rule for native RM read/create/update/form operations, and the dedicated tools to delete/clone/export/import apps or run/pause rules. Confirmed writes require a recent hub backup; inspect partial outcomes and native health before retrying. hub_set_native_app creates, updates and drives the forms of every other classic app.",
-            tools: ["hub_set_native_app", "hub_set_rule", "hub_list_rules", "hub_call_rule", "hub_set_rule_paused", "hub_set_rule_private_boolean", "hub_set_app_disabled", "hub_delete_native_app", "hub_clone_native_app", "hub_export_native_app", "hub_import_native_app", "hub_get_rule_health"],
+            tools: ["hub_set_native_app", "hub_set_rule", "hub_list_rules", "hub_call_rule", "hub_set_rule_private_boolean", "hub_set_app_disabled", "hub_delete_native_app", "hub_clone_native_app", "hub_export_native_app", "hub_import_native_app", "hub_get_rule"],
             summaries: [
-                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, rule_id?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
-                hub_list_rules: "List all Rule Machine rules (RM 4.x + 5.x) with IDs and labels (uses RMUtils — RM only)",
-                hub_call_rule: "Trigger an RM rule lifecycle verb. Args: ruleId (id or array of ids), action (rule/actions/stop/start, default rule). rule uses RMUtils; actions clicks runAction; stop/start toggle stopRule (start re-initializes the rule).",
-                hub_set_rule_paused: "Pause or resume one or more RM rules in one call (RMUtils). Args: ruleId (id or array of ids), paused (true=pause, false=resume)",
-                hub_set_rule_private_boolean: "Set the private boolean of one or more RM rules (RMUtils). Args: ruleId (id or array of ids), value (bool)",
-                hub_set_native_app: "Create, update or drive the native forms of classic apps (Room Lighting, Button Controller and Button Rule, Basic Rule, Notifier, Groups and Scenes, Thermostat Scheduler and Controller, user and community apps). Args: operation?, app_id?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas. Rule Machine rules use hub_set_rule.",
+                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, ruleId?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
+                hub_list_rules: "List the Rule Machine 5.x rules with IDs, labels and status. Button Rules are listed by hub_list_apps and Visual Rules by hub_get_visual_rule",
+                hub_call_rule: "Run the actions of one or more rules, or stop, start, pause or resume them, through each rule's own page buttons (a Visual Rule: pause, resume, and actions on a 2.0 rule). Args: ruleId (id or array of ids), action (actions/stop/start/pause/resume, required)",
+                hub_set_rule_private_boolean: "Set the private boolean of one or more Rule Machine rules or Button Rules. Args: ruleId (id or array of ids), value (bool)",
+                hub_set_native_app: "Create, update or drive the native forms of classic apps (Room Lighting, Button Controller and Button Rule, Basic Rule, Notifier, Groups and Scenes, Thermostat Scheduler and Controller, user and community apps). Args: operation?, appId?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas. Rule Machine rules use hub_set_rule.",
                 hub_delete_native_app: "Delete any classic native app (soft by default, force=true for hard). Auto-backs-up first. Args: appId, force (opt), confirm",
-                hub_set_app_disabled: "Enable or disable any installed app without deleting it (reversible red-X). Args: appId, disabled (bool). Read-back verified. For RM rules prefer hub_set_rule_paused.",
+                hub_set_app_disabled: "Enable or disable any installed app without deleting it (reversible red-X). Args: appId, disabled (bool). Read-back verified. For RM rules prefer hub_call_rule pause/resume.",
                 hub_clone_native_app: "Clone an existing rule/app via Hubitat's first-party appCloner (deep: child apps and pause state copy too, so a clone of an ACTIVE app lands ACTIVE). Cheaper than rebuilding from scratch via the wizard. Args: appId (alias sourceAppId), newName (opt), stageDisabled (opt: disable clone + every descendant immediately), confirm. Returns newAppId.",
                 hub_export_native_app: "Export a rule/app to its canonical JSON shape via Hubitat's first-party appCloner. Args: appId (alias sourceAppId), saveAs (opt File Manager filename). Returns the JSON content (and writes to File Manager if saveAs given).",
                 hub_import_native_app: "Create a new rule/app from a previously-exported JSON via Hubitat's first-party appCloner (the import lands ACTIVE). Args: jsonContent | fromFile, parentHintAppId (existing rule under the target parent — used to seed the cloner), newName (opt), stageDisabled (opt: disable import + every descendant immediately), confirm. Returns newAppId.",
-                hub_get_rule_health: "Inspect a rule (Rule Machine OR Visual Rules Builder) for broken state — compiled `broken` boolean / graph validationErrors, label *BROKEN*, **Broken Trigger** markers, configPage errors, multiple-flag corruption. Args: appId, source? (auto|ruleBuilderJson|configPage). Returns {ok, broken, source, ruleFormat, issues, ...}. Native documents perform independent compilation checks; visual writes attach health too."
+                hub_get_rule: "Read one Rule Machine rule, Button Rule or Basic Rule without opening its page: its health (broken, broken rows by native id, paused, stopped, private boolean, disabled rows, block structure, live subscription and job counts) and, for a Rule Machine 5.1 rule or Button Rule, its actions, conditions, triggers, expressions, settings and local variables; a Basic Rule's settings. Any other app returns its health alone. Args: ruleId, sections?, cursor?, limit?"
             ],
             searchHints: [
-                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, rule_id?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
+                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, ruleId?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
                 hub_list_rules: "rule machine rules native builtin automation list enumerate",
-                hub_call_rule: "trigger fire execute native rule machine rule",
-                hub_set_rule_paused: "pause resume disable enable stop unpause temporarily rule machine rule",
+                hub_call_rule: "trigger fire execute run actions stop start pause resume unpause native rule machine rule visual rule",
                 hub_set_rule_private_boolean: "private boolean flag rule machine rule condition",
                 hub_set_native_app: "create edit update modify change configure native classic app room lighting button controller button rule notifier groups scenes basic rule thermostat user community smartapp settings fields form page button",
                 hub_delete_native_app: "remove delete destroy native rule machine room lighting button controller basic rule notifier app",
@@ -30839,7 +31556,7 @@ def getGatewayConfig() {
                 hub_clone_native_app: "copy duplicate clone existing rule app appCloner template surgical edit",
                 hub_export_native_app: "export serialize download rule app json appCloner backup transfer canonical shape",
                 hub_import_native_app: "import restore upload create rule app from json appCloner backup transfer round trip",
-                hub_get_rule_health: "broken validate inspect rule health diagnostic broken trigger broken action multiple flag corruption visual rules builder button controller basic rule classic app validationErrors"
+                hub_get_rule: "read get show inspect rule machine rule document actions conditions triggers expressions settings local variables allLocalVars broken validate health diagnostic broken trigger broken action stopped paused private boolean disabled actions visual rules builder button controller basic rule classic app validationErrors"
             ]
         ],
         hub_manage_mcp: [
@@ -30860,7 +31577,7 @@ def getGatewayConfig() {
                 hub_get_device: "Inspect one device. Args: deviceId, mode? (summary/configuration/details), sections? (details mode), fields? (configuration/details field selector), cursor? (continue one oversized scalar), waitFor? (summary mode: block until an attribute matches). Configuration mode discovers editable fields, saved preferences, driver identity, and read status before an update.",
                 hub_list_device_events: "Recent device events, a time-windowed history (hoursBack, max 168), an absolute bookmark (since -- events after an exact timestamp; round-trip a returned date) with an optional end (until), per-app events (appId), or location and hub events (mode/HSM/hub-variable, reboots/low memory; omit deviceId/appId). Args: deviceId?, appId?, hoursBack?, since?, until?, attribute?, limit?",
                 hub_get_compatible_devices: "Search Hubitat's compatible-device catalog (brands/models + pairing/exclude/factory-reset instructions). Args: query?, brand?, protocol?, deviceType?, includeInstructions?, cursor?",
-                hub_get_hub_mesh: "Read Hub Mesh (hub-to-hub device/variable sharing on the LAN): enabled state, peer hubs, shared/linked devices + hub variables, sync interval, mode-following hub. Args: include_token?"
+                hub_get_hub_mesh: "Read Hub Mesh (hub-to-hub device/variable sharing on the LAN): enabled state, peer hubs, shared/linked devices + hub variables, sync interval, mode-following hub. Args: includeToken?"
             ],
             searchHints: [
                 hub_list_devices: "show all devices switches lights sensors locks state inventory enumerate context summary snapshot overview house whats on right now changed since room stale disabled virtual owned deviceIds wait until poll verify confirm batch multiple devices any all converge across",
@@ -30899,7 +31616,7 @@ def getGatewayConfig() {
             tools: ["hub_list_variables", "hub_get_variable"],
             summaries: [
                 hub_list_variables: "List all hub variables (with type, connector and Hub Mesh sharing) and rule-engine variables. Args: type, cursor",
-                hub_get_variable: "Get a variable's value + metadata (type, deviceId, attribute). includeDependents=true also lists the apps that reference a hub variable plus its connector and Hub Mesh details. Change history: hub_get_logs(mode='locationEvents'). Args: name, includeDependents?"
+                hub_get_variable: "Get a variable's value + metadata (type, deviceId, attribute). includeDependents=true also lists the apps that reference a hub variable plus its connector and Hub Mesh details. Change history: hub_get_logs(mode='locationEvents', pattern='^variable:\\Q<name>\\E\$'). Args: name, includeDependents?"
             ],
             searchHints: [
                 hub_list_variables: "show all global state connector variables",
@@ -30911,15 +31628,15 @@ def getGatewayConfig() {
             tools: ["hub_call_device_command", "hub_call_device_swap", "hub_call_device_replace", "hub_update_device", "hub_create_device", "hub_list_devices", "hub_get_device", "hub_list_device_events", "hub_get_hub_mesh", "hub_update_hub_mesh"],
             summaries: [
                 hub_call_device_command: "Send one device command, or batch up to 20 mixed commands in one call (commands cannot be combined with waitFor). Args: deviceId, command, parameters?, waitFor? | commands: [{deviceId, command, parameters?}]",
-                hub_call_device_swap: "Swap a device: apps/rules using from_device_id run on to_device_id's hardware afterwards (the hub exchanges the two identities). Args: from_device_id, to_device_id, confirm",
-                hub_call_device_replace: "Replace a dead device's hardware while KEEPING its id + all app/rule references (re-points to new_device_id; list_options=true reads compatible candidates). Args: old_device_id, new_device_id?, list_options?, confirm",
+                hub_call_device_swap: "Swap a device: apps/rules using fromDeviceId run on toDeviceId's hardware afterwards (the hub exchanges the two identities). Args: fromDeviceId, toDeviceId, confirm",
+                hub_call_device_replace: "Replace a dead device's hardware while KEEPING its id + all app/rule references (re-points to newDeviceId; listOptions=true reads compatible candidates). Args: oldDeviceId, newDeviceId?, listOptions?, confirm",
                 hub_update_device: "Change a device's Device Info fields, driver preferences, assistants or enabled state after hub_get_device(mode='configuration'). Args: deviceId, fields?, preferences?, confirm (for requiresConfirmation fields)",
                 hub_create_device: "Create a device from a driver-type id (hub_list_drivers include='all'); for LAN/integration/software drivers, NOT radio hardware (pair those). Args: deviceTypeId, label?, confirm",
                 hub_list_devices: "List devices with current states from the hub's Devices page; format='context' = plain-text house snapshot. Args: scope?, format?, labelFilter?, capabilityFilter?, roomFilter?, disabled?, staleHours?, changedSince?, stateFilter?, attributeNames?, fields?, limit?, cursor?, deviceIds?, waitFor? (needs deviceIds, max 20: block until an attribute matches, mode any/all)",
                 hub_get_device: "Inspect one device. Args: deviceId, mode? (summary/configuration/details), sections? (details mode), fields? (configuration/details field selector), cursor? (continue one oversized scalar), waitFor? (summary mode: block until an attribute matches). Configuration mode discovers editable fields and preference definitions/current values before an update.",
                 hub_list_device_events: "Recent device events, a time-windowed history, an absolute bookmark (since) with an optional end (until), per-app events (appId), or location and hub events (reboots, low memory). Args: deviceId?, appId?, hoursBack?, since?, until?, attribute?, limit?",
-                hub_get_hub_mesh: "Read Hub Mesh (hub-to-hub device/variable sharing on the LAN): enabled state, peer hubs, shared/linked devices + hub variables, sync interval, mode-following hub. Args: include_token?",
-                hub_update_hub_mesh: "Change Hub Mesh settings (enable/disable needs a hub reboot; per-device sharing is hub_update_device fields.meshEnabled). Args: enabled?, full_refresh_interval? (0/120/300/3600), mode_hub_id? ('none'=local modes), peer_hub_id?+peer_token?"
+                hub_get_hub_mesh: "Read Hub Mesh (hub-to-hub device/variable sharing on the LAN): enabled state, peer hubs, shared/linked devices + hub variables, sync interval, mode-following hub. Args: includeToken?",
+                hub_update_hub_mesh: "Change Hub Mesh settings (enable/disable needs a hub reboot; per-device sharing is hub_update_device fields.meshEnabled). Args: enabled?, fullRefreshInterval? (0/120/300/3600), modeHubId? ('none'=local modes), peerHubId?+peerToken?"
             ],
             searchHints: [
                 hub_call_device_command: "send command control turn on off set level dim lock unlock device run batch multiple several devices mixed commands ad hoc one call",
@@ -30936,28 +31653,24 @@ def getGatewayConfig() {
         ],
         hub_manage_rule_machine: [
             description: "Native Rule Machine authoring and runtime control. hub_set_rule provides read/create/update/form operations; call without operation for help or without confirm for a write-operation schema. Confirmed writes require a recent hub backup. Use hub_delete_native_app to delete a rule. Visual Rules Builder has dedicated tools; read-only rule diagnostics are in hub_read_rules.",
-            tools: ["hub_set_rule", "hub_list_rules", "hub_call_rule", "hub_set_rule_paused", "hub_set_rule_private_boolean", "hub_get_rule_health", "hub_list_rule_local_variables", "hub_delete_native_app", "hub_get_visual_rule", "hub_set_visual_rule", "hub_delete_visual_rule"],
+            tools: ["hub_set_rule", "hub_list_rules", "hub_call_rule", "hub_set_rule_private_boolean", "hub_get_rule", "hub_delete_native_app", "hub_get_visual_rule", "hub_set_visual_rule", "hub_delete_visual_rule"],
             summaries: [
-                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, rule_id?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
-                hub_list_rules: "List all Rule Machine rules (RM 4.x + 5.x) with IDs and labels (RMUtils — RM only)",
-                hub_call_rule: "Trigger an RM rule lifecycle verb. Args: ruleId (id or array of ids), action (rule/actions/stop/start, default rule)",
-                hub_set_rule_paused: "Pause or resume one or more RM rules in one call. Args: ruleId (id or array of ids), paused (true=pause, false=resume)",
-                hub_set_rule_private_boolean: "Set the private boolean of one or more RM rules. Args: ruleId (id or array of ids), value (bool)",
-                hub_get_rule_health: "Inspect a rule (Rule Machine OR Visual Rules Builder) for broken state — compiled `broken` boolean / graph validationErrors, BROKEN markers, configPage errors, multiple-flag corruption. Args: appId, source? (auto|ruleBuilderJson|configPage)",
-                hub_list_rule_local_variables: "List a Rule Machine rule's local variables with their current values. Distinct from hub_list_variables (hub globals). Args: appId",
+                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, ruleId?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
+                hub_list_rules: "List the Rule Machine 5.x rules with IDs, labels and status. Button Rules are listed by hub_list_apps and Visual Rules by hub_get_visual_rule",
+                hub_call_rule: "Run the actions of one or more rules, or stop, start, pause or resume them, through each rule's own page buttons (a Visual Rule: pause, resume, and actions on a 2.0 rule). Args: ruleId (id or array of ids), action (actions/stop/start/pause/resume, required)",
+                hub_set_rule_private_boolean: "Set the private boolean of one or more Rule Machine rules or Button Rules. Args: ruleId (id or array of ids), value (bool)",
+                hub_get_rule: "Read one Rule Machine rule, Button Rule or Basic Rule without opening its page: its health (broken, broken rows by native id, paused, stopped, private boolean, disabled rows, block structure, live subscription and job counts) and, for a Rule Machine 5.1 rule or Button Rule, its actions, conditions, triggers, expressions, settings and local variables; a Basic Rule's settings. Any other app returns its health alone. Args: ruleId, sections?, cursor?, limit?",
                 hub_delete_native_app: "Delete any classic native app incl. RM rules (soft by default, force=true for hard). Auto-backs-up first. Args: appId, force (opt), confirm.",
                 hub_get_visual_rule: "List Visual Rules Builder rules (omit appId) or read one rule's full JSON definition + format. Args: appId?",
                 hub_set_visual_rule: "Create or update a Visual Rules Builder rule — VRB is the primary rule engine; one JSON write with if/then/else gating. Use native document tools for supported RM structures. Args: appId (omit=create), name, definition, paused (opt), confirm.",
                 hub_delete_visual_rule: "Delete a Visual Rules Builder rule (type-gated; returns the pre-delete definition for recovery). Args: appId, confirm."
             ],
             searchHints: [
-                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, rule_id?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
+                hub_set_rule: "Read, create, update or use native Rule Machine forms. Args: operation?, ruleId?, args?, confirm?. Omit operation for help; unconfirmed writes return schemas.",
                 hub_list_rules: "rule machine rules native builtin automation list enumerate RM",
-                hub_call_rule: "trigger fire execute run native rule machine rule stop start",
-                hub_set_rule_paused: "pause resume disable enable stop unpause rule machine rule",
+                hub_call_rule: "trigger fire execute run actions native rule machine rule visual rule stop start pause resume unpause",
                 hub_set_rule_private_boolean: "private boolean flag rule machine rule condition",
-                hub_get_rule_health: "broken validate inspect rule health diagnostic broken trigger multiple flag corruption visual rules builder button controller basic rule classic app validationErrors",
-                hub_list_rule_local_variables: "rule local variables list allLocalVars per-rule variable name type value rule machine RM setLocalVariable",
+                hub_get_rule: "read get show inspect rule machine rule document actions conditions triggers expressions settings local variables allLocalVars broken validate health diagnostic broken trigger broken action stopped paused private boolean disabled actions visual rules builder button controller basic rule classic app validationErrors",
                 hub_delete_native_app: "remove delete destroy rule machine rule native app classic smartapp",
                 hub_get_visual_rule: "visual rules builder VRB read list show inspect automation json definition when then else nodes graph",
                 hub_set_visual_rule: "visual rules builder VRB create edit update make automation rule motion light contact alert schedule json primary engine if then else",
@@ -31139,7 +31852,7 @@ def getToolDisplayMeta() {
         hub_read_files: [title: "Read Files", summary: "Read-only File Manager access: list and read files."],
         hub_read_rooms: [title: "Read Rooms", summary: "Read-only room queries: list rooms and room details."],
         hub_read_rules: [title: "Read Rules", summary: "Read-only rule introspection: custom rules, Rule Machine rules, Visual Rules, rule health."],
-        hub_read_variables: [title: "Read Variables", summary: "Read-only hub-variable queries: list, get, recent changes."],
+        hub_read_variables: [title: "Read Variables", summary: "Read-only hub-variable queries: list variables and get one."],
         hub_read_dashboards: [title: "Read Dashboards", summary: "Read-only queries for Easy and legacy Hubitat® Dashboards: list and view config."],
         hub_manage_custom_rules: [title: "Manage Custom Rules", summary: "Create, update, delete, test, export, import, and clone custom-engine rules."],
         hub_manage_devices: [title: "Manage Devices", summary: "Control devices and update device properties, plus device queries."],
@@ -31247,6 +31960,7 @@ def handleGateway(gatewayName, toolName, toolArgs, reqT0 = null, boolean bpsChec
     if (required) {
         def missing = required.findAll { !safeArgs.containsKey(it) }
         if (missing && !getHiddenToolNames().contains(toolName)) {
+            _rejectUnknownArgs(toolName, safeArgs)
             def defMap = applyDescriptionTransform(getAllToolDefinitions(), false)
                 .collectEntries { [(it.name): it] }
             def toolDef = defMap[toolName]
@@ -31447,7 +32161,7 @@ def _rejectUnknownArgs(toolName, args) {
     throw new IllegalArgumentException("Unknown ${_externalToolName(toolName as String)} argument${unknown.size() == 1 ? '' : 's'}: ${unknown.sort().join(', ')}. Nothing was changed. ${allowed ? "Valid arguments: ${allowed.join(', ')}." : 'This tool takes no arguments.'}${toolName == 'hub_update_device' ? ' Note: device fields go in fields and driver preferences in preferences.' : ''}")
 }
 def _isDeviceReplaceOptionsOnlyCall(toolName, args) {
-    return toolName == 'hub_call_device_replace' && (args instanceof Map) && args.list_options == true
+    return toolName == 'hub_call_device_replace' && (args instanceof Map) && args.listOptions == true
 }
 def executeTool(toolName, args, boolean bpsChecked = false) {
     if (!loadLimiterRetryActive && !getGatewayConfig().containsKey(toolName)) {
@@ -31614,7 +32328,6 @@ def executeTool(toolName, args, boolean bpsChecked = false) {
         case "hub_list_hpm_packages": return toolListHpmPackagesWithDrift(args)
         case "hub_list_rules": return toolListRmRules(args)
         case "hub_call_rule": return toolRunRmRule(args)
-        case "hub_set_rule_paused": return toolSetRulePaused(args)
         case "hub_set_rule_private_boolean": return toolSetRmRuleBoolean(args)
         case "hub_set_native_app": return toolSetNativeApp(args)
         case "hub_set_app_disabled": return toolSetAppDisabled(args)
@@ -31622,8 +32335,7 @@ def executeTool(toolName, args, boolean bpsChecked = false) {
         case "hub_clone_native_app": return toolCloneNativeApp(args)
         case "hub_export_native_app": return toolExportNativeApp(args)
         case "hub_import_native_app": return toolImportNativeApp(args)
-        case "hub_get_rule_health": return toolCheckRuleHealth(args)
-        case "hub_list_rule_local_variables": return toolListRuleLocalVariables(args)
+        case "hub_get_rule": return toolGetNativeRule(args)
         case "hub_get_visual_rule": return toolGetVisualRule(args)
         case "hub_set_visual_rule": return toolSetVisualRule(args)
         case "hub_delete_visual_rule": return toolDeleteVisualRule(args)
@@ -31632,7 +32344,7 @@ def executeTool(toolName, args, boolean bpsChecked = false) {
         case "hub_create_dashboard": return _dashboardPublic(toolCreateDashboard(args))
         case "hub_update_dashboard": return _dashboardPublic(toolUpdateDashboard(args))
         case "hub_delete_dashboard": return toolDeleteDashboard(args)
-        case "hub_get_tool_guide": return toolGetToolGuide(args.section, args.cursor, [platform_api_search: args.platform_api_search, platform_api_page: args.platform_api_page])
+        case "hub_get_tool_guide": return toolGetToolGuide(args.section, args.cursor, [platformApiSearch: args.platformApiSearch, platformApiPage: args.platformApiPage])
         case "hub_search_tools": return toolSearchTools(args)
         case "hub_read_apps_code":
         case "hub_read_devices":
@@ -33577,12 +34289,23 @@ def _exceptionStack(Throwable e) {
     return ("${e.class.name}: ${e.message}\n" + (e.getStackTrace()?.take(5)?.collect { it.toString() }?.join("\n") ?: "")).toString()
 }
 private Integer normalizeRuleId(def ruleId) {
-    if (ruleId instanceof Number) return ruleId.toInteger()
+    Integer exact = _exactIntId(ruleId)
+    if (exact == null) throw new IllegalArgumentException("The app id must be a positive whole number within the hub's id range, got: ${_idShown(ruleId)}. Find app ids with hub_list_apps or hub_list_rules.")
+    return exact
+}
+String _idShown(Object id) {
+    try { if (new BigDecimal(id.toString().trim()).abs() > Integer.MAX_VALUE) return "a number outside the hub's id range" } catch (Exception ignored) { }
+    id instanceof CharSequence ? "'${id}'".toString() : id?.toString()
+}
+Integer _exactIntId(Object id) {
     try {
-        return ruleId.toString().trim() as Integer
-    } catch (NumberFormatException e) {
-        throw new IllegalArgumentException("ruleId must be an integer, got: ${ruleId}")
-    }
+        def s = id?.toString()?.trim()
+        if (!s) return null
+        def bd = new BigDecimal(s)
+        if (bd.stripTrailingZeros().scale() > 0) return null
+        int value = bd.intValueExact()
+        return value > 0 ? value : null
+    } catch (Exception ignored) { return null }
 }
 private Map _appTypeRegistry() {
     return [
@@ -33871,6 +34594,107 @@ private Map _rmFetchStatusJson(Integer appId) {
     }
     return parsed
 }
+Boolean _appStateFlag(Object value) {
+    if (value instanceof Boolean) return value
+    if (value == "true") return true
+    if (value == "false") return false
+    return null
+}
+Map _appStatusRead(Integer appId, Object fetched = null) {
+    def status = fetched ?: _rmFetchStatusJson(appId)
+    def rawState = status.appState
+    List appState
+    if (rawState == null) appState = []
+    else if (rawState instanceof List) appState = rawState
+    else if (rawState instanceof Map) appState = rawState.collect { k, v -> [name: k?.toString(), value: v] }
+    else throw new IllegalStateException("App ${appId}'s status page returned appState in an unexpected shape")
+    def sections = [eventSubscriptions: status.eventSubscriptions, scheduledJobs: status.scheduledJobs]
+    sections.each { key, value ->
+        if (value != null && !(value instanceof List)) throw new IllegalStateException("App ${appId}'s status page returned ${key} in an unexpected shape")
+    }
+    boolean settingsMalformed = !(status.appSettings instanceof List)
+    sections.appSettings = settingsMalformed ? null : status.appSettings
+    boolean maskTokens = _redactsAccessTokens()
+    [appStateMissing: rawState == null, appSettingsMalformed: settingsMalformed, appState: appState.findAll { it instanceof Map }.collect { row ->
+        String key = row.name?.toString()
+        def value = _appStateMasked(key, row.value)
+        if (maskTokens) value = _redactAccessTokens([(key): value]).get(key)
+        def masked = _ruleSecretsMasked(value, [names: [], codes: []])
+        masked == row.value ? [name: row.name, value: masked] : [name: row.name, value: masked, redacted: true]
+     }] + _appStatusLists(sections.eventSubscriptions, sections.scheduledJobs) + [
+     appSettings: (sections.appSettings ?: []).findAll { it instanceof Map }.collect { row ->
+        def ids = row.deviceIdsForDeviceList instanceof List ? row.deviceIdsForDeviceList : []
+        if (!ids && row.deviceList instanceof Map) ids = row.deviceList.keySet().toList()
+        [name: row.name?.toString(), type: row.type?.toString(), value: _appStateMasked(row.name?.toString(), row.value, row.type?.toString()), deviceIds: ids.collect { it.toString() }]
+     },
+     installedApp: [label: status.installedApp?.label?.toString(), disabled: status.installedApp?.disabled,
+                    typeName: status.installedApp?.appType?.name?.toString(), namespace: status.installedApp?.appType?.namespace?.toString()]]
+}
+private Object _appStateMasked(String name, Object value, String type = null, String parent = null) {
+    boolean secret = _appConfigMasksSetting(name, type, value) || (parent != null && _appConfigMasksSetting("${parent} ${name}".toString(), type, value))
+    if (secret) return _appConfigRedactedMarker()
+    String row = value instanceof Map && value.name instanceof CharSequence && value.containsKey('value') ? value.name.toString() : null
+    if (value instanceof Map) return value.collectEntries { k, v -> [(k): k == 'value' && row != null ? _appStateMasked(row, v) : _appStateMasked(k?.toString(), v, null, name)] }
+    if (value instanceof List) return value.collect { item -> _appStateMasked(name, item, null, parent) }
+    value
+}
+private Map _appStatusLists(Object subscriptions, Object jobs) {
+    Map lists = _ruleSecretsMasked([eventSubscriptions: _appStateMasked('eventSubscriptions', subscriptions ?: []), scheduledJobs: _appStateMasked('scheduledJobs', jobs ?: [])], [names: [], codes: []])
+    _redactsAccessTokens() ? _redactAccessTokens(lists) : lists
+}
+private Map _ruleLockParams(Map settings) {
+    List actions = settings.findAll { k, v -> k.toString() ==~ /cCmd\.\d+/ && v?.toString() == 'setCode' }.collect { k, v -> k.toString().substring(5) }
+    List names = actions ? settings.keySet().collect { it.toString() }.findAll { k -> actions.any { k ==~ /cpVal\d+\.${it}/ } } : []
+    [names: names, codes: names.collect { settings.get(it)?.toString() }.findAll { it ==~ /\d{4,}/ }]
+}
+private Object _ruleSecretsMasked(Object value, Map lock) {
+    boolean credentials = _redactsCredentials()
+    if (!credentials && !lock.texts) return value
+    String marker = _appConfigRedactedMarker()
+    List texts = (lock.texts ?: [:]).entrySet().sort { -it.key.toString().length() }
+    Closure walk
+    walk = { node, String key ->
+        if (credentials && node != null && key in lock.names) return marker
+        String row = node instanceof Map && node.name instanceof CharSequence && node.containsKey('value') ? node.name.toString() : null
+        if (node instanceof Map) return node.collectEntries { k, v -> [(k): walk.call(v, k == 'value' && row != null ? row : k?.toString())] }
+        if (node instanceof List) return node.collect { walk.call(it, key) }
+        if (!(node instanceof CharSequence)) return node
+        String text = node.toString()
+        if (credentials) {
+            def pair = text =~ /([?&;#])([^=&;\s"'<>#?]+)=([^&;\s"'<>#?]*)/
+            def stop = text =~ /[&\s"'<>#]/
+            StringBuilder out = new StringBuilder()
+            int pos = 0
+            while (pos < text.length() && pair.find(pos)) {
+                String name = pair.group(2)
+                boolean secret = !(name ==~ /(?i)access_?token/) && (name ==~ /(?i)(?:[\w.\-]*[_.\-])?(?:api_?key|key|token|secret|pass|passwd|password|pwd|auth|sig|signature|pin)/ || _appConfigSecretName(name))
+                int from = pair.start(3)
+                boolean masked = secret && text.startsWith('***redacted', from)
+                int end = (!secret || masked) ? pair.end() : (stop.find(from) ? stop.start() : text.length())
+                if (secret && !masked && end > from) out.append(text.substring(pos, from)).append(marker)
+                else { end = pair.end(); out.append(text.substring(pos, end)) }
+                pos = end
+            }
+            text = out.append(text.substring(pos)).toString()
+        }
+        if (credentials) text = text.replaceAll(/([A-Za-z][\w+.\-]{0,31}:\/\/[^\s:\/@?#"'<>]*:)[^\s\/?#"'<>]+(?=@)/) { all, pre -> "${pre}${marker}".toString() }
+        if (credentials && text =~ /\s/) lock.codes.each { code -> text = text.replaceAll('(?<![\\w.])' + java.util.regex.Pattern.quote(code) + '(?![\\w.])', marker) }
+        texts.each { entry -> String k = entry.key.toString(); text = k.size() < 4 ? text.replaceAll('(?<!\\w)' + java.util.regex.Pattern.quote(k) + '(?!\\w)', java.util.regex.Matcher.quoteReplacement(entry.value.toString())) : text.replace(k, entry.value.toString()) }
+        text
+    }
+    walk.call(value, null)
+}
+Map _appStatusFlagsRead(Integer appId) {
+    def raw = _rmFetchStatusJson(appId).appState
+    if (raw != null && !(raw instanceof Map) && !(raw instanceof List)) throw new IllegalStateException("App ${appId}'s status page returned appState in an unexpected shape")
+    List rows = raw instanceof Map ? raw.collect { k, v -> [name: k?.toString(), value: v] } : (raw ?: []).findAll { it instanceof Map }
+    [appStateMissing: raw == null, appState: rows.findAll { it.name?.toString() in ['paused', 'stopped', 'private'] }]
+}
+private Map _appStatusFlag(Map status, String name) {
+    if (status?.appStateMissing == true) return [present: false, value: null, missing: true]
+    def entry = (status?.appState ?: []).find { it?.name?.toString() == name }
+    [present: entry != null, value: entry == null ? null : _appStateFlag(entry.value)]
+}
 private Map _ruleCompiledState(Integer appId) {
     def text
     def readError = null
@@ -33885,17 +34709,14 @@ private Map _ruleCompiledState(Integer appId) {
                         paused: parsed.rulePaused instanceof Boolean ? parsed.rulePaused : null,
                         label: parsed.name?.toString()]
             }
-            if (parsed.containsKey("broken")) {
-                def pred = (parsed.containsKey("hasPredicate") || parsed.containsKey("predCapabs")) ?
-                    [hasPredicate: parsed.hasPredicate == true, predCapabs: parsed.predCapabs ?: []] : null
-                def reTokens = (parsed.eval instanceof Map) ? ((parsed.eval["0"] instanceof List) ? (parsed.eval["0"] as List).size() : 0) : null
-                Boolean nativePaused = parsed.paused instanceof Boolean ? parsed.paused :
-                    (!parsed.containsKey("paused") && parsed.broken instanceof Boolean && parsed.capabstrue instanceof Map && parsed.capabsfalse instanceof Map ? false : null)
-                return [ruleFormat: "rm", broken: parsed.broken == true, validationErrors: [],
+            boolean rmMaps = parsed.capabstrue instanceof Map && parsed.capabsfalse instanceof Map
+            if (parsed.containsKey("broken") || rmMaps) {
+                Boolean nativePaused = _appStateFlag(parsed.paused)
+                if (nativePaused == null && !parsed.containsKey("paused") && rmMaps) nativePaused = false
+                return [ruleFormat: "rm", broken: _appStateFlag(parsed.broken), validationErrors: [],
                         paused: nativePaused,
-                        predicate: pred, requiredExpressionTokens: reTokens,
                         actionList: (parsed.actionList instanceof List ? parsed.actionList : null),
-                        endpoint: "ruleBuilderJson"]
+                        state: parsed, endpoint: "ruleBuilderJson"]
             }
         }
     }
@@ -33944,14 +34765,14 @@ private List _rmStructuralIssuesFromSequence(List<Map> sequence) {
                 }
             }
         } else if (aType == "repeatActs") {
-            if (sType == "getRepeat" || sType == "getWhile") {
+            if (sType in ["getRepeat", "getWhile", "getUntil", "getRepeatWhile"]) {
                 stack << [kind: "repeat", openIdx: idx]
-            } else if (sType == "getStopRepeat") {
+            } else if (sType == "getEndRepeat") {
                 if (stack.isEmpty()) {
-                    issues << ("action ${idx} (End Repeat) has no matching Repeat — orphaned closer".toString())
+                    issues << ("action ${idx} (END-REP) has no matching Repeat — orphaned closer".toString())
                 } else if (stack[-1].kind != "repeat") {
                     def open = stack[-1]
-                    issues << ("action ${idx} (End Repeat) closes an IF block opened at action ${open.openIdx} — mismatched block closer".toString())
+                    issues << ("action ${idx} (END-REP) closes an IF block opened at action ${open.openIdx} — mismatched block closer".toString())
                     stack.removeAt(stack.size() - 1)
                 } else {
                     stack.removeAt(stack.size() - 1)
@@ -33961,7 +34782,7 @@ private List _rmStructuralIssuesFromSequence(List<Map> sequence) {
     }
     stack.each { open ->
         def label = open.kind == "if" ? "IF" : "Repeat"
-        def closer = open.kind == "if" ? "END-IF" : "End-Repeat"
+        def closer = open.kind == "if" ? "END-IF" : "END-REP"
         issues << ("action ${open.openIdx} (${label}) opened a block that was never closed — rule is missing an ${closer}".toString())
     }
     issues
@@ -33975,7 +34796,9 @@ private String _rmActTypeForStructuralSubType(String subType) {
             return "condActs"
         case "getRepeat":
         case "getWhile":
-        case "getStopRepeat":
+        case "getUntil":
+        case "getRepeatWhile":
+        case "getEndRepeat":
             return "repeatActs"
         default: return null
     }
@@ -33997,16 +34820,16 @@ private List _rmCoerceActionIndices(List raw) {
 List _rmOrderedActionIndices(Integer appId) {
     _rmCoerceActionIndices(_ruleCompiledState(appId)?.actionList)
 }
-private TreeSet _rmScannedActionIndices(Map settingsByName) {
-    def scanned = [] as TreeSet
-    settingsByName?.keySet()?.each { name ->
-        def m = name?.toString() =~ /^act(?:Type|SubType)\.(\d+)$/
-        if (m.matches()) scanned << ((m[0] as List)[1] as Integer)
-    }
-    return scanned
-}
 private List _rmStructuralSequenceFromSettings(Map settingsByName, Set excludeIndices = ([] as Set), List orderedIndices = null) {
-    def indices = (orderedIndices != null) ? orderedIndices : (_rmScannedActionIndices(settingsByName) as List)
+    def indices = orderedIndices
+    if (indices == null) {
+        def scanned = [] as TreeSet
+        settingsByName?.keySet()?.each { name ->
+            def m = name?.toString() =~ /^act(?:Type|SubType)\.(\d+)$/
+            if (m.matches()) scanned << ((m[0] as List)[1] as Integer)
+        }
+        indices = scanned as List
+    }
     def sequence = []
     indices.each { idx ->
         if (excludeIndices.contains(idx)) return
@@ -34019,212 +34842,235 @@ private List _rmStructuralSequenceFromSettings(Map settingsByName, Set excludeIn
     }
     sequence
 }
-private List _rmOrphanedActionRows(Map settingsByName, List orderedIndices) {
-    if (orderedIndices == null) return []
-    def inRule = orderedIndices as Set
-    def scanned = _rmScannedActionIndices(settingsByName)
-    def out = []
-    scanned.each { idx ->
-        if (inRule.contains(idx)) return
-        def aType = _rmActionSettingText(settingsByName, "actType", idx)
-        def sType = _rmActionSettingText(settingsByName, "actSubType", idx)
-        if (aType == null && sType == null) return
-        out << ("action ${idx} (actType=${aType ?: 'none'}, actSubType=${sType ?: 'none'}) is present in settings but is NOT one of the rule's actions \u2014 leftover state from an interrupted write or a removed action. It does not run and does not affect block structure; the next add may REUSE index ${idx} (RM reopens a never-closed action editor pre-filled with these leftover fields) rather than allocate above it \u2014 remove the row first if a clean slot matters.".toString())
-    }
-    out
-}
 private Map _rmFetchSettingsByName(Integer appId) {
     def status = _rmFetchStatusJson(appId)
     (status?.appSettings ?: []).collectEntries { [(it?.name?.toString()): it] }
 }
-private String _classicAppFormat(Map cfg) {
-    def t = cfg?.app?.appType?.name?.toString()?.toLowerCase() ?: ""
-    if (t.startsWith("rule-") || t.contains("rule machine")) return "rm"
-    if (t.contains("basic rule")) return "basic-rule"
-    if (t.contains("button controller")) return "button-controller"
+private String _classicAppFormat(namespace, String typeName) {
+    if (namespace?.toString() != 'hubitat') return "classic-app"
+    if (typeName ==~ /Basic Rule-\d.*/) return "basic-rule"
+    if (typeName ==~ /Button Controller-\d.*/) return "button-controller"
     return "classic-app"
 }
-private Map _rmEmptyHealthVerdict(Map overrides) {
-    def v = [ok: false, unreadable: false, broken: null, source: "none", ruleFormat: null,
-             label: null, disabled: null, paused: null, configPageError: null,
-             brokenMarkers: [], brokenMarkerCounts: [:],
-             multipleFlagPoison: [], structuralIssues: [], orphanedActionRows: [],
-             validationErrors: [], issues: [], checkErrors: []]
-    v.putAll(overrides ?: [:])
-    return v
+private boolean _rmIsRuleAppType(namespace, name) {
+    return namespace?.toString() == 'hubitat' && name?.toString() ==~ /(Button )?Rule-\d.*/
 }
-Map _rmCheckRuleHealth(Integer appId, String source = "auto") {
-    if (appId == null) {
-        return _rmEmptyHealthVerdict(unreadable: true, issues: ["health check failed: appId is null"])
+private boolean _rmIsVisualRuleType(namespace, name) {
+    return namespace?.toString() == 'hubitat' && name?.toString()?.startsWith("Visual Rule Builder") == true
+}
+String _rmNoAppText(Collection ids) {
+    return "No app with id ${ids.join(', ')} is installed".toString()
+}
+String _rmNotRuleText(Map typesById) {
+    if (typesById.size() == 1) return typesById.collect { id, typeName -> "App ${id} is a ${typeName} app" }[0].toString()
+    return "Apps ${typesById.collect { id, typeName -> "${id} (${typeName})" }.join(', ')} are other app types".toString()
+}
+String _rmMissingAppText(id) {
+    return "${_rmNoAppText([id])}. Find rule ids with hub_list_rules (Rule Machine), hub_list_apps (Button Rules and Basic Rules) or hub_get_visual_rule (Visual Rules).".toString()
+}
+boolean _rmIsEditableRuleType(namespace, name) {
+    return namespace?.toString() == 'hubitat' && name?.toString() in ['Rule-5.1', 'Button Rule-5.1']
+}
+Map _rmMarkedRows(handle, Map compiled, List settings) {
+    return { wrapped ->
+    String marker = /<span\b[^>]*>\s*\*\*Broken [^*]+\*\*\s*<\/span>/
+    Map labels = [trigger: handle.triggerLabel(), condition: handle.conditionLabel(), action: handle.actionLabel()].collectEntries { kind, text ->
+        [(kind): text?.toString()?.replaceAll(/(?is)<(style|script)\b[^>]*>.*?<\/\1\s*>/, '')] }
+    Map marks = labels.collectEntries { kind, text -> [(kind): text == null ? 0 : text.toString().findAll(marker).size()] }
+    Map lock = _ruleLockParams(settings.collectEntries { [(it.name?.toString()): it.value] })
+    Map lines = labels.collectEntries { kind, text ->
+        [(kind): text == null ? [] : text.toString().split(/(?i)<br\s*\/?>|\n|<\/?(?:table|thead|tbody|tr|th|td|div|p|li)\b[^>]*>/).findAll { it =~ marker }.collect { _ruleSecretsMasked(it.replaceAll(/<[^>]+>/, '').trim(), lock) }]
     }
+    def state = handle.getState()
+    List inUse = state instanceof Map && state.inUseConds != null ? state.inUseConds.toString().findAll(/\d+/) : []
+    boolean required = settings.any { it.name == 'useST' && it.value?.toString() == 'true' }
+    def expression = required && compiled.eval instanceof Map ? _nmEntry(compiled.eval, '0') : null
+    if (expression instanceof List) inUse.addAll(expression.collect { it.toString() }.findAll { it ==~ /\d+/ })
+    settings.each { setting ->
+        String name = setting.name?.toString()
+        boolean binds = name?.startsWith('condTrig.') && setting.value != null
+        String triggerId = binds ? name.substring(9) : null
+        if (binds) binds = compiled.capabstrue instanceof Map && compiled.capabstrue.keySet().any { it.toString() == triggerId }
+        if (binds) binds = settings.any { it.name == 'isCondTrig.' + triggerId && it.value?.toString() == 'true' }
+        if (binds) inUse << setting.value.toString()
+    }
+    def rows = []
+    List emptied = []
+    settings.each { setting ->
+        if (!setting.type?.startsWith('capability') || setting.deviceIds) return
+        String kind = null
+        String id = null
+        ['action': /^.+\.(\d+)$/, 'condition': /^(?:rDev|relDevice)_(\d+)$/, 'trigger': /^(?:tDev|reltDevice)(\d+)$/].find { k, pattern ->
+            def match = setting.name =~ pattern
+            if (match.matches()) { kind = k; id = match.group(1) }
+            kind != null
+        }
+        if (kind == 'condition') emptied << id
+        if (kind == null || !marks.get(kind)) return
+        def stored = [trigger: compiled.capabstrue, condition: compiled.capabsfalse, action: compiled.actions].get(kind)
+        def held = kind == 'condition' ? inUse : (kind == 'action' ? compiled.actionList : (stored instanceof Map ? stored.keySet() : null))
+        if (!(id in (held ?: [])*.toString())) return
+        Map row = [kind: kind, id: id, setting: setting.name]
+        def text = stored instanceof Map ? _nmEntry(stored, id) : null
+        if (text instanceof String) row.text = _ruleSecretsMasked(text, lock)
+        rows << row
+    }
+    rows = rows.unique()
+    lines.each { kind, found ->
+        List known = rows.findAll { it.kind == kind && it.text }*.text
+        List free = found.findAll { line -> !known.any { line.contains(it) } }
+        int extra = found.size() - rows.count { it.kind == kind }
+        if (extra <= 0 && marks.get(kind) && !rows.any { it.kind == kind }) extra = 1
+        for (i in 0..<Math.max(extra, 0)) rows << [kind: kind, id: null, text: i < free.size() ? free[i] : null]
+    }
+    def kinds = ['trigger', 'condition', 'action']
+    [rows: rows.sort { a, b -> kinds.indexOf(a.kind) <=> kinds.indexOf(b.kind) ?: (a.id ?: '0').toInteger() <=> (b.id ?: '0').toInteger() ?: a.setting <=> b.setting ?: a.text <=> b.text },
+     marks: marks, inUse: inUse, emptied: emptied]
+    }.call(null)
+}
+private List _rmDisabledRowIds(Map compiled, String key, List checkErrors) {
+    if (!compiled.containsKey(key) || compiled.get(key) == null) return []
+    def value = compiled.get(key)
+    if (value instanceof Collection) return value.collect { it.toString() }
+    checkErrors << "the rule's ${key} is not a list (${value}), so its disabled rows were not read".toString()
+    return null
+}
+private String _rmLabelName(label) {
+    (label?.toString() ?: '').replaceAll(/(?:\s*<span\b[^>]*>\s*(?:\*BROKEN\*|\((?:Not Installed|Stopped|Paused|Required Expression false|Repeating)\))\s*<\/span>)+\s*$/, '')
+}
+Map _rmCheckRuleHealth(Integer appId, Map marked = null) {
     def issues = []
     def checkErrors = []
-    def label = null
-    Boolean appDisabled = null
-    Boolean paused = null
-    def configPageError = null
-    def brokenMarkers = []
-    def multipleFlagPoison = []
-    def structuralIssues = []
-    def orphanedActionRows = []
-    def compiledActionList = null
-    def validationErrors = []
-    Boolean broken = null
-    def predicate = null
-    Integer requiredExpressionTokens = null
-    String ruleFormat = null
-    def sourcesUsed = []
-    def compiledReadError = null
-    boolean useRuleBuilder = (source != "configPage")
-    boolean useConfigPage = (source != "ruleBuilderJson")
+    def result = [ok: false, unreadable: true, broken: null, ruleFormat: null, label: null, disabled: null,
+                  paused: null, stopped: null, privateBoolean: null, disabledActions: null, disabledTriggers: null,
+                  structuralIssues: [], validationErrors: [], brokenRows: [], eventSubscriptionCount: null, scheduledJobCount: null,
+                  issues: issues, checkErrors: checkErrors]
+    if (appId == null) {
+        issues << "health check failed: appId is null"
+        return result
+    }
     def installed = null
     boolean identified = true
     try { installed = getAppByAppId(appId as Long) }
     catch (Exception lookup) {
         identified = false
-        useConfigPage = false
-        checkErrors << "app ${appId}'s page was not read: the app could not be identified (${lookup.message ?: lookup.toString()}), and a user or community app's page runs its own code".toString()
+        checkErrors << "app ${appId} could not be identified (${lookup.message ?: lookup.toString()}), so its type was taken from its status page".toString()
     }
-    if (identified && installed == null) throw new IllegalArgumentException("App ${appId} not found; list installed apps with hub_list_apps")
-    def namespace = installed?.appType?.namespace?.toString()
-    if (identified && namespace != "hubitat") {
-        useRuleBuilder = false; useConfigPage = false
-        label = installed.label?.toString()
-        ruleFormat = "classic-app"
-        checkErrors << "app ${appId} was not read: it is a user or community app, whose state is not a rule's and whose page code can change its own state when rendered; read it with hub_get_app_config".toString()
+    if (identified && installed == null) throw new IllegalArgumentException(_rmMissingAppText(appId))
+    Map status = null
+    try { status = _appStatusRead(appId) }
+    catch (Exception statusErr) { checkErrors << "statusJson: ${statusErr.message ?: statusErr.toString()}".toString() }
+    if (marked != null && status != null && !status.appSettingsMalformed) marked.lock = _ruleLockParams(status.appSettings.collectEntries { [(it.name?.toString()): it.value] })
+    String typeName = installed != null ? installed.appType?.name?.toString() : status?.installedApp?.typeName
+    def namespace = installed != null ? installed.appType?.namespace : status?.installedApp?.namespace
+    boolean visual = _rmIsVisualRuleType(namespace, typeName)
+    boolean ruleType = _rmIsRuleAppType(namespace, typeName)
+    boolean read = !visual && status != null
+    def disabled = status?.installedApp?.disabled != null ? status.installedApp.disabled : installed?.disabled
+    if (disabled != null) result.disabled = (disabled == true)
+    String label = status?.installedApp?.label ?: installed?.label?.toString()
+    Boolean labelPaused = null
+    Boolean labelStopped = null
+    boolean labelBroken = label?.contains("*BROKEN*") == true
+    while (label != null) {
+        def decoration = label =~ /<[^>]+>\s*\((Paused|Stopped)\)\s*(?:<\/[^>]+>\s*)*$/
+        if (!decoration.find()) break
+        if (decoration.group(1) == "Stopped") labelStopped = true
+        else labelPaused = true
+        label = label.substring(0, decoration.start()).trim()
     }
-    if (useRuleBuilder) {
+    result.label = label == null ? null : _rmLabelName(label).replaceAll(/<[^>]+>/, "").trim()
+    Map compiled = null
+    if (ruleType) result.ruleFormat = "rm"
+    boolean otherApp = typeName != null && !visual && !ruleType
+    if (otherApp) {
+        result.ruleFormat = _classicAppFormat(namespace, typeName)
+    } else {
         def cs = _ruleCompiledState(appId)
-        if (cs != null && cs.ruleFormat == null && cs.readError) compiledReadError = cs.readError
-        if (cs != null && cs.ruleFormat != null) {
-            ruleFormat = cs.ruleFormat
-            sourcesUsed << cs.endpoint
-            broken = cs.broken
-            paused = cs.paused
-            if (cs.label != null) label = cs.label
-            if (cs.predicate != null) predicate = cs.predicate
-            if (cs.requiredExpressionTokens != null) requiredExpressionTokens = cs.requiredExpressionTokens as Integer
-            compiledActionList = _rmCoerceActionIndices(cs.actionList)
-            if (cs.validationErrors) validationErrors = cs.validationErrors
-            if (ruleFormat == "rm" && broken == true) {
-                issues << "ruleBuilderJson reports broken:true (compiled-state boolean — authoritative).".toString()
-            } else if (ruleFormat == "vrb-graph" && !validationErrors.isEmpty()) {
-                issues << "Visual Rule (graph) has validation errors: ${validationErrors.join('; ')}".toString()
+        if (cs?.ruleFormat != null) {
+            read = true
+            if (!ruleType) result.ruleFormat = cs.ruleFormat
+            result.broken = cs.broken
+            result.paused = cs.paused
+            if (cs.label != null) result.label = cs.label
+            result.validationErrors = cs.validationErrors ?: []
+            if (cs.ruleFormat == "vrb-graph" && result.validationErrors) {
+                issues << "Visual Rule (graph) has validation errors: ${result.validationErrors.join('; ')}".toString()
             }
-        } else if (source == "ruleBuilderJson") {
-            if (cs?.readError) {
-                issues << "source='ruleBuilderJson' requested but the compiled-state read FAILED for app ${appId}: ${cs.readError}. This is likely a hub read error (Hub Security auth or connectivity), not a missing rule — retry with source='auto' for the HTML fallback.".toString()
-            } else {
-                issues << "source='ruleBuilderJson' requested but the compiled-state source is unavailable for app ${appId} (empty {} for a nonexistent id, a non-rule app, or older firmware). Retry with source='auto' to use the HTML fallback.".toString()
-            }
+            if (cs.ruleFormat == "rm") compiled = cs.state
+        } else if (cs?.readError) {
+            checkErrors << "compiled-state read failed: ${cs.readError}".toString()
+        } else if (_rmIsEditableRuleType(namespace, typeName)) {
+            checkErrors << "the rule's compiled state was read but is not Rule Machine state, so its disabled rows were not checked".toString()
         }
     }
-    boolean runHtml = useConfigPage && ruleFormat != "vrb-classic" && ruleFormat != "vrb-graph"
-    if (runHtml && compiledActionList == null) {
-        String why = !useRuleBuilder ? "source='configPage' skips ruleBuilderJson" :
-                     (compiledReadError != null ? "ruleBuilderJson could not be read" :
-                      (ruleFormat == "rm" ? "ruleBuilderJson carried no usable actionList"
-                                          : "ruleBuilderJson returned no usable record for this app"))
-        checkErrors << "no compiled actionList was available for app ${appId} (${why}); structuralIssues came from the settings scan (leftover rows may read as an unclosed block) and orphanedActionRows could not be computed".toString()
-    }
-    if (runHtml) {
+    boolean brokenNoted = false
+    boolean editable = _rmIsEditableRuleType(namespace, typeName)
+    def handle = null
+    if (editable) {
+        result.broken = null
         try {
-            def cfg = _rmFetchConfigJson(appId)
-            sourcesUsed << "configPage"
-            label = cfg?.app?.label?.toString()
-            if (cfg?.app?.disabled != null) appDisabled = (cfg.app.disabled == true)
-            if (ruleFormat == null) ruleFormat = _classicAppFormat(cfg)
-            configPageError = cfg?.configPage?.error
-            if (configPageError) {
-                issues << "configPage.error: ${configPageError}".toString()
+            handle = _nrHandle(appId as Long)
+            def flag = handle.broken()
+            if (flag instanceof Boolean) result.broken = flag
+            else { brokenNoted = true; checkErrors << "the rule's broken() check returned ${flag}, not true or false".toString() }
+        } catch (Exception brokenErr) {
+            brokenNoted = true
+            checkErrors << "the rule's broken() check failed (${brokenErr.message ?: brokenErr.toString()})".toString()
+        }
+        String rowsUnread = compiled == null ? "the rule's compiled state went unread" : (status == null || status.appSettingsMalformed ? "the rule's settings went unread" : null)
+        if (rowsUnread == null) {
+            try {
+                Map rows = _rmMarkedRows(handle, compiled, status.appSettings)
+                result.brokenRows = rows.rows
+                if (marked != null) marked.putAll(rows)
             }
-            if (label?.contains("*BROKEN*")) {
-                issues << "label contains *BROKEN* marker — rule has at least one malformed trigger or action".toString()
-            }
-            if (cfg?.settings?.useST?.toString() == "true") {
-                if (ruleFormat == "rm" && requiredExpressionTokens == 0) {
-                    issues << "Required Expression is enabled (useST) but no expression is committed — the rule runs UNGATED. Rebuild it with hub_set_rule(operation='update') required changes, or turn useST off if no gate is wanted.".toString()
-                } else if (requiredExpressionTokens == null) {
-                    checkErrors << "Required Expression is enabled (useST) but the committed expression was not read, so an ungated rule is not ruled out -- re-check it, or read its expression with hub_get_app_config.".toString()
-                }
-            }
-            def paragraphTexts = (cfg?.configPage?.sections ?: []).collectMany { sect ->
-                def fromBody = (sect?.body ?: [])
-                    .findAll { b -> b instanceof Map && (b.element == "paragraph" || b.element == "href") }
-                    .collect { it.description?.toString() ?: "" }
-                def fromParagraphs = (sect?.paragraphs ?: []).collect { it?.toString() ?: "" }
-                fromBody + fromParagraphs
-            }
-            paragraphTexts.each { text ->
-                ["**Broken Trigger**", "**Broken Action**", "**Broken Condition**"].each { marker ->
-                    if (text.contains(marker)) brokenMarkers << marker
-                }
-            }
-            if (brokenMarkers) {
-                issues << "broken markers in render: ${brokenMarkers.unique().join(', ')}".toString()
-            }
-            def settingsByName = _rmFetchSettingsByName(appId)
-            def schema = _rmCollectInputSchema(cfg?.configPage)
-            schema.each { name, meta ->
-                if (meta?.multiple == true) {
-                    def rec = settingsByName.get(name)
-                    if (rec != null && rec.multiple != true) {
-                        multipleFlagPoison << name.toString()
-                    }
-                }
-            }
-            if (multipleFlagPoison) {
-                issues << "multiple-flag poison on settings: ${multipleFlagPoison.join(', ')} — re-POST with the 3-field group to recover".toString()
-            }
-            structuralIssues = _rmStructuralIssuesFromSequence(
-                _rmStructuralSequenceFromSettings(settingsByName, ([] as Set), compiledActionList))
-            orphanedActionRows = _rmOrphanedActionRows(settingsByName, compiledActionList)
-            if (structuralIssues) {
-                issues << ("structural imbalance in action block nesting: ${structuralIssues.join('; ')} — if you are still building this rule (adding an IF/ELSE or Repeat block across separate calls), this is EXPECTED until you add the closer, and the fix is simply to add it via addAction(capability='endIf'|'stopRepeat') — do NOT restore. Only if the rule was already complete does this indicate damage (a raw settings write or a mutation that committed post-response), in which case use hub_restore_backup to roll back.".toString())
-            }
-        } catch (Exception e) {
-            if (sourcesUsed.isEmpty()) {
-                def also = compiledReadError ? " (compiled-state read also failed: ${compiledReadError})" : ""
-                issues << "health check failed: ${e.message}${also}".toString()
-            } else {
-                checkErrors << "configPage read failed: ${e.message}".toString()
-            }
+            catch (Exception labelErr) { rowsUnread = "the rule's label methods failed (${labelErr.message ?: labelErr.toString()})".toString() }
+        }
+        if (rowsUnread != null) {
+            result.brokenRows = null
+            checkErrors << "${rowsUnread}, so brokenRows was not listed".toString()
         }
     }
-    if (compiledReadError != null && !sourcesUsed.isEmpty()) {
-        checkErrors << "compiled-state read failed: ${compiledReadError}".toString()
-    }
-    if (ruleFormat == "rm" || ruleFormat == null) {
-        boolean htmlBroken = (!brokenMarkers.isEmpty()) || (label != null && label.contains("*BROKEN*"))
-        if (broken == true && !htmlBroken && sourcesUsed.contains("configPage")) {
-            issues << "cross-check: ruleBuilderJson broken:true but the HTML render showed no broken markers — the structured source caught a break the render scan missed.".toString()
-        } else if (broken == false && htmlBroken) {
-            issues << "cross-check: HTML broken markers present but ruleBuilderJson broken:false — render text disagrees with the compiled state; treat as suspect and re-read.".toString()
+    boolean brokenUnread = result.ruleFormat == "rm" && result.broken == null && !brokenNoted
+    if (brokenUnread) checkErrors << "the rule's broken flag could not be read, so whether it is broken is unknown".toString()
+    boolean labelHint = labelBroken && result.broken == null
+    if (labelHint) issues << "label contains *BROKEN* marker, a hint that the rule has a malformed trigger or action; no broken verdict could be read to confirm it".toString()
+    boolean rmBroken = result.ruleFormat == "rm" && result.broken == true
+    if (rmBroken) issues << "Rule Machine marks this rule broken: a trigger, condition or action refers to something that is gone; brokenRows lists the rows its page marks."
+    else if (result.brokenRows) issues << "Rule Machine marks ${result.brokenRows.size()} row(s) on the rule's page (brokenRows) but does not call the rule broken; an update that marks no new row is allowed.".toString()
+    if (compiled != null) {
+        result.disabledActions = _rmDisabledRowIds(compiled, "disabledActions", checkErrors)
+        result.disabledTriggers = _rmDisabledRowIds(compiled, "disabledTriggers", checkErrors)
+        boolean useST = status?.appSettings?.any { it.name == "useST" && it.value?.toString() == "true" } == true
+        if (status == null || status.appSettingsMalformed) checkErrors << "the rule's settings went unread, so whether its Required Expression is on is unknown and expression 0 was not checked".toString()
+        result.structuralIssues = _ndStructuralIssues(compiled, useST)
+        if (result.structuralIssues) {
+            issues << ("structural imbalance in the rule's actions or expressions: ${result.structuralIssues.join('; ')} — if you are still building this rule (adding an IF/ELSE or Repeat block across separate calls), this is EXPECTED until you add the closer with a hub_set_rule(operation='update') terminator change (subtype endIf or endRep). Otherwise compare against hub_get_rule(sections:['actions']) before considering a restore.").toString()
         }
     }
-    def brokenMarkerCounts = [:]
-    brokenMarkers.each { m -> brokenMarkerCounts.put(m, (brokenMarkerCounts.get(m) ?: 0) + 1) }
-    def result = [
-        ok: identified && !sourcesUsed.isEmpty() && issues.isEmpty() && broken != true && validationErrors.isEmpty(),
-        unreadable: sourcesUsed.isEmpty(),
-        broken: broken,
-        source: (sourcesUsed ? sourcesUsed.join("+") : "none"),
-        ruleFormat: ruleFormat,
-        label: label,
-        paused: paused,
-        disabled: appDisabled,
-        configPageError: configPageError,
-        brokenMarkers: brokenMarkers.unique(),
-        brokenMarkerCounts: brokenMarkerCounts,
-        multipleFlagPoison: multipleFlagPoison,
-        structuralIssues: structuralIssues,
-        orphanedActionRows: orphanedActionRows,
-        validationErrors: validationErrors,
-        issues: issues,
-        checkErrors: checkErrors
-    ]
-    if (predicate != null) result.predicate = predicate
-    if (requiredExpressionTokens != null) result.requiredExpressionTokens = requiredExpressionTokens
+    if (status != null) {
+        result.eventSubscriptionCount = status.eventSubscriptions.size()
+        result.scheduledJobCount = status.scheduledJobs.size()
+        if (!visual) {
+            boolean pausable = ruleType || result.ruleFormat == "basic-rule"
+            Map paused = _appStatusFlag(status, "paused")
+            if (paused.present) { result.paused = paused.value; labelPaused = null }
+            else if (result.paused == null && pausable && !paused.missing) result.paused = false
+            Map stopped = _appStatusFlag(status, "stopped")
+            if (stopped.present) labelStopped = null
+            result.stopped = stopped.value != null ? stopped.value : (ruleType && !stopped.present && !stopped.missing ? false : null)
+            Map flags = [paused: paused, stopped: stopped]
+            if (ruleType) { flags.put("private", _appStatusFlag(status, "private")); result.privateBoolean = flags.get("private").value }
+            flags.each { name, flag -> if (flag.present && flag.value == null) checkErrors << "the app's ${name} state is stored as neither true nor false, so it was not read".toString() }
+            if (paused.missing) checkErrors << "the app's status page carried no appState, so paused, stopped and the private boolean were not read".toString()
+        }
+    }
+    if (result.paused == null && labelPaused) result.paused = true
+    if (result.stopped == null && labelStopped) result.stopped = true
+    if (!read) issues << (visual ? "health check failed: the Visual Rule's definition could not be read" : "health check failed: neither the app's status page nor its compiled state could be read").toString()
+    result.unreadable = !read
+    result.ok = read && issues.isEmpty() && checkErrors.isEmpty() && result.broken != true && result.validationErrors.isEmpty()
     return result
 }
 private Map _rmCollectInputSchema(Map configPage) {
@@ -34445,7 +35291,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "5.2.1"
+    return "5.3.1"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
@@ -34522,7 +35368,7 @@ def _guideSectionForTool(toolName) {
     if (t == 'hub_set_native_app') return 'set_native_app_reference'
     if (t in ['hub_delete_native_app', 'hub_clone_native_app',
               'hub_export_native_app', 'hub_import_native_app']) return 'builtin_app_tools_crud'
-    if (t in ['hub_set_app_disabled', 'hub_call_rule', 'hub_set_rule_paused',
+    if (t in ['hub_set_app_disabled', 'hub_call_rule',
               'hub_set_rule_private_boolean']) return 'builtin_app_tools_rules'
     if (t in ['hub_get_device', 'hub_update_device']) return 'update_device'
     if (t == 'hub_manage_virtual_device') return 'virtual_devices'
@@ -34552,10 +35398,10 @@ def _reactiveBpsWarning(toolName, args, errorText) {
     return "See hub_get_tool_guide(section=\"${section}\") for ${toolName}'s reference and best practices."
 }
 def _applyReactiveBpsWarning(toolName, args, result) {
-    if (!(result instanceof Map) || result.containsKey('bp_warning')) return
+    if (!(result instanceof Map) || result.containsKey('bpWarning')) return
     if (_resultCitesGuide(result)) return
     def w = _reactiveBpsWarning(toolName, args, (result.error ?: result.note ?: '').toString())
-    if (w) result.bp_warning = w
+    if (w) result.bpWarning = w
 }
 private boolean _resultCitesGuide(Map result) {
     if (_entryCitesGuide(result)) return true
@@ -34617,7 +35463,6 @@ If you are calling one of these tools, you must read its section for that sectio
 - hub_import_native_app -> builtin_app_tools_crud
 - hub_call_rule -> builtin_app_tools_rules
 - hub_set_app_disabled -> builtin_app_tools_rules
-- hub_set_rule_paused -> builtin_app_tools_rules
 - hub_set_rule_private_boolean -> builtin_app_tools_rules
 - hub_delete_bundle -> bundles
 - hub_export_bundle -> bundles
@@ -34684,7 +35529,7 @@ pointer to THAT tool's own guide section -- follow it for the failing tool's ref
 
 **Flat mode.** With that setting OFF, `tools/list` lists every tool individually and `hub_search_tools` is hidden. A cached call to a gateway name then returns an error naming the sub-tools to call directly. The Read/Write masters, the legacy Custom Rule Engine toggle, Developer Mode and the Advanced per-tool overrides also add or remove `tools/list` entries, so the visible catalog differs per install. After any of these change, the client may need to reconnect.
 
-**Hub API documentation.** `hub_get_tool_guide(platform_api_search='<words>')` searches the hub's own Groovy API reference (firmware 2.5.2+, Settings > For Developers > API documentation) and returns ranked class and method matches with signatures, 25 per page (follow `nextCursor`). `hub_get_tool_guide(platform_api_page='<pageId>')` returns one class with every method's full description, 40 per page (fewer when long descriptions would pass ~60 KB; a description past 20,000 characters is cut and flagged `descriptionTruncated`). Use it when writing or reviewing app and driver code. The docs do not mark which methods the sandbox restricts to system apps, so test a method from a user app before relying on it.
+**Hub API documentation.** `hub_get_tool_guide(platformApiSearch='<words>')` searches the hub's own Groovy API reference (firmware 2.5.2+, Settings > For Developers > API documentation) and returns ranked class and method matches with signatures, 25 per page (follow `nextCursor`). `hub_get_tool_guide(platformApiPage='<pageId>')` returns one class with every method's full description, 40 per page (fewer when long descriptions would pass ~60 KB; a description past 20,000 characters is cut and flagged `descriptionTruncated`). Use it when writing or reviewing app and driver code. The docs do not mark which methods the sandbox restricts to system apps, so test a method from a user app before relying on it.
 
 **Permissions.** Two masters, Read and Write, gate every tool. Both are ON by default, and only an explicit OFF blocks. A tool under an OFF master disappears from `tools/list` and `hub_search_tools`, and a cached call fails with "Read tools are disabled..." or "Write tools are disabled...". Direct the user to the Read/Write toggles in the MCP app settings. On the Advanced: Per-tool Overrides page, individual tools or whole gateways can be switched OFF. These overrides are deny-only (they never re-enable what a master hides), and a cached call fails with "...is disabled in Advanced settings (Per-tool Overrides)...". Destructive writes also need `confirm=true` plus a backup <24h, regardless of the masters. Self-administration tools also need Developer Mode (see hub_update_mcp_settings).
 ''',
@@ -34722,39 +35567,39 @@ Only run Z-Wave radio operations when the user explicitly asks for them.
 **hub_delete_room** - Devices become unassigned (not deleted). List affected devices first with hub_get_room(roomId).
 Dashboards or automations that reference the room may need updating.
 
-**hub_delete_item (type=app|driver|library)** - Remove app instances via Hubitat UI first (apps). Change devices to different driver first (drivers). For libraries, check that no apps/drivers reference the library via #include namespace.Name before deleting -- deletion breaks any code that still includes it. Backs up the source to File Manager before deleting, and sends no delete when that backup fails: a missing app or library returns `<Type> N does not exist`, a source the hub cannot read (a missing driver reads this way) says the item may not exist, and a backup file that cannot be written says to retry once File Manager accepts writes. `item_id` is the code id (digits only). A backup of that id under an hour old is reused without a read, so a missing app then reaches the hub, which accepts the delete of a missing app, and the call reports success. A refusal whose message says the item is in use carries a note on what to remove first; a refusal with no message means the item may not exist, so check the list tool. A reply the hub does not clearly confirm returns `success:false` with `response`; check the list tool.
+**hub_delete_item (type=app|driver|library)** - Remove app instances via Hubitat UI first (apps). Change devices to different driver first (drivers). For libraries, check that no apps/drivers reference the library via #include namespace.Name before deleting -- deletion breaks any code that still includes it. Backs up the source to File Manager before deleting, and sends no delete when that backup fails: a missing app or library returns `<Type> N does not exist`, a source the hub cannot read (a missing driver reads this way) says the item may not exist, and a backup file that cannot be written says to retry once File Manager accepts writes. `itemId` is the code id (digits only). A backup of that id under an hour old is reused without a read, so a missing app then reaches the hub, which accepts the delete of a missing app, and the call reports success. A refusal whose message says the item is in use carries a note on what to remove first; a refusal with no message means the item may not exist, so check the list tool. A reply the hub does not clearly confirm returns `success:false` with `response`; check the list tool.
 
 ### hub_call_zwave (Z-Wave lifecycle action grouping + routing)
 
 - Action groups: repair_start/repair_cancel + repair_node (network rebuild); inclusion_start/inclusion_stop + grant_keys/grant_code (S2 pairing); exclusion_start/exclusion_stop; node_refresh/node_rediscover/node_reinitialize + refresh_stats (per-node maintenance); node_replace + node_replace_stop; node_remove (failed-node removal); antenna_test_start/antenna_test_continue; smartstart_delete.
 - S2 pairing payloads: grant_keys takes the granted security classes, e.g. {S2AccessControl:true, S2Authenticated:true, S2Unauthenticated:false, S0Unauthenticated:false}; grant_code (DSK confirmation) takes e.g. {accept:true, securityCode:'12345'}.
-- Poll repair/operation progress with hub_get_radio_details(include_status=true). (repair_start duration/disruption and off-peak guidance: see the repair_start note above.)
+- Poll repair/operation progress with hub_get_radio_details(includeStatus=true). (repair_start duration/disruption and off-peak guidance: see the repair_start note above.)
 - Related radio tools: enable/disable, region, long-range channel and the Z-Wave JS stack switch via hub_set_zwave; radio reset (unpairs every device), Z-Wave firmware flashes and the Z-Wave network restore via hub_call_destructive_ops.
 - **Z-Wave JS actions** (the hub must run the Z-Wave JS stack; `zwaveJS` in hub_get_radio_details(radio='zwave')):
-  - `reinterview` (node_id): re-runs the node interview; watch `interviewComplete` / `interviewStage` on the node.
-  - `link_test_start` (node_id, link_test={rounds default 10, interval_ms default 1000}) / `link_test_stop` (node_id): the link reliability test. It switches the device on and off and may leave it in a different state. Read results with hub_get_radio_details(radio='zwave', node_id=N) under `linkReliability`.
-  - `cc_command` (node_id, cc={command_class, method_name, endpoint default 0, args}, confirm=true): sends one command-class method, as the node page's command list does. The node's command classes and methods come from hub_get_radio_details(radio='zwave', node_id=N) `nodeDetails`. It talks to the device directly, outside the device allowlist, so it needs confirm and a recent backup.
-- **Z-Wave network backup** (Z-Wave JS plus the Full Local Backup subscription; `status.zwaveLocalBackup` in hub_get_radio_details(include_status=true) shows `available` and `entitled`):
-  1. `local_backup_create` returns a `jobId`; poll hub_get_radio_details(backup_job_id=<jobId>) until `stage` is DONE.
-  2. `local_backup_download` (job_id = the jobId) saves the archive to File Manager as `zwave-backup-<jobId>.tar.gz`.
-  3. To bring a network in: `local_backup_import` (backup_url, confirm=true, 8 MB max; a Hubitat backup, Z-Wave JS UI backup, archive or raw NVM file) returns an `importId`; poll its job until READY and read its `report`. Supply missing keys with `local_backup_keys` (import_id = the importId, security_keys {S0_Legacy, S2_Unauthenticated, S2_Authenticated, S2_AccessControl, long_range: {S2_Authenticated, S2_AccessControl}}, each a 32-hex-digit network key, a 0x prefix stripped; other names or values are refused). Then restore with hub_call_destructive_ops(target='zwave', action='local_backup_restore', import_id=...).
+  - `reinterview` (nodeId): re-runs the node interview; watch `interviewComplete` / `interviewStage` on the node.
+  - `link_test_start` (nodeId, linkTest={rounds default 10, intervalMs default 1000}) / `link_test_stop` (nodeId): the link reliability test. It switches the device on and off and may leave it in a different state. Read results with hub_get_radio_details(radio='zwave', nodeId=N) under `linkReliability`.
+  - `cc_command` (nodeId, cc={commandClass, methodName, endpoint default 0, args}, confirm=true): sends one command-class method, as the node page's command list does. The node's command classes and methods come from hub_get_radio_details(radio='zwave', nodeId=N) `nodeDetails`. It talks to the device directly, outside the device allowlist, so it needs confirm and a recent backup.
+- **Z-Wave network backup** (Z-Wave JS plus the Full Local Backup subscription; `status.zwaveLocalBackup` in hub_get_radio_details(includeStatus=true) shows `available` and `entitled`):
+  1. `local_backup_create` returns a `jobId`; poll hub_get_radio_details(backupJobId=<jobId>) until `stage` is DONE.
+  2. `local_backup_download` (jobId = the jobId) saves the archive to File Manager as `zwave-backup-<jobId>.tar.gz`.
+  3. To bring a network in: `local_backup_import` (backupUrl, confirm=true, 8 MB max; a Hubitat backup, Z-Wave JS UI backup, archive or raw NVM file) returns an `importId`; poll its job until READY and read its `report`. Supply missing keys with `local_backup_keys` (importId = the importId, securityKeys {S0_Legacy, S2_Unauthenticated, S2_Authenticated, S2_AccessControl, longRange: {S2_Authenticated, S2_AccessControl}}, each a 32-hex-digit network key, a 0x prefix stripped; other names or values are refused). Then, with the user's approval, restore with hub_call_destructive_ops(target='zwave', action='local_backup_restore', importId=..., confirm=true).
 
 ### hub_set_zigbee (configure the Zigbee radio: enable/disable, channel/power, radio settings, per-device ping)
 
 - Idempotent config, one operation per call; read current values first with hub_get_radio_details(radio='zigbee'). Disabling the radio strands every Zigbee device and is confirm-gated (confirm=true + backup <24h).
 - **Channel changes** can drop devices that do not follow the new channel (they may need re-pairing); a channel/power update returns a `warning` describing the disruption.
-- **Radio settings** (rebuild_on_reboot / ping_inactive) MERGE over current values -- an unspecified flag is preserved, so pass only the flag you intend to change.
+- **Radio settings** (rebuildOnReboot / pingInactive) MERGE over current values -- an unspecified flag is preserved, so pass only the flag you intend to change.
 - **Sibling tools:** for reboot / rebuild-network / channel-scan use hub_call_zigbee; for radio reset or firmware flash use hub_call_destructive_ops.
 
 ### hub_call_destructive_ops — firmware-flash action reference
 
 The radio firmware-flash `action` values (the bullet above summarizes these as "a firmware flash"; an interrupted flash can brick hardware — never power-cycle during one):
-- `device_firmware_start` — Z-Wave device firmware OTA. Requires `node_id` + `file_name` (`file_name` comes from hub_get_radio_details(include_firmware=true)); optional `target_index` (the firmware target from `firmware.node.details`) defaults to 0, the device's main firmware.
-- `device_firmware_start_available` — flash the update the hub's firmware service offers for a node. Requires `node_id` + `update_id` (from hub_get_radio_details(include_firmware=true, node_id=N) `firmware.node.available`).
-- `device_firmware_batch_start` / `device_firmware_batch_start_available` (Z-Wave JS) — flash several matching devices in one run: `node_id` is the source node, `batch.node_ids` the nodes to update (from `firmware.node.batchCandidates`), plus `file_name` (and optional `target_index`, default 0) or `update_id`. `batch.inactivity_timeout_seconds` (default 600) gives up on a silent device. Follow the run in `status.zwaveFirmwareBatch` (include_status=true); stop it with `device_firmware_batch_abort`.
-- `device_firmware_abort` — abort an in-progress Z-Wave device flash. Requires `node_id`.
+- `device_firmware_start` — Z-Wave device firmware OTA. Requires `nodeId` + `fileName` (`fileName` comes from hub_get_radio_details(includeFirmware=true)); optional `targetIndex` (the firmware target from `firmware.node.details`) defaults to 0, the device's main firmware.
+- `device_firmware_start_available` — flash the update the hub's firmware service offers for a node. Requires `nodeId` + `updateId` (from hub_get_radio_details(includeFirmware=true, nodeId=N) `firmware.node.available`).
+- `device_firmware_batch_start` / `device_firmware_batch_start_available` (Z-Wave JS) — flash several matching devices in one run: `nodeId` is the source node, `batch.nodeIds` the nodes to update (from `firmware.node.batchCandidates`), plus `fileName` (and optional `targetIndex`, default 0) or `updateId`. `batch.inactivityTimeoutSeconds` (default 600) gives up on a silent device. Follow the run in `status.zwaveFirmwareBatch` (includeStatus=true); stop it with `device_firmware_batch_abort`.
+- `device_firmware_abort` — abort an in-progress Z-Wave device flash. Requires `nodeId`.
 - Firmware 2.5.2 refuses device firmware updates over Remote Admin; the hub's refusal message is returned.
-- `local_backup_restore` (target=zwave) — replaces the hub's Z-Wave network with an imported backup (`import_id` from hub_call_zwave local_backup_import, READY with every key supplied). Z-Wave devices are unavailable while Z-Wave JS restarts; poll the returned `jobId` with hub_get_radio_details(backup_job_id=...).
+- `local_backup_restore` (target=zwave) — replaces the hub's Z-Wave network with an imported backup (`importId` from hub_call_zwave local_backup_import, READY with every key supplied). Z-Wave devices are unavailable while Z-Wave JS restarts; poll the returned `jobId` with hub_get_radio_details(backupJobId=...).
 - `zwave_chip_firmware` — flash the hub's own Z-Wave radio chip (no extra args).
 - `zigbee_firmware` — update the Zigbee radio to the latest firmware (no extra args).
 
@@ -34762,23 +35607,23 @@ The radio firmware-flash `action` values (the bullet above summarizes these as "
 
 ### hub_call_matter (Matter radio: enable/disable, pair, cancel_pair, open pairing window)
 
-- `action=pair` (the 11- or 21-digit Matter setup code, or the MT: QR payload) uses the pairing request firmware 2.5.2 introduced, which carries Wi-Fi credentials for Wi-Fi Matter devices. Without `wifi_ssid` the hub's selected network is sent, as the web UI does; when that is the network the hub stores a password for, the hub's own password placeholder keeps the stored password. A network without a stored password needs `wifi_password` (`""` for an open network), and the call is refused when the hub's network cannot be read. Firmware before 2.5.2 pairs with the setup code alone. Thread devices ignore the credentials. Read the stored network with hub_get_radio_details(radio='matter') `wifiCredentials` (the password is never returned).
-- A started pairing returns its `nodeId`; poll it with hub_get_radio_details(radio='matter', node_id=<nodeId>) and stop it with `action=cancel_pair` (node_id). A nodeId of 0 or an `error` means the pairing did not start. Firmware before 2.5.2 pairs with the setup code alone (any Wi-Fi arguments are ignored).
+- `action=pair` (the 11- or 21-digit Matter setup code, or the MT: QR payload) uses the pairing request firmware 2.5.2 introduced, which carries Wi-Fi credentials for Wi-Fi Matter devices. Without `wifiSsid` the hub's selected network is sent, as the web UI does; when that is the network the hub stores a password for, the hub's own password placeholder keeps the stored password. A network without a stored password needs `wifiPassword` (`""` for an open network), and the call is refused when the hub's network cannot be read. Firmware before 2.5.2 pairs with the setup code alone. Thread devices ignore the credentials. Read the stored network with hub_get_radio_details(radio='matter') `wifiCredentials` (the password is never returned).
+- A started pairing returns its `nodeId`; poll it with hub_get_radio_details(radio='matter', nodeId=<nodeId>) and stop it with `action=cancel_pair` (nodeId). A nodeId of 0 or an `error` means the pairing did not start. Firmware before 2.5.2 pairs with the setup code alone (any Wi-Fi arguments are ignored).
 - Matter requires a C-8 / C-8 Pro hub on supported firmware; the failure note repeats this.
-- `action=open_pairing_window` opens a share window for a commissioned node_id; the response carries the setup code to add that device to another fabric.
+- `action=open_pairing_window` opens a share window for a commissioned nodeId; the response carries the setup code to add that device to another fabric.
 - To RESET the Matter fabric (wipes commissioning, unpairs every Matter device) use hub_call_destructive_ops(target='matter', action='reset').
 
 ### hub_set_zwave (configure the Z-Wave radio: enable/disable, region, long-range channel, Z-Wave JS stack)
 
 - Config updates preserve the radio's other current settings: a region or long-range-channel change keeps the current `enabled` and `secureJoin` values. The hub's zwaveDetails update is a full-replacement endpoint (it takes the complete param set, not a partial patch), so the tool reads current state first and overrides only what you changed.
 - Disabling the radio strands every Z-Wave device, so it is confirm-gated (confirm=true plus a hub backup <24h).
-- `zwave_js=true` switches the hub to the Z-Wave JS stack (C-5, C-7, C-8 on firmware 2.5.2+; `zwaveJSAvailable` in hub_get_radio_details(radio='zwave') says whether it is offered) and `zwave_js=false` back to the legacy stack. The hub REBOOTS immediately, so it is confirm-gated and must be sent alone. It reads the running stack first: a hub already on the requested stack is left alone (`changed: false`), and an unreadable stack is refused, so a repeated call never reboots twice. After the reboot, `status.zwaveJs` (include_status=true) shows when the stack is ready and how many nodes still await their interview.
+- `zwaveJs=true` switches the hub to the Z-Wave JS stack (C-5, C-7, C-8 on firmware 2.5.2+; `zwaveJSAvailable` in hub_get_radio_details(radio='zwave') says whether it is offered) and `zwaveJs=false` back to the legacy stack. The hub REBOOTS immediately, so it is confirm-gated and must be sent alone. It reads the running stack first: a hub already on the requested stack is left alone (`changed: false`), and an unreadable stack is refused, so a repeated call never reboots twice. After the reboot, `status.zwaveJs` (includeStatus=true) shows when the stack is ready and how many nodes still await their interview.
 - Scope routing: for repair / inclusion (join + S2 grants) / exclusion / per-node maintenance use hub_call_zwave; for radio reset or firmware flash use hub_call_destructive_ops.
 
 ### hub_call_zigbee (non-idempotent Zigbee radio ops)
 - Actions: radio_reboot (restart the Zigbee chip), rebuild_network (rebuild the mesh), channel_scan (trigger an energy scan). No confirm gate, but the Write master applies.
 - rebuild_network takes time; Zigbee devices may be briefly unresponsive during the rebuild.
-- Read channel_scan results with hub_get_radio_details(include_channel_scan=true).
+- Read channel_scan results with hub_get_radio_details(includeChannelScan=true).
 - For enable/disable, channel, or power use hub_set_zigbee (idempotent config); for radio reset or firmware flash use hub_call_destructive_ops.
 
 
@@ -34788,7 +35633,7 @@ The radio firmware-flash `action` values (the bullet above summarizes these as "
 - **A self-update does not wait for the compile.** The save POST is given 20 s; the hub finishes the compile on its own (a 2.6 MB parent takes minutes, past the platform's 300 s request cap). The result then carries `status: "saving"` with `assumed: true`, and `hub_get_info.lastSelfDeploy` settles it: `status` disappears and `confirmedVersion` appears once the App Code version passes `startedVersion`; a record still saving after 20 minutes becomes `success: false`. Do not resend the update while it is saving.
 - **`backup`** (default true): the current source is backed up to File Manager before the save (`hub_list_backups` scope=source). Pass `backup: false` to skip it. `importUrl` mode never takes one: the item's history lives where that URL is published. Same on hub_update_driver and hub_update_library.
 - **`triggerUpdated`:** OPTIONAL post-save lifecycle refresh. Set it to the running instance appId to fire `updated()` so subscriptions, schedules and atomicState re-initialize. UI Save does NOT fire `updated()`, so this is opt-in only. It submits the instance's mainPage Done form, re-sending every input from its live settings; if those cannot be read the submit is refused so device selections are not cleared. A protected instance requires Developer Mode. On a refusal or failure the new code stays deployed: `success:true, partial:true, updatedFired:false` plus `repairHints`.
-- **`oauth` param shape:** `{enabled (bool, default true), client_id?, client_secret?, refresh_secret? (bool, regenerate the secret)}`. Omit `client_id`/`client_secret` to preserve current values; if they are unreadable the tool refuses (`success:false`) rather than blanking them. Resulting credentials return under `result.oauth`.
+- **`oauth` param shape:** `{enabled (bool, default true), clientId?, clientSecret?, refreshSecret? (bool, regenerate the secret)}`; any other key is refused. Omit `clientId`/`clientSecret` to preserve current values; if they are unreadable the tool refuses (`success:false`) rather than blanking them. Resulting credentials return under `result.oauth`.
 - **OAuth leg:** works alone (no source mode needed) or together with a source update. If the source saved but the OAuth leg failed, the result is `success:false, partial:true`. The app's source must declare OAuth (an `oauth` block in `definition` plus `mappings`) before OAuth can be enabled.
 
 ### hub_create_app / hub_create_driver / hub_create_library (install new code; instantiate installed app code)
@@ -34854,26 +35699,26 @@ A malformed `waitFor` spec is rejected before the command fires, so the device i
 
 Drives the hub's built-in Swap Device tool; use to move automations onto new hardware or swap out a failing device without editing each automation.
 
-The hub exchanges the two device records' identities -- name, label, network id, driver, room, notes and current state; event history stays with the id -- and leaves every app and rule reference on its id. Afterwards `from_device_id` (the id its apps use) is the replacement hardware, and `to_device_id` holds the old device's identity, so any app that used `to_device_id` now runs on the OLD hardware. Check `hub_list_device_dependents` for BOTH ids before swapping. The tool verifies the swap by that exchange and returns `swapped`, `identityExchanged`, the post-swap `fromDevice` / `toDevice`, and `fromDeviceDependents` / `toDeviceDependents` (how many apps used each id before the swap); it suggests removing `to_device_id` only when nothing used it. Running it again swaps the devices back, so never retry a swap whose outcome is unconfirmed -- inspect both devices with `hub_get_device` first. The swap runs when the hub renders the transient Swap Device instance's page, and every render swaps again, so the tool renders it once and deletes it; a `leftoverSwapInstance` in the result must be deleted without opening its page.
+The hub exchanges the two device records' identities -- name, label, network id, driver, room, notes and current state; event history stays with the id -- and leaves every app and rule reference on its id. Afterwards `fromDeviceId` (the id its apps use) is the replacement hardware, and `toDeviceId` holds the old device's identity, so any app that used `toDeviceId` now runs on the OLD hardware. Check `hub_list_device_dependents` for BOTH ids before swapping. The tool verifies the swap by that exchange and returns `swapped`, `identityExchanged`, the post-swap `fromDevice` / `toDevice`, and `fromDeviceDependents` / `toDeviceDependents` (how many apps used each id before the swap); it suggests removing `toDeviceId` only when nothing used it. Running it again swaps the devices back, so never retry a swap whose outcome is unconfirmed -- inspect both devices with `hub_get_device` first. The swap runs when the hub renders the transient Swap Device instance's page, and every render swaps again, so the tool renders it once and deletes it; a `leftoverSwapInstance` in the result must be deleted without opening its page.
 
-The hub only offers compatible replacement devices: an incompatible to_device_id fails with a structured error listing the compatible options. Child devices (including every MCP-created virtual device) are not eligible.
+The hub only offers compatible replacement devices: an incompatible toDeviceId fails with a structured error listing the compatible options. Child devices (including every MCP-created virtual device) are not eligible.
 
 ### hub_call_device_replace
 
-DESTRUCTIVE. Re-points `old_device_id` onto `new_device_id`'s node; the new hardware adopts the OLD id, so the old device's rules and dashboard tiles stay intact. Use when a Z-Wave/Zigbee device died and you paired a compatible replacement.
+DESTRUCTIVE. Re-points `oldDeviceId` onto `newDeviceId`'s node; the new hardware adopts the OLD id, so the old device's rules and dashboard tiles stay intact. Use when a Z-Wave/Zigbee device died and you paired a compatible replacement.
 
 Differs from `hub_call_device_swap`, which keeps BOTH devices and exchanges their identities (the replacement takes over the old id; the old device moves to the replacement's id).
 
 **Two-step flow:**
-1. Call with `list_options=true` first to read the hub's compatible replacement candidates for `old_device_id` (read-only, no confirm).
-2. Pick one as `new_device_id`, then call again with `confirm=true`.
+1. Call with `listOptions=true` first to read the hub's compatible replacement candidates for `oldDeviceId` (read-only, no confirm).
+2. Pick one as `newDeviceId`, then call again with `confirm=true`.
 
-**Apply-path pre-flight** (in addition to the standard destructive checklist above — backup <24h, user approval, `confirm=true`): a compatible `new_device_id`.
+**Apply-path pre-flight** (in addition to the standard destructive checklist above — backup <24h, user approval, `confirm=true`): a compatible `newDeviceId`.
 
 **Parameters:**
-- `old_device_id` — the device to replace; its id is preserved. Comes from `hub_list_devices`.
-- `new_device_id` — the compatible replacement device; its hardware is adopted under the old id. Required to apply; omit when `list_options=true`.
-- `confirm` — required to apply (omit for `list_options`); must be true. Confirms a backup <24h + user approval (see the standard destructive checklist above).
+- `oldDeviceId` — the device to replace; its id is preserved. Comes from `hub_list_devices`.
+- `newDeviceId` — the compatible replacement device; its hardware is adopted under the old id. Required to apply; omit when `listOptions=true`.
+- `confirm` — required to apply (omit for `listOptions`); must be true. Confirms a backup <24h + user approval (see the standard destructive checklist above).
 
 ### hub_create_device
 
@@ -35019,10 +35864,10 @@ Reads `/hub2/hubMeshJson` — Hub Mesh is Hubitat's hub-to-hub DEVICE/VARIABLE s
 
 - `hubMeshEnabled` (boolean; null when the firmware did not report it), `fullRefreshInterval` (seconds: 0 = never, 120, 300, 3600).
 - `peers` — the auto-discovered peer hubs, as the hub reports them (`name`, `ipAddress`, `hubId`, plus `warning` when the hub flags one, e.g. a missing mesh token).
-- `modeHubId` — the peer whose location modes this hub follows; `'none'` = this hub uses its own local modes. Round-trips straight into `hub_update_hub_mesh(mode_hub_id)`.
+- `modeHubId` — the peer whose location modes this hub follows; `'none'` = this hub uses its own local modes. Round-trips straight into `hub_update_hub_mesh(modeHubId)`.
 - `sharedDevices` (this hub's devices shared INTO the mesh: id, name, childCount), `localLinkedDevices` (remote devices linked ONTO this hub: id, name, childCount, appsUsing), `availableLinkedDevices` (remote shared devices not yet linked here: hubId, hubName, deviceId, deviceDisplayName), and the hub-variable analogues `sharedHubVariables` / `localLinkedHubVariables` / `availableLinkedHubVariables`.
 - `privateDeviceCount` / `localHubVariableCount` — COUNTS only: the unshared-device list can be hundreds of entries and local variables duplicate `hub_list_variables`; read the full lists there.
-- `hubMeshToken` — this hub's own mesh auth token, returned ONLY with `include_token: true` (it is a credential, needed by peers when this hub has UI login security).
+- `hubMeshToken` — this hub's own mesh auth token, returned ONLY with `includeToken: true` (it is a credential, needed by peers when this hub has UI login security).
 
 On firmware without Hub Mesh the call returns the structured `success:false` error instead of throwing.
 
@@ -35031,9 +35876,9 @@ On firmware without Hub Mesh the call returns the structured `success:false` err
 PATCH-like write over Hub Mesh's hub-level settings; every parameter optional, validation fires before any hub call, and each applied field is echoed in `applied` (a mid-way leg failure returns `success:false` with `applied` carrying what already committed). Legs, in apply order:
 
 - `enabled` → `/hub/advanced/enableHubMesh|disableHubMesh`. ⚠️ Takes effect only after a hub REBOOT (`hub_reboot`); the tool never reboots on its own.
-- `full_refresh_interval` → `/device/setHubMeshFullRefreshInterval/<s>`; only 0 (never), 120, 300, or 3600 — the values the hub's own picker offers.
-- `mode_hub_id` → `/device/followModes/<hubId|none>`; a peer `hubId` from `hub_get_hub_mesh` `peers[]`, or `'none'` for local modes.
-- `peer_hub_id` + `peer_token` (TOGETHER) → `POST /device/setHubMeshToken`; stores that peer's mesh token here, needed when the peer has UI login security. Read the token on the PEER via its own `hub_get_hub_mesh(include_token=true)`. An all-digits `peer_hub_id` is sent as a JSON number, matching the hub UI's wire format.
+- `fullRefreshInterval` → `/device/setHubMeshFullRefreshInterval/<s>`; only 0 (never), 120, 300, or 3600 — the values the hub's own picker offers.
+- `modeHubId` → `/device/followModes/<hubId|none>`; a peer `hubId` from `hub_get_hub_mesh` `peers[]`, or `'none'` for local modes.
+- `peerHubId` + `peerToken` (TOGETHER) → `POST /device/setHubMeshToken`; stores that peer's mesh token here, needed when the peer has UI login security. Read the token on the PEER via its own `hub_get_hub_mesh(includeToken=true)`. An all-digits `peerHubId` is sent as a JSON number, matching the hub UI's wire format.
 
 Peer hubs are auto-discovered on the LAN — there is no "add peer" write; enabling mesh on both hubs is what makes them peers. Per-DEVICE sharing is `hub_update_device` (`fields.meshEnabled`), not this tool; `fields.meshFullSync` there applies to a LINKED device (with Hub Mesh refresh enabled), keeping the local proxy synced on the periodic refresh.
 
@@ -35042,13 +35887,13 @@ Peer hubs are auto-discovered on the LAN — there is no "add peer" write; enabl
 The hub-LEVEL settings above are `hub_update_hub_mesh`; the per-entity share/link operations are folded into the device and variable tools (no dedicated tools):
 
 - **Share a device** into the mesh: `hub_update_device(deviceId, fields={meshEnabled: true|false}, confirm=true)`. Its full reference is `hub_get_tool_guide(section='update_device')`.
-- **Link a device** a peer shares: `hub_create_device(mesh_source_hub_id, mesh_source_device_id, confirm=true)` — pair from `hub_get_hub_mesh` `availableLinkedDevices[]`. On the resulting LINKED device, `hub_update_device(fields={meshFullSync: true}, confirm=true)` (requires Hub Mesh refresh enabled) keeps the local proxy synced on the periodic refresh.
+- **Link a device** a peer shares: `hub_create_device(meshSourceHubId, meshSourceDeviceId, confirm=true)` — pair from `hub_get_hub_mesh` `availableLinkedDevices[]`. On the resulting LINKED device, `hub_update_device(fields={meshFullSync: true}, confirm=true)` (requires Hub Mesh refresh enabled) keeps the local proxy synced on the periodic refresh.
 - **Unlink a device**: `hub_delete_device(deviceId, confirm=true)` — removes only the local proxy; warns on `appsUsing`, and distinctly when it could not check.
 - **Share a variable**: `hub_set_variable(name, meshShared=true|false)` (hub variables only).
 - **Link a variable** a peer shares: `hub_create_variable(meshSourceHubId, meshSourceName, confirm=true)` — pair from `hub_get_hub_mesh` `availableLinkedHubVariables[]`. The variable references are in `hub_get_tool_guide(section='variables')`.
 - **Unlink a variable**: `hub_delete_variable(name, confirm=true)` on the local mirror (its DECORATED `"<var> on <peer>"` name) — removes only the local copy, peer untouched; needs `force=true` when a real local app uses it OR when that use can't be confirmed (`inUseByApps` true or unreadable), not when `inUseByApps` is confirmed false. Teardown order: unlink on the linking hub(s) first, THEN unshare on the owner (unsharing first strands the mirrors). Full reference in `hub_get_tool_guide(section='variables')`.
 
-The `createLinked` GET returns 200 with an empty body even when nothing links, so the link tools read mesh state back: a confirmed non-link (the source still shows `linkedLocally:false` in `hub_get_hub_mesh`) returns a FAILURE, not a soft warning; only an unreadable mesh list warns. A no-op is usually transient — the mesh takes time to re-establish a peer connection after that peer reboots/updates and briefly no-ops during that window, then clears — so wait and retry. If it persists, confirm the peer is online in `hub_get_hub_mesh` `peers[]` (`offline:false`, `warning:null`) and that this hub holds its mesh token (store it with `hub_update_hub_mesh(peer_hub_id, peer_token)`, read from the peer's OWN `hub_get_hub_mesh(include_token=true)`).
+The `createLinked` GET returns 200 with an empty body even when nothing links, so the link tools read mesh state back: a confirmed non-link (the source still shows `linkedLocally:false` in `hub_get_hub_mesh`) returns a FAILURE, not a soft warning; only an unreadable mesh list warns. A no-op is usually transient — the mesh takes time to re-establish a peer connection after that peer reboots/updates and briefly no-ops during that window, then clears — so wait and retry. If it persists, confirm the peer is online in `hub_get_hub_mesh` `peers[]` (`offline:false`, `warning:null`) and that this hub holds its mesh token (store it with `hub_update_hub_mesh(peerHubId, peerToken)`, read from the peer's OWN `hub_get_hub_mesh(includeToken=true)`).
 
 ### hub_update_package
 
@@ -35156,7 +36001,7 @@ If even one selected value exceeds the response budget, the tool returns `conten
 Hub Mesh shares devices between Hubitat hubs on the same LAN (not the Z-Wave/Zigbee radio mesh). Three device operations, split across tools:
 
 - **Share / unshare** one of THIS hub's devices into the mesh: `hub_update_device(deviceId, fields={meshEnabled: true|false}, confirm=true)`. No dedicated tool — it is a device property. (`meshFullSync` is NOT a share flag: it applies to a LINKED device, below.)
-- **Link** a device a PEER hub shares onto this hub: `hub_create_device(mesh_source_hub_id, mesh_source_device_id, confirm=true)` — the pair comes from `hub_get_hub_mesh` `availableLinkedDevices[]` (`hubId` + `deviceId`). The result carries the new local `deviceId` (resolved by a `localLinkedDevices` diff). On that resulting linked device, `hub_update_device(fields={meshFullSync: true}, confirm=true)` (requires Hub Mesh refresh enabled) keeps the local proxy synced on the periodic refresh. Linking a device already linked here returns `success` with `alreadyLinked:true` (no fresh link is issued). The `createLinked` GET returns 200 with an empty body even when nothing actually links, so the tool reads mesh state back and keys on the source: if the device links (it drops out of `availableLinkedDevices[]` or its row flips `linkedLocally:true`) you get `success` with the new id; if it stays present with `linkedLocally:false` (a confirmed silent no-op) you get a `success:false` FAILURE, NOT a soft warning; only an unreadable mesh list is a warn-not-fail. A no-op is usually transient — Hub Mesh takes time to re-establish a peer connection after that peer reboots or updates and a link briefly no-ops during that window before clearing itself — so wait and retry. If it persists, confirm the peer is online in `hub_get_hub_mesh` `peers[]` (`offline:false`, `warning:null`) and that this hub holds its mesh token (store it with `hub_update_hub_mesh(peer_hub_id, peer_token)`, read from the peer's OWN `hub_get_hub_mesh(include_token=true)`).
+- **Link** a device a PEER hub shares onto this hub: `hub_create_device(meshSourceHubId, meshSourceDeviceId, confirm=true)` — the pair comes from `hub_get_hub_mesh` `availableLinkedDevices[]` (`hubId` + `deviceId`). The result carries the new local `deviceId` (resolved by a `localLinkedDevices` diff). On that resulting linked device, `hub_update_device(fields={meshFullSync: true}, confirm=true)` (requires Hub Mesh refresh enabled) keeps the local proxy synced on the periodic refresh. Linking a device already linked here returns `success` with `alreadyLinked:true` (no fresh link is issued). The `createLinked` GET returns 200 with an empty body even when nothing actually links, so the tool reads mesh state back and keys on the source: if the device links (it drops out of `availableLinkedDevices[]` or its row flips `linkedLocally:true`) you get `success` with the new id; if it stays present with `linkedLocally:false` (a confirmed silent no-op) you get a `success:false` FAILURE, NOT a soft warning; only an unreadable mesh list is a warn-not-fail. A no-op is usually transient — Hub Mesh takes time to re-establish a peer connection after that peer reboots or updates and a link briefly no-ops during that window before clearing itself — so wait and retry. If it persists, confirm the peer is online in `hub_get_hub_mesh` `peers[]` (`offline:false`, `warning:null`) and that this hub holds its mesh token (store it with `hub_update_hub_mesh(peerHubId, peerToken)`, read from the peer's OWN `hub_get_hub_mesh(includeToken=true)`).
 - **Unlink** a linked device: `hub_delete_device(deviceId, confirm=true)`. This removes ONLY the local proxy; the source device on the peer hub is untouched. The tool warns when the linked device is in use by local apps (`appsUsing`), which will break.
 
 Read the current mesh state (shared/linked/available lists, per-device `appsUsing`) with `hub_get_hub_mesh`; the hub-level mesh settings are in `hub_update_hub_mesh`.
@@ -35344,9 +36189,9 @@ Files download from http://<hub IP>/local/<filename> (`downloadUrlBase` in hub_l
 - hub_read_file, hub_write_file and hub_delete_file act on root files only: a name with `/` is refused, and a folder name is refused as a folder ("is a folder, not a file").
 
 **Chunked reading:**
-- `offset` (character offset, 0 or more) and `length` (1-60000, default 30000); follow `nextOffset` while `hasMore` is true. Whole numbers sent as decimals (3.0) are accepted. Each chunk downloads the whole file on the hub, so a larger `length` means fewer downloads, but quotes, backslashes, newlines and non-ASCII characters cost several bytes each on the wire once JSON-escaped. On `response_too_large`, call again at the same `offset` with a smaller `length`.
+- `offset` (character offset, 0 or more) and `length` (1-60000, default 30000); follow `nextOffset` while `hasMore` is true. Whole numbers sent as decimals (3.0) are accepted. Each chunk downloads the whole file on the hub, so a larger `length` means fewer downloads, but quotes, backslashes, newlines and non-ASCII characters cost several bytes each on the wire once JSON-escaped. On `responseTooLarge`, call again at the same `offset` with a smaller `length`.
 
-**Errors and retries:** every failure is an error result (`isError: true`, `success: false`). A successful result that is too large to send is not a failure: it comes back as a `response_too_large` envelope with a `suggestion` and no `isError` (an oversized error result keeps `isError: true`); for hub_read_file, follow Chunked reading above (same `offset`, smaller `length`). Reading or deleting a root file that does not exist says "does not exist in File Manager" and changes nothing. Writing a file's current content again writes nothing (`unchanged: true`), so a retried write is safe. A delete retried after a dropped response reports "does not exist" when the first call already deleted it, so check its backup copy with hub_list_files(filter: '<base>_backup_'). A write whose current content cannot be read is refused rather than overwritten, since its backup copy could not be taken. Retry once the read recovers, write under a new name, or save the current content from `directDownload`, then upload the new content over the file in Settings > File Manager (downloading the file does not make a retried write succeed). A delete of a listed file whose content cannot be read (unless the load limiter refused the download, which refuses the delete) still goes ahead with no backup copy and a `warning`: refusing would leave no way to remove a corrupt file, while a write has a new name as its workaround. If the listing also fails while a delete checks a file it could not download, the delete goes ahead with a `warning` that existence could not be checked and the file may not have existed (the hub's delete does not fail on a missing name). If the listing fails and the backup index is not loaded yet, the delete is refused before anything changes; retry once File Manager answers. Send writes and deletes of the same file one at a time.
+**Errors and retries:** every failure is an error result (`isError: true`, `success: false`). A successful result that is too large to send is not a failure: it comes back as a `responseTooLarge` envelope with a `suggestion` and no `isError` (an oversized error result keeps `isError: true`); for hub_read_file, follow Chunked reading above (same `offset`, smaller `length`). Reading or deleting a root file that does not exist says "does not exist in File Manager" and changes nothing. Writing a file's current content again writes nothing (`unchanged: true`), so a retried write is safe. A delete retried after a dropped response reports "does not exist" when the first call already deleted it, so check its backup copy with hub_list_files(filter: '<base>_backup_'). A write whose current content cannot be read is refused rather than overwritten, since its backup copy could not be taken. Retry once the read recovers, write under a new name, or save the current content from `directDownload`, then upload the new content over the file in Settings > File Manager (downloading the file does not make a retried write succeed). A delete of a listed file whose content cannot be read (unless the load limiter refused the download, which refuses the delete) still goes ahead with no backup copy and a `warning`: refusing would leave no way to remove a corrupt file, while a write has a new name as its workaround. If the listing also fails while a delete checks a file it could not download, the delete goes ahead with a `warning` that existence could not be checked and the file may not have existed (the hub's delete does not fail on a missing name). If the listing fails and the backup index is not loaded yet, the delete is refused before anything changes; retry once File Manager answers. Send writes and deletes of the same file one at a time.
 
 **Backup copies:** hub_write_file (when it overwrites different content) and hub_delete_file first copy the file to `<name>_backup_<yyyyMMdd-HHmmss-SSS><ext>` (older copies use `<yyyyMMdd-HHmmss>`). hub_delete_file takes none for a file that is itself a backup (a name containing `_backup_` or starting `mcp-backup-`, `mcp-rm-backup-` or `mcp-prerestore-`). If that copy cannot be written, hub_write_file writes nothing and returns `success: false`; hub_delete_file deletes anyway with a `warning`. After the write or delete succeeds, the newest 5 copies of each file name are kept; older copies of that same name are deleted and listed in `removedOldBackups`. A failed listing or delete leaves them and adds `pruneWarning`. To recover a text file, read its copy with hub_read_file (every chunk, following `nextOffset`) and write it back with hub_write_file; for a binary file, download `backupDownload` and upload it in Settings > File Manager.
 
@@ -35388,7 +36233,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 - Use the attribute filter to reduce data volume
 
-**Response-size guard.** Every tool result is measured before sending. A result over 120,000 bytes on the LAN (the hub caps responses at 128 KiB), or over 99,000 bytes through the cloud relay (which drops larger responses), has its content replaced with `{response_too_large: true, truncated: true, estimatedBytes, sizeLimitBytes, tool, suggestion}`. The call itself still succeeds. On gateway calls, `tool` names the actual sub-tool. `suggestion` names the knob to narrow with (filters, limit, fields, `saveAs`, or `cursor`). Re-issue a narrower call; do not repeat the same one.
+**Response-size guard.** Every tool result is measured before sending. A result over 120,000 bytes on the LAN (the hub caps responses at 128 KiB), or over 99,000 bytes through the cloud relay (which drops larger responses), has its content replaced with `{responseTooLarge: true, truncated: true, estimatedBytes, sizeLimitBytes, tool, suggestion}`. The call itself still succeeds. On gateway calls, `tool` names the actual sub-tool. `suggestion` names the knob to narrow with (filters, limit, fields, `saveAs`, or `cursor`). Re-issue a narrower call; do not repeat the same one.
 
 **Cursor pagination.** List tools that take `cursor` return the whole list when it is omitted, subject to the guard. These always return one page: `hub_list_backups` (scope=source), with `hasMore: true` and `nextCursor` when more backups follow; `hub_list_drivers(include='all')`, whose full catalog is too large for one response through the cloud relay; and `hub_list_devices` in `format='context'` when `limit` is unset. Pass `cursor: ""` for the first page, then pass each returned `nextCursor` until it is absent. A malformed or out-of-range cursor is rejected as a validation error. Page sizes:
 - 25: `hub_list_hpm_packages`.
@@ -35400,16 +36245,16 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 - Covers radio details (firmware, home/PAN ID, channel, device nodes), mesh topology, per-node state, lifecycle status pollers, channel scan, SmartStart entries, and firmware-eligible devices.
 - Pairs with the write tools in hub_manage_radio (hub_set_zwave / hub_set_zigbee / hub_call_zwave / hub_call_zigbee / hub_call_matter) and the destructive resets/firmware in hub_call_destructive_ops.
-- include_topology shape (Z-Wave/Zigbee only): Z-Wave returns nodes+connectors plus the raw route table; Zigbee returns children+neighbors+routes.
-- node_id result location: Z-Wave node state lands under result.nodeState (plain text; 'Done' when idle); Matter commissioning status (radio='matter') lands under result.matterPairStatus.
-- include_status (result.status) contents: Z-Wave repair stage, heal-running flag, exclusion status, join discovery, antenna-test progress, node-replace status/info, and Zigbee network status (panId/extendedPanId/networkState). Matter commissioning status is per-node instead: radio='matter' + node_id.
-- include_channel_scan: run a fresh scan with hub_call_zigbee action='channel_scan' first, then read result.channelScan.
-- include_smartstart: each entry's nodeDSK feeds hub_call_zwave action='smartstart_delete'.
-- include_firmware: shape {devices:[{nodeId,label}], files}; feeds hub_call_destructive_ops firmware actions. With node_id it adds `firmware.node`: `details` (the device's firmware targets), `available` (updates the hub's firmware service offers, each with an updateId), `progress`, and `batchCandidates` (other nodes a batch run can include, Z-Wave JS).
-- include_status also carries `zwaveJs` (Z-Wave JS readiness, version and interview progress), `zwaveLocalBackup` ({available, entitled, firmwareVersion, zwaveJSVersion}) and `zwaveFirmwareBatch` (a batch firmware run; "requires Z-Wave JS" on the legacy stack).
-- node_id on a Z-Wave JS hub also returns `nodeDetails` (interview state and the node's command classes with their methods, which feed hub_call_zwave cc_command) and `linkReliability` (the link test status).
-- include_devices (Zigbee): every Zigbee device with `lastMessage` (the last radio message the hub received) and `minutesSinceLastMessage`; silent devices sort first. Use it to find Zigbee devices that have dropped off the mesh.
-- backup_job_id: the stage, percent and report of a Z-Wave backup, import or restore job (`zwaveBackupJob`).
+- includeTopology shape (Z-Wave/Zigbee only): Z-Wave returns nodes+connectors plus the raw route table; Zigbee returns children+neighbors+routes.
+- nodeId result location: Z-Wave node state lands under result.nodeState (plain text; 'Done' when idle); Matter commissioning status (radio='matter') lands under result.matterPairStatus.
+- includeStatus (result.status) contents: Z-Wave repair stage, heal-running flag, exclusion status, join discovery, antenna-test progress, node-replace status/info, and Zigbee network status (panId/extendedPanId/networkState). Matter commissioning status is per-node instead: radio='matter' + nodeId.
+- includeChannelScan: run a fresh scan with hub_call_zigbee action='channel_scan' first, then read result.channelScan.
+- includeSmartStart: each entry's nodeDSK feeds hub_call_zwave action='smartstart_delete'.
+- includeFirmware: shape {devices:[{nodeId,label}], files}; feeds hub_call_destructive_ops firmware actions. With nodeId it adds `firmware.node`: `details` (the device's firmware targets), `available` (updates the hub's firmware service offers, each with an updateId), `progress`, and `batchCandidates` (other nodes a batch run can include, Z-Wave JS).
+- includeStatus also carries `zwaveJs` (Z-Wave JS readiness, version and interview progress), `zwaveLocalBackup` ({available, entitled, firmwareVersion, zwaveJSVersion}) and `zwaveFirmwareBatch` (a batch firmware run; "requires Z-Wave JS" on the legacy stack).
+- nodeId on a Z-Wave JS hub also returns `nodeDetails` (interview state and the node's command classes with their methods, which feed hub_call_zwave cc_command) and `linkReliability` (the link test status).
+- includeDevices (Zigbee): every Zigbee device with `lastMessage` (the last radio message the hub received) and `minutesSinceLastMessage`; silent devices sort first. Use it to find Zigbee devices that have dropped off the mesh.
+- backupJobId: the stage, percent and report of a Z-Wave backup, import or restore job (`zwaveBackupJob`).
 - radio='matter' also returns `wifiCredentials`: the networks the hub sees, the selected and stored SSID, and whether a password is stored (never the password).
 
 ### hub_get_device_health (device-staleness check + LAN/WAN network probes)
@@ -35527,12 +36372,13 @@ A single tool can also be switched off under **Advanced: Per-tool Overrides**. A
 - **hub_list_device_dependents** — check it before deleting, disabling or replacing a device. `appsUsing` rows carry id, name (the app type), label, trueLabel and disabled.
 - **hub_get_app_config** renders one page as opening it in the UI does, which runs the app's page code.
   - The page's links are in `page.hrefs`: `{page, title}` for a sub-page, `{url, title}` for an external link, with the summary the page prints under a link as `description`. A sub-page's own links are in its `page.hrefs` (Room Lighting's optionsOnPage is linked from onMeansPage). A linked page's inputs are not in `sections`: read them with `pageName`.
-  - `controls` are the page's buttons and links as hub_set_rule(operation='form') (Rule Machine) or hub_set_native_app(operation='form') returns them; activate one there by its control_id after opening the same page.
+  - `controls` are the page's buttons and links as hub_set_rule(operation='form') (Rule Machine) or hub_set_native_app(operation='form') returns them; activate one there by passing its controlId as a step's activate value after opening the same page.
   - On a Rule Machine rule a paragraph holding a disabled action or trigger reads `{text, disabled: [...]}`, listing the text of each disabled row it holds; a `page.hrefs` entry whose summary holds one (the main page's action link) carries the same `disabled` list. On selectActions (Button Rule: selectActionsX) a disabled action's `disable<N>` control reads 'Enable Action', and the control named `<N>.0.<bool>` carries that action's text; N is the action index, not the row position. The button toggles: never replay a click whose response was lost. hub_set_app_disabled disables the whole app.
   - `pageNote` appears when the hub rendered another page than `pageName`: the app reaches that page only through its link, so open it in a form workflow.
-  - Each input is the field hub_set_native_app(operation='form') returns; a device picker adds `selected`, its devices with labels. `unsupported` lists page parts a form cannot drive, such as a community app's create button. When the page cannot be modelled, `formError` says why: inputs carry no values and there are no controls.
+  - Each input carries the fields hub_set_native_app(operation='form') returns; a device picker adds `selected`, its devices with labels. `unsupported` lists page parts a form cannot drive, such as a community app's create button. When the page cannot be modelled, `formError` says why: inputs carry no values and there are no controls.
   - `appType.namespace` and `appType.name` name the type; `appType.system` and `appType.menu` are the fields hub_list_apps(scope='types') gives for every type at once.
-  - `includeSettings=true` adds the raw settings map: 500-1000 app-encoded keys on large apps (Room Lighting stores per-device scene levels as `dm~<deviceId>~<scene>`). Secrets read `***redacted (password)***`: every setting the hub types as a password, on any page, and free-text settings with credential-shaped names (password, pass, secret, token, API key, credential, PIN, lock or alarm code, ...). OAuth accessToken settings follow the Hide access tokens setting. Page inputs read as in the form tools: a password input carries no value and `redacted: true`; a credential-named input reads the marker. With Hide passwords and credentials turned off in the MCP app's settings they read as stored. When the setting types cannot be read the map is withheld and `settingsNote` says why.
+  - `includeSettings=true` adds the raw settings map: 500-1000 app-encoded keys on large apps (Room Lighting stores per-device scene levels as `dm~<deviceId>~<scene>`). Secrets read `***redacted (password)***`: every setting the hub types as a password, on any page, and free-text settings with credential-shaped names (password, pass, psw, secret, token, API key, credential, cookie, session, bearer, PIN, lock or alarm code, ...). A secret-named URL query parameter (an HTTP action's `apikey=` or `token=`), the password in a URL's `user:password@` (one holding a raw `/` cannot be told from the path and is not masked) and every parameter of a lock-code custom action (setCode, whose parameters carry the PIN) read the marker too, in the settings and in the page's inputs, links and text (matrix `;` and fragment `#` parameters too); other free-text values are not recognised. OAuth accessToken settings follow the Hide access tokens setting. Page inputs read as in the form tools: a password input carries no value and `redacted: true`; a credential-named input reads the marker. A value masked in `settings`, `appState` or a rule's local variables, and, even without `includeSettings`, the stored value of a secret input on this page or of a credential-named text setting (of every secret setting App Status types when the page errors, `configPageError` included; when App Status cannot be read, `configPageErrorNote` says only URL secrets and lock codes are masked there), is masked wherever the page's display text (link URLs included) prints it too, never in an id or control id, a name, a type, a page name, or the value of an input with options, a device picker or a mode input, which are sent back as they are. A secret setting's value of 1-3 characters masks every standalone occurrence of it in display text (a PIN "13" masks "13" in titles), but not inside a longer word; a shorter `appState` or local-variable value is not searched for. With Hide passwords and credentials turned off in the MCP app's settings they read as stored. When the setting types cannot be read the map is withheld and `settingsNote` says why.
+  - `includeStatus=true` adds the app's App Status lists, for any app and also with `summary=true`: `appState` (the app's stored state as `[{name, value}]`; a community app's working data, a webCoRE piston's definition, logs and trace), `eventSubscriptions` and `scheduledJobs`. With Hide passwords and credentials on, a value whose name looks like a credential (a session cookie included) reads `***redacted (password)***`, also inside nested maps and lists, where a key is judged on its own and after its parent's name (a bare `code` under `lockCodes`) and a `{name, value}` row by its name; in `eventSubscriptions` and `scheduledJobs` map data is masked by key name the same way, while string data (a hub stores `subscriptionData` as a string such as `"3"`) is shown as the hub stores it, except that a secret-named URL query value or a URL's `user:password@` password in it is masked, as in any `appState` string; every `appState` row that carries a marker (by its name, an access token or a URL secret, nested values included) has `redacted: true`, and its value must not be written back; `statusRedactionNote` says so. Access tokens (an `accessToken` entry, each per-client token in `clientTokens`) read `***redacted (access token)***` whenever Hide access tokens is on, and always for a per-client token; `statusRedactionNote` also says whether an app's stored token is shown; for a per-client token it says both are always hidden. A status page that carried no app state reads `appState: []` with `appStateMissing: true`, unlike an app whose state is empty. When the lists would push the response past the size cap (a webCoRE piston's state can), `appState` lists names only with its values omitted, `statusTruncated` is true and `statusTruncatedNote` says what was cut; if that is still too large, `eventSubscriptions` and `scheduledJobs` are cut too, with `eventSubscriptionsTotal` / `scheduledJobsTotal` giving their full counts, and as a last resort `appState` is left out with `appStateTotal` giving its count. When the status page cannot be read the three lists are omitted and `statusNote` says why. hub_get_rule counts a rule's subscriptions and jobs from the same read.
   - A type='mode' input's `value` is its stored setting. Day Lights uses ten of them for per-mode levels, gated by `useModeOverrides`; most apps use one as an "only during these modes" restriction.
   - **Mode gating in the built-in apps.** The hub has no "modes in use by" list, so read each app; resolve mode IDs with hub_list_modes.
     - **Notifier** — `modes` (mode ids) on `moreOptions`; restricts.
@@ -35560,25 +36406,21 @@ A single tool can also be switched off under **Advanced: Per-tool Overrides**. A
   - Data-quality warning types in dataQualityWarnings[]: heid-whitespace-normalized (padded heID normalized; component KEPT), heid-non-scalar-dropped (non-scalar heID; component DROPPED), empty-heid, skipped-malformed-component
   - Limitation: heID-presence-only; HPM stores no source hashes so post-install edits via hub_update_app are not detectable
 
-### hub_manage_native_rules_and_apps (12 tools) — read, trigger, AND full CRUD on native RM rules
+### hub_manage_native_rules_and_apps (11 tools) — read, trigger, AND full CRUD on native RM rules
 
-RMUtils-based control surface (hub_list_rules = Read master; trigger/pause/private-boolean = Write master):
-(These four tools and hub_get_rule_health are also in hub_manage_rule_machine. The reads, hub_list_rules and hub_get_rule_health, are also in hub_read_rules.)
+Rule runtime control surface (hub_list_rules = Read master; hub_call_rule and the private boolean = Write master):
+(hub_list_rules, hub_call_rule, hub_set_rule_private_boolean and hub_get_rule are also in hub_manage_rule_machine, with hub_set_rule. The reads hub_list_rules and hub_get_rule are also in hub_read_rules.)
 
-- **hub_list_rules** — enumerate Rule Machine rules (RM 4.x + 5.x combined, deduplicated by id). Each rule carries a live **status** — "active" | "paused" | "stopped" | "disabled" | "unknown" — plus **disabled** / **paused** booleans (omitted on the "unknown" path) and, only when detected, **requiredExpressionFalse: true**.
-  - **disabled** is the app's red-X enable/disable flag, read straight from /hub2/appsList (data.disabled).
-  - **paused** is decoration-detected. Rule Machine surfaces a paused rule ONLY as a "(Paused)" suffix appended to the app's /hub2/appsList name; the RMUtils label for the same rule stays clean (live-verified). So the appsList name and the RMUtils label are BOTH HTML-stripped (tags removed, entities decoded, trimmed — the appsList name comes decoded, the RMUtils label comes entity-escaped like "Heat On &lt;67" and can carry trailing spaces) and diffed: equal → no decoration; appsList == label + remainder → the remainder is the decoration ("(Paused)" ⇒ paused, "(Required Expression false)" ⇒ requiredExpressionFalse). A rule the user literally NAMED "... (Paused)" is NOT false-flagged: the RMUtils label carries the same suffix, so the remainder is empty.
-  - **stopped** is the runtime "(Stopped)" decoration after hub_call_rule(action="stop"), detected by the SAME appsList-vs-RMUtils-label diff the paused check uses (a rule literally NAMED "... (Stopped)" carries the suffix in both strings, so it is not false-flagged). The suffix is stripped from the returned label/name in the encoding they already use; hub_call_rule(action="start") removes it. CAVEAT: this decoration appears here only when the hub's list source decorates the label, which many firmwares do NOT do -- the authoritative stopped check is hub_get_rule_health's `stopped` field, which prefers explicit statusJson state and falls back to config-page markup when state is unavailable.
-  - **precedence** governs only the **status** summary (disabled > stopped > paused > active). The disabled/paused booleans are independent facts: a rule paused first and red-X disabled afterward keeps its "(Paused)" decoration, so it truthfully reads disabled:true AND paused:true with status:"disabled".
-  - **status "unknown"** is per-rule, not just per-list. Tree-level: /hub2/appsList was momentarily unreadable, so NO rule has data — the whole list is returned unfiltered (post-delete ghosts may linger) with a result-level **statusNote**. Per-entry: the tree read fine but ONE rule's node is under-populated (data.disabled absent, node name null, or the RMUtils label null), so just THAT rule is "unknown" while the rest keep real statuses. Either way the disabled/paused booleans are omitted (a value the data can't support is never asserted).
-  - This status detection covers Rule Machine rules. For the enabled/disabled state of other classic automation apps (Room Lighting, Notifier, Basic Rules, Button Controllers) use hub_list_apps (scope='instances'), whose entries carry a disabled flag.
-- **hub_call_rule** — trigger one or more RM rules (ruleId takes an id or an array; rule/actions dispatch the whole set in one RMUtils call, stop/start toggle per rule with per-rule results + failedRuleIds/remainingRuleIds on partial batches)
-  - action="rule" (default): full evaluation (triggers + conditions + actions)
-  - action="actions": run actions only, skip conditions
-  - action="stop": stop running actions
-  - action="start": restart a stopped rule (clears stopped and re-initializes it; the private boolean is unchanged)
-- **hub_set_rule_paused** — pause (paused=true) or resume (paused=false) one or more rules in ONE call (ruleId takes an id or an array; multi-id batches existence-check every id first); reversible
-- **hub_set_rule_private_boolean** — set the private boolean of one or more rules (ruleId takes an id or an array; Boolean or lowercase "true"/"false" only)
+- **hub_list_rules** — lists Rule Machine 5.x rules, each with a live **status** ("active" | "paused" | "stopped" | "disabled" | "unknown"), the **disabled** and **paused** booleans (omitted when unknown) and, only when detected, **requiredExpressionFalse: true**.
+  - **disabled** is the app's red-X flag from /hub2/appsList.
+  - **paused** and **stopped** come from Rule Machine's name decoration: the text the appsList name adds to the RMUtils label ("(Paused)", "(Stopped)", "(Required Expression false)"), compared with markup stripped, sets the flag; a rule literally named "... (Paused)" is not flagged. Labels and names come back without the decoration.
+  - The name shows one decoration at a time, so a decorated row also reads that rule's own paused/stopped state. If that read fails, or a flag is stored as neither true nor false, the name decides and the row carries **statusSource: "name"** (ids in **statusSourceNote**). The decoration refreshes when the rule's page renders, which hub_call_rule's stop, start, pause and resume do (its note says when they did not); a stop made elsewhere shows once the page is next opened (hub_get_app_config(appId: <ruleId>) opens it).
+  - **status** precedence is disabled > stopped > paused > active; the booleans stay independent (a paused rule disabled later reads disabled:true, paused:true, status:"disabled").
+  - **unknown**: when /hub2/appsList cannot be read, every rule is unknown, the list is unfiltered (deleted rules may linger) and the result carries **statusNote**; when one rule's entry lacks data, only that rule is unknown.
+  - For one rule's state call hub_get_rule. Button Rules, Basic Rules and other classic apps (Room Lighting, Notifier, Button Controllers) are listed, with their disabled flag, by hub_list_apps (scope='instances'; nameFilter matches the app type too, so 'Button Rule' finds Button Rules), and Visual Rules by hub_get_visual_rule.
+- **hub_call_rule** — run, stop, start, pause or resume one or more rules (ruleId takes an id or an array): Rule Machine rules and Button Rules, and Visual Rules for pause, resume and (Visual Rule Builder 2.0 only) actions. Each rule is acted on in turn, with per-rule results and failedRuleIds/remainingRuleIds on a partial batch; see hub_call_rule below.
+- **hub_set_rule_private_boolean** — set the private boolean of one or more Rule Machine rules in one RMUtils dispatch (ruleId takes an id or an array; Boolean or lowercase "true"/"false" only); hub_get_rule reads it as health.privateBoolean. Each rule's flag is read back for up to two seconds after the dispatch; a rule whose flag does not show the value returns success:false with `unconfirmedRuleIds`. A call naming a disabled rule is refused whole before the dispatch, since a disabled rule ignores it. It is the only rule tool that dispatches through RMUtils, so the per-app load limiter can refuse it; a refusal changes nothing, and resetting the app runtime statistics (hub_delete_logs(mode='appRuntimeStats', confirm=true)) then retrying clears it.
+- Every id is checked before anything is dispatched: an id with no app, or an app that is not a rule (the Rule Machine parent app, a Basic Rule, any other app), refuses the whole call, a batch included; a lookup that fails refuses it too, with success:false. The refusal names the tools that list each kind of rule id.
 
 Native CRUD (also requires the Write master):
 - **hub_set_native_app** — create, update or drive the forms of every classic app other than Rule Machine rules (see set_native_app_reference). Rule Machine rules use hub_set_rule.
@@ -35589,22 +36431,24 @@ Native CRUD (also requires the Write master):
 - **hub_import_native_app** — creates the app from that JSON under the parent of `parentHintAppId`; the import is active unless `stageDisabled`, with the same failure contract as clone.
 
 - Clone and import read the parent's child apps first: if that read fails nothing is created and the call can be retried, and an ambiguous new child is never guessed at. When staging reaches its continuation limit, the error keeps newAppId, stagedDisabled, stageFailures and stageRemaining: disable those apps directly instead of creating again.
-- **hub_get_rule_health** — read-only health check on any installed app (Rule Machine AND Visual Rules Builder). Args: appId, source (auto|ruleBuilderJson|configPage, default auto). Prefers the compiled-state verdict: the classic RM `broken` boolean (/app/ruleBuilderJson) or a graph Visual Rule's validationErrors (/app/ruleBuilder20Json); for classic RM the HTML render scan is retained as cross-check + fallback. Returns ok / broken / source / ruleFormat / label / paused / stopped / configPageError / brokenMarkers / multipleFlagPoison / structuralIssues / orphanedActionRows (leftover actType/actSubType rows that are not among the rule's actions -- diagnostic only, never affects ok) / validationErrors / issues (+ predicate when read). Pause state comes from the rule's compiled Boolean or status state; tagged runtime decoration is a fallback. `paused:null` means unknown. Explicit stopped state outranks config-page markup. Literal `(Paused)` and `(Stopped)` name suffixes are preserved; Visual Rule labels come from their own document unless configPage is forced. Embedded write-response health carries compiled paused only; the standalone read adds status/markup fallbacks, stopped, and live subscription/job counts.
+- **hub_get_rule** — read-only: one rule's health, document and local variables; see hub_get_rule below.
 
-For reading a native RM rule without editor renders, use hub_set_rule(operation='read'). hub_get_app_config remains available for native configuration diagnostics.
+hub_get_app_config remains available for native configuration diagnostics; with includeStatus=true it also returns any app's appState, eventSubscriptions and scheduledJobs.
 
 For BACKUP enumeration and restore, use the unified **hub_list_backups** (in hub_read_apps_code) + **hub_restore_backup** (in hub_manage_backup) — RM rule snapshots have type="rm-rule" in those tools' output and hub_restore_backup auto-dispatches the rule-restore path.
 
 ### Safety model for native CRUD
 1. With backupBeforeRuleEdits on (default), each hub_set_rule update batch, and a native form workflow before its first step, saves a native snapshot to File Manager; backup.backupKey restores the configuration from before it. A failed snapshot stops the edit.
 2. Native form writes check field types and cardinality before submitting. An omitted input keeps its stored value; an unset input with a page default is saved with that default, as the browser does.
-3. A stored setting does not prove runtime behavior: check partial outcomes and hub_get_rule_health after a write.
+3. A stored setting does not prove runtime behavior: check partial outcomes and hub_get_rule after a write.
 4. Deletes are soft by default; force=true also removes children.
 
 ### CRUD workflow example
-  hub_set_rule(operation="create", args={parent_id:<Rule Machine parent>, name:"BAT-RM-demo", changes:[<native changes>]}, confirm=true) → app_id
-  hub_get_rule_health(appId=<app_id>) → ok=true, no configPageError or brokenMarkers
-  hub_delete_native_app(appId=<app_id>, force=true, confirm=true) → {backup: {backupKey: "rm-rule_<app_id>_..."}}
+  hub_create_backup(confirm=true, bestPracticeKey=<backup key>) → a hub backup, which the writes below require within 24 hours
+  hub_set_rule(operation="create", args={parentId:<Rule Machine parent>, name:"BAT-RM-demo", changes:[<native changes>]}, confirm=true, bestPracticeKey=<set_rule_reference key>) → ruleId
+  hub_get_rule(ruleId=<ruleId>) → health.ok=true, health.issues:[]
+  hub_delete_native_app(appId=<ruleId>, force=true, confirm=true, bestPracticeKey=<builtin_app_tools_crud key>) → {backup: {backupKey: "rm-rule_<ruleId>_..."}}
+  (bestPracticeKey is needed while mandatory guide acknowledgment is on, the default; reads take none.)
 
 ### hub_list_drivers (list device driver TYPES on the hub)
 
@@ -35617,40 +36461,37 @@ For BACKUP enumeration and restore, use the unified **hub_list_backups** (in hub
 
 ### hub_call_rule
 
-`action` selects which Rule Machine verb to invoke (default `rule`):
+`action` (required; a call without it is refused) selects what to do:
 
-- **`rule`** → `runRule`: re-evaluate the rule's conditions, then run the matching true/false action set.
-- **`actions`**: click the rule's Run Actions button (`runAction`) to run the action list directly, skipping condition evaluation.
-- **`stop`**: halt the rule's in-progress actions.
-- **`start`**: restart a stopped rule (clears stopped and re-initializes it; the private boolean is unchanged).
+- **`actions`**: run the rule's actions directly. A Rule Machine rule's (or Button Rule's) Run Actions button (`runAction`) is clicked, which runs its actions without its triggers or Required Expression; conditions inside the actions (IF blocks, conditional actions) are still evaluated. Rule Machine runs nothing for a paused rule, so a paused Rule Machine rule or Button Rule is not clicked and returns success:false (`dispatched:false`, `paused:true`; in a batch the note says it was not run); resume it first with `resume`. When the paused state cannot be read the click is sent anyway, and the row carries `pausedUnread:true` and a `note` saying so (in a batch, the top-level note names those rules; a batch continued across responses can name only the last part's, so read the per-rule `paused`/`pausedUnread` flags in `results`); check with hub_get_rule. A Visual Rule Builder 2.0 rule runs through its builder's run endpoint, whose conditions still pick the branch, and a run the hub declines comes back as success:false with the hub's own message. A Visual Rule Builder 1.0 rule has no run button, so `actions` naming one refuses the whole call before anything runs; pause and resume work on it.
+- **`stop`**: halt the rule's in-progress actions (Rule Machine only).
+- **`start`**: restart a stopped rule (clears stopped and re-initializes it; the private boolean is unchanged; Rule Machine only).
+- **`pause`** / **`resume`**: pause or resume the rule; a paused rule does not fire on its triggers. A Rule Machine rule's Pause button (`pausRule`) is clicked; a Visual Rule is paused through its builder's pause endpoint, and its paused state is read again afterwards, so an endpoint success that left it unchanged returns success:false.
 
-`actions`, `stop` and `start` drive RM's own page buttons (`runAction`, `stopRule`), not RMUtils: that is the route the hub UI takes, so the platform's per-app load limiter, which refuses RMUtils dispatches on a busy hub, does not apply to them. Only `rule` still goes through RMUtils (RMUtils has no startRule verb and there is no page button for a full re-evaluation).
+On a rule with an open hub_set_rule form session, `stop`, `start`, `pause` and `resume` skip the page render after the click, which would clear the session's in-progress state, and their note says hub_list_rules may show the old status until then.
 
-### hub_get_rule_health
+Every action on a Rule Machine rule clicks the rule's own page button (`runAction`, `stopRule`, `pausRule`), one rule at a time, as the hub UI does, so the per-app load limiter, which refuses RMUtils dispatches on a busy hub, does not apply. `stop`, `start`, `pause` and `resume` read the rule's state first and leave a rule already in the target state alone (rmAction:"noop"), so they are safe to repeat; a repeated `actions` runs the actions again. After the click the rule's page is rendered once, so hub_list_rules shows the new status at once (if that render fails the note says so; a repeat will not refresh it, but hub_get_app_config(appId: <ruleId>) does), and the flag is read again: the hub accepts a click that changes nothing, so a flag not in the target state returns success:false. `stop` or `start` naming a Visual Rule, which has no stop, refuses the whole call before anything runs. A call naming a disabled rule, which runs nothing, is refused whole; enable it first with hub_set_app_disabled. Send hub_call_rule calls one at a time: two overlapping toggles on one rule can both click and undo each other (reported as success:false); to act on several rules, name them all in one call's `ruleId` array.
 
-Rule Machine, Visual Rules Builder, and the other supported classic apps (Button Controller, Basic Rule) share RM's configPage protocol.
+### hub_get_rule
 
-`ruleFormat` says which engine answered: `rm` / `vrb-graph` / `vrb-classic` / `basic-rule` / `button-controller` / `classic-app`.
+`hub_get_rule(ruleId, sections?, cursor?, limit?)` reads one Rule Machine rule, Button Rule or Basic Rule. It returns `health` (first), `ruleId`, `localVariables` and, for a Rule Machine 5.1 rule or Button Rule, the document hub_set_rule(operation='read') returns: `actions`, `conditions`, `triggers`, `expressions` and `settings`, all by default, or the ones named in `sections`; `sections: []` returns the health and local variables alone. Page one section, `localVariables` included, with `cursor` ("" first, then each `nextCursor`) and `limit` (1-100, default 50), exactly as the hub_set_rule read does (see set_rule_reference); a page of another section leaves `localVariables` out. A read over the response size cap returns `health`, then the parts that fit whole; the first that does not fit is paged (`pagedSection`, `page`, `nextCursor`: continue with `sections: [<pagedSection>]` and that cursor), the rest are listed in `omittedSections` (read each with `sections: [<name>]`, `cursor: ""`); a single row too large to send beside the health returns `success:false` with the health. A Basic Rule returns `health`, `localVariables: null` and its `settings` (the same `[{name, type, multiple, value, deviceIds}]` rows; whole, so `cursor` and `limit` are refused). Requested settings that cannot be read return `success:false` with `error`, `settingsError` and the health, for every rule type. With Hide passwords and credentials on, `settings` masks credential-named and password-typed values (`value: null`, `redacted: true`), every parameter of a lock-code custom action (setCode, whose parameters carry the PIN) the same way, and a secret-named URL query, matrix (`;`) or fragment (`#`) parameter or a URL's `user:password@` password inside a value (a password holding a raw `/` is not masked); other free-text values are not recognised. Every `settings` or `localVariables` row carrying a marker has `redacted: true`; hub_set_rule, hub_set_native_app and the form tools refuse a value that contains one. The `actions`, `conditions`, `triggers` and `expressions` sections, and a write's per-change results, are masked the same way but carry no `redacted` flag, except a variable change's `variable`, which reads like a `localVariables` row. If the rule's settings went unread, every standalone number of 4+ digits in `actions` is masked (`lockCodesNote`). A section whose masking fails reads null with `<section>Error`; read it again. A paged `localVariables` read that fails returns `success:false` with the `cursor` to retry. Any other app returns `health`, `localVariables: null` and a `note`: a Visual Rule's definition is read with hub_get_visual_rule, any other app's configuration and App Status with hub_get_app_config(includeStatus: true).
 
-The report surfaces the compiled-state broken verdict, validationErrors, config-page render errors, RM `*BROKEN*` / `**Broken Trigger|Action|Condition**` markers, multiple-flag corruption, structural IF/Repeat imbalance, and a compiled-vs-HTML cross-check.
+- `localVariables`: `[{name, type, value}]`, the rule's own list, including a value the running rule just set. `type` is Rule Machine's token (integer, bigdecimal, string, boolean, datetime), the value a hub_set_rule variable change takes. Values are masked as in `settings` (a credential-named variable reads `value: null`); an `accessToken` variable and a URL's `access_token=` or `accessToken=` follow Hide access tokens. Each such row has `redacted: true`. Hub globals are read with hub_list_variables.
+- If the local variables alone cannot be read, `localVariables` is null and `localVariablesError` says why; the health and the requested sections still return.
+- If the rule cannot be identified but its health can still be read, that health returns with `localVariables: null` and no document sections: as `success:false` with the reason in `error` when sections were requested, and with the reason in `documentError` for `sections: []`.
+- The read does not open the app's page or change its configuration, so it never runs the app's page code; a Rule Machine 5.1 rule's or Button Rule's own broken() check can refresh its stored broken flag. A read that fails returns `success:false` with `error` and `note`; retrying it once is safe.
 
-**`source` parameter — which source(s) to read:**
-- `auto` (default): the preferred compiled-state verdict plus the RM HTML render detections + a cross-check.
-- `ruleBuilderJson`: the compiled-state verdict only.
-- `configPage`: the legacy RM HTML render scan only.
+`health` has the same shape here, in hub_set_rule's read and in the update pre-check:
 
-`unreadable:true` with `ok:false` means health could not be established, not proof of breakage. Read hub_get_rule_health for current diagnostics. Native document writes independently check editor diagnostics, expression references, block structure and activation status; runtime behavior still needs verification.
+- `ruleFormat` says what was inspected: `rm` (any Rule Machine rule or Button Rule) / `vrb-graph` / `vrb-classic` / `basic-rule` / `button-controller` / `classic-app`.
+- **Rule Machine**: `broken` comes from the rule's own broken() check alone (a Rule Machine 5.1 rule or Button Rule; an older rule type reports its stored flag): the check behind the `*BROKEN*` name the Automations list shows once the rule's page is opened, so a rule whose trigger device was deleted reads broken without anyone opening it. `brokenRows` (`[{kind: trigger|action|condition, id, setting, text?}]`, Rule Machine 5.1 rules and Button Rules; `[]` for other types) lists the rows Rule Machine's own label methods mark (`**Broken Condition**` and the like), read without opening the page. A marked row does not make the rule broken: Rule Machine marks a condition whose device was deleted without calling the rule broken, so such a rule reads `broken:false`, `ok:false` and an issue naming the marked rows. The marker gives the row's kind; `id` is its native id, the one hub_set_rule changes and operation:'form' use (trigger 2 is `tDev2`), found from the device setting that lost its device (`setting`); `text` is the trigger's or condition's stored description. A marked condition with an emptied device setting is listed by its id while Rule Machine lists it as in use; one nothing uses (for example after an action moved off it) can still be marked and is then listed with `id: null`. A marked row with no emptied device setting (a deleted variable, or an action gated on a marked condition) is listed as `{kind, id: null, text}`, one for each such line its label marks, `text` being that line; a secret-named URL query parameter and a lock code (setCode) parameter in any `text` read as the redaction marker while Hide passwords and credentials is on. `brokenRows` is null when it was not listed because the rule's compiled state, settings or label methods went unread; checkErrors says which. `disabledActions` and `disabledTriggers` (native ids of rows switched off; `[]` when none), `structuralIssues` (the IF/Repeat block and expression check hub_set_rule runs) and `privateBoolean`.
+- **Visual Rules Builder**: the engine's own verdict, a graph rule's `validationErrors` (broken when non-empty), and its pause state from its builder, with the rule's own name as `label`.
+- **Other apps** (Basic Rule, Button Controller, Room Lighting, user and community apps): label, red-X flag and the state flags below; `broken` is null.
+- `paused`, `stopped` and `privateBoolean` come from the app's state on its App Status page. A Rule Machine rule with no `paused` or `stopped` entry reads `false`, and so does a Basic Rule with no `paused` entry; for an app whose state has no flag, or when the status page cannot be read, the name's "(Paused)" or "(Stopped)" decoration is used. `privateBoolean` has no such fallback. An entry stored as neither true nor false reads null with a `checkErrors` entry; neither the compiled state nor the name's decoration replaces it. `label` has the decoration removed. `disabled` is the red-X flag.
+- `eventSubscriptionCount` and `scheduledJobCount` count the app's live subscriptions and scheduled jobs from the same read; the lists themselves come from hub_get_app_config(includeStatus=true).
+- A value the hub does not return reads null.
 
-### hub_list_rule_local_variables
-
-List a Rule Machine rule's LOCAL variables (per-rule, distinct from hub globals). Requires the Read master.
-
-- Hub globals are covered by hub_list_variables; native locals are read/written through hub_set_rule(operation='read') / hub_set_rule(operation='update') variable changes.
-- Reads the rule's `statusJson` appState: names and types from `allLocalVars`, current values from each variable's live `lv_<name>` entry (`allLocalVars` keeps the old value after an action sets the variable until someone opens the rule's page).
-- Pure read -- no wizard, no mutation.
-- Returns `{appId, localVariables:[{name, type, value}], total}`. `type` is Rule Machine's own token (integer, bigdecimal, string, boolean, datetime), the same value a hub_set_rule variable change takes; the rule page shows it as Number, Decimal, String, Boolean, DateTime.
-
-- Use to confirm a local exists (and its type) before targeting it with a Set Variable action or a hub_set_rule variable change.
+`ok:true` means everything was read and nothing is wrong. `ok:false` with `unreadable:false` means `issues` names a problem or `checkErrors` names a read that failed, leaving part of the rule unchecked; `unreadable:true` means nothing could be read, which is not evidence of breakage. A `checkErrors` entry is not evidence about the rule either. A Rule Machine rule whose `broken` could not be read always has a `checkErrors` entry, so `broken:null` never reads `ok:true`; hub_set_rule(operation='update') refuses a rule with `broken:null`, whose compiled state went unread (`disabledActions:null`), or whose marked rows went unread (`brokenRows:null`), before any backup or write. A structural issue is expected while a block is built across several calls; finish it with a hub_set_rule(operation='update') terminator change, and compare with hub_get_rule(sections=['actions']) before considering a restore. hub_set_rule(operation='update') refuses a rule that is already broken, before any backup or write; one with marked rows that is not broken can be updated (see set_rule_reference).
 
 ### hub_delete_native_app
 
@@ -35731,11 +36572,11 @@ The returned `source` field says which one matched (the hub-variable namespace i
 
 ### When a hub variable changed
 
-The hub records each hub-variable change as a location event named `variable:<name>`. Read them with `hub_get_logs(mode='locationEvents', pattern='^variable:<name>$')`. The pattern is a case-insensitive regex found anywhere in each row's name, description or value, so anchor it as shown and escape regex characters in the name (for example `\\Q<name>\\E`); otherwise `variable:temp` also matches `variable:temperature`. Rows come newest first, with `since` (strictly after) and `until`, and a cursor for paging. Rows carry the hub's event time, a renamed variable's earlier rows keep its old name, and retention is the hub's own location-event history.
+The hub records each hub-variable change as a location event named `variable:<name>`. Read them with `hub_get_logs(mode='locationEvents', pattern='^variable:\\Q<name>\\E$')`. The pattern is a case-insensitive regex found anywhere in each row's name, description or value, so anchor it as shown: without the anchors `variable:temp` also matches `variable:temperature`, and without `\\Q...\\E` a name holding regex characters, such as `X(1)` or `P+T`, matches nothing. hub_get_logs caps a pattern at 100 characters, so for a very long name with no regex characters use the plain form `^variable:<name>$`. Rows come newest first, with `since` (strictly after) and `until`, and a cursor for paging. Rows carry the hub's event time, a renamed variable's earlier rows keep its old name, and retention is the hub's own location-event history.
 
 ### hub_set_variable: value
 
-For an existing hub variable the value must fit its declared type, and is refused before anything is written otherwise: Number takes a whole number in the 64-bit (Java Long) range (`42`, `"3000000000"`), Decimal a number (`1.5`), Boolean `true`/`false`, String any text. A DateTime keeps its kind (see "DateTime kinds"), hub-local with offsets ignored and seconds dropped: a date-and-time variable takes `2026-03-05T08:15` or `{date, time}`, a date-only one `2026-03-05` or `{date}` (stored as `2026-03-05T99:99:99.999-9999`), a time-only one `08:15` or `{time}` (stored as `9999-99-99T08:15:00.000` plus the hub zone's current offset). Each also takes its own stored form, so a value read with `hub_get_variable` can be written back unchanged. A value of another kind is refused rather than changing the kind. The result's `value` is what was stored. If the hub does not take a valid value (for example a variable linked from another hub over Hub Mesh, which is changed on its source hub), the result is `success:false` and nothing is written elsewhere. A name that is not a hub variable is stored as a rule-engine variable.
+For an existing hub variable the value must fit its declared type, and is refused before anything is written otherwise: Number takes a whole number in the 64-bit (Java Long) range (`42`, `"3000000000"`; `5.0` or `"5.0"` is read as 5, a fraction is refused), Decimal a number (`1.5`; sent as plain text, so `1e3` is stored as `1000`, as `hub_create_variable` does), Boolean `true`/`false`, String any text. A DateTime keeps its kind (see "DateTime kinds"), hub-local with offsets ignored and seconds dropped: a date-and-time variable takes `2026-03-05T08:15` or `{date, time}`, a date-only one `2026-03-05` or `{date}` (stored as `2026-03-05T99:99:99.999-9999`), a time-only one `08:15` or `{time}` (stored as `9999-99-99T08:15:00.000` plus the hub zone's current offset). Each also takes its own stored form, so a value read with `hub_get_variable` can be written back unchanged. A value of another kind is refused rather than changing the kind. The result's `value` is the value sent to the hub; read it back with `hub_get_variable` to see what the hub stored. If the hub does not take a valid value (for example a variable linked from another hub over Hub Mesh, which is changed on its source hub), the result is `success:false` and nothing is written elsewhere. A name that is not a hub variable is stored as a rule-engine variable.
 
 ### hub_set_variable: increment
 
@@ -35786,7 +36627,7 @@ The read-back must show the requested kind. "DateTime kinds" above shows how the
 
 **Constraints:**
 - The hub checks names itself and refuses a bad or duplicate name before writing; its message, which states the naming rules, comes back in `error` (for a bulk item, in that item's `error`).
-- The value goes through the same check as `hub_set_variable` (see "hub_set_variable: value"), so a value that does not fit the type is refused, with the same message, before anything is sent. The hub stores the value text as sent, so the tool sends the canonical text (`TRUE` becomes `true`, `+7` becomes `7`, `1e3` becomes `1000`). An empty String is a valid value.
+- The value goes through the same check as `hub_set_variable` (see "hub_set_variable: value"), so a value that does not fit the type is refused before anything is sent. The hub stores the value text as sent, so the tool sends the canonical text (`TRUE` becomes `true`, `+7` becomes `7`, `1e3` becomes `1000`). An empty String is a valid value.
 
 **Expose to device-only apps:**
 - To also expose the variable to device-only apps, follow up with `hub_create_connector`.
@@ -35795,7 +36636,7 @@ The read-back must show the requested kind. "DateTime kinds" above shows how the
 
 Useful for sweeping orphaned `BAT_E2E_*` artifacts after CI runs, removing stale lease variables, or general cleanup.
 
-DESTRUCTIVE, no undo; requires `confirm=true` plus a backup <24h. Detects whether the name is a hub variable or a rule_engine variable. Deleting a hub variable also deletes its connector device when one exists (`connectorDeleted` in the response).
+DESTRUCTIVE, no undo; requires `confirm=true` plus a backup <24h. Detects whether the name is a hub variable or a rule_engine variable. Deleting a hub variable also deletes its connector device when one exists (`connectorDeleted` in the response), and a rule-engine variable of the same name if there is one (`ruleEngineCopyDeleted:true`; otherwise `false`), so the name is gone from both stores.
 
 **Why the reference-safety refusal matters:** deleting a variable something still uses silently breaks it — null lookups → false conditions, and a literal `%varname%` left in substitutions. Without `force=true` the tool refuses when:
 - the hub's own in-use registry marks a hub variable as used (what Settings → Hub Variables shows in orange; Rule Machine and other registering apps appear there). This includes apps that use the variable's connector device, and the refusal names each app as `label (id=N)`;
@@ -35821,7 +36662,7 @@ The hub reports which apps use the connector device. Without `force=true` the to
 Hub Mesh shares hub variables between Hubitat hubs on the same LAN (not the Z-Wave/Zigbee radio mesh). Two variable operations, folded into the existing tools:
 
 - **Share / unshare** one of THIS hub's variables into the mesh: `hub_set_variable(name, meshShared=true|false)`. `meshShared` may stand alone or accompany a `value` write. It applies only to HUB variables — a rule_engine-only name is rejected. The result reports `meshShared` and `meshShareConfirmed` (null when the `sharedHubVariables` read-back is unavailable).
-- **Link** a variable a PEER hub shares onto this hub: `hub_create_variable(meshSourceHubId, meshSourceName, confirm=true)` — the pair comes from `hub_get_hub_mesh` `availableLinkedHubVariables[]` (`hubId` + `name`), and is mutually exclusive with the create forms (`name`/`type`/`value` or `variables`). The `createLinkedHubVar` GET returns 200 with an empty body even when nothing links, so the tool reads mesh state back and keys on the source: if the variable links (its name appears in `localLinkedHubVariables[]`, or its `availableLinkedHubVariables[]` row flips `linkedLocally:true`) you get `success`; if it stays present with `linkedLocally:false` (a confirmed silent no-op) you get a `success:false` FAILURE, NOT a soft warning; only an unreadable mesh list is a warn-not-fail. A no-op is usually transient — Hub Mesh takes time to re-establish a peer connection after that peer reboots or updates and a link briefly no-ops during that window before clearing itself — so wait and retry. If it persists, confirm the peer is online in `hub_get_hub_mesh` `peers[]` (`offline:false`, `warning:null`) and that this hub holds its mesh token (store it with `hub_update_hub_mesh(peer_hub_id, peer_token)`, read from the peer's OWN `hub_get_hub_mesh(include_token=true)`).
+- **Link** a variable a PEER hub shares onto this hub: `hub_create_variable(meshSourceHubId, meshSourceName, confirm=true)` — the pair comes from `hub_get_hub_mesh` `availableLinkedHubVariables[]` (`hubId` + `name`), and is mutually exclusive with the create forms (`name`/`type`/`value` or `variables`). The `createLinkedHubVar` GET returns 200 with an empty body even when nothing links, so the tool reads mesh state back and keys on the source: if the variable links (its name appears in `localLinkedHubVariables[]`, or its `availableLinkedHubVariables[]` row flips `linkedLocally:true`) you get `success`; if it stays present with `linkedLocally:false` (a confirmed silent no-op) you get a `success:false` FAILURE, NOT a soft warning; only an unreadable mesh list is a warn-not-fail. A no-op is usually transient — Hub Mesh takes time to re-establish a peer connection after that peer reboots or updates and a link briefly no-ops during that window before clearing itself — so wait and retry. If it persists, confirm the peer is online in `hub_get_hub_mesh` `peers[]` (`offline:false`, `warning:null`) and that this hub holds its mesh token (store it with `hub_update_hub_mesh(peerHubId, peerToken)`, read from the peer's OWN `hub_get_hub_mesh(includeToken=true)`).
 - **Unlink** a variable a peer shares (remove this hub's local mirror): `hub_delete_variable(name, confirm=true)` on the LOCAL mirror. The mirror shows up as an ordinary local hub variable whose display name is DECORATED (`"<sourceVar> on <peerName>"`) — pass that decorated name. Unlinking removes only THIS hub's local copy; the peer's source variable is untouched. It needs `force=true` when a real local app uses the mirror (the mesh row's `inUseByApps` is `true`) OR when that use can't be confirmed (the row is missing / `inUseByApps` unreadable); only a clean unlink (`inUseByApps:false`) does NOT require force, even though the hub's generic in-use registry always marks a mirror in-use (that registration is the mesh link itself, not a consumer). A successful unlink returns `unlinked:true`.
 - **Teardown ORDER matters.** To fully undo a shared→linked variable, unlink on the linking hub(s) FIRST (`hub_delete_variable` there), THEN unshare on the owner (`hub_set_variable(name, meshShared=false)`). Unsharing first silently STRANDS the mirrors: the owner hub cannot see or notify who linked its variable, so each linking hub keeps a stale local copy (last value, no orphan flag) that consuming apps keep reading. The unshare result carries a caution to this effect.
 
@@ -35925,7 +36766,7 @@ Reference for the bundle tools (hub_install_bundle, hub_list_bundles, hub_delete
 ### hub_delete_bundle
 
 - `bundleId` is the bundle id from hub_list_bundles. The hub's record of the bundle is read before the delete is sent, because the hub reports success for any id: an unknown id returns `success:false` ("No bundle with id N") and an unreadable record returns `success:false`, both with nothing deleted.
-- Without `deleteCode` only the bundle is removed; the apps, drivers and libraries it delivered stay in Code. Delete those with hub_delete_item(type, item_id) per item.
+- Without `deleteCode` only the bundle is removed; the apps, drivers and libraries it delivered stay in Code. Delete those with hub_delete_item(type, itemId) per item.
 - `deleteCode:true` also deletes the code ids the hub stored for the bundle (the bundle's `codeIds`). Each id is first looked up in its code list: an id with no code behind it (deleted since the install) is refused up front, naming it in `missingCode`, because the hub's delete fails part-way on it; delete the bundle without `deleteCode`, then each remaining item with hub_delete_item. Every item is backed up first (`backupFiles`), and the backups are kept until the delete has run. The sources are read and checked against the backup storage budget (`backupBudgetMb`) before any backup is written, so a source that cannot be read, or backups that would exceed the budget, leave nothing written. If a backup then cannot be written, nothing is deleted, and `backupFiles` lists the backups already written.
 - The hub keeps delivered code that is still in use (an installed app, a device, or code that #includes a library) and still reports success. The result lists `codeDeleted` and `codeKept` (type, id, name), and `codeUnverified` when a code list could not be read afterwards. For `codeKept`, remove the app instances or switch the devices to another driver, then delete each item with hub_delete_item. Deleting a library may break apps and drivers that #include it.
 - **Unconfirmed delete:** when the hub refuses the delete, answers something unrecognized, or the request fails, the result is `success:false` and the bundle is read again: `bundleExists` says whether it is still there (null when unknown) and, with `deleteCode`, `codeDeleted` / `codeKept` / `codeUnverified` say where each item stands, since the hub can delete part of the code before it reports failure. Check hub_list_bundles before retrying.
@@ -36001,7 +36842,7 @@ def getToolGuideSubSections() {
             builtin_app_tools_apps: ["hub_read_apps_code", "hub_list_drivers", "hub_list_hpm_packages",
                                      "hub_list_device_dependents"],
             builtin_app_tools_rules: ["hub_manage_native_rules_and_apps", "hub_call_rule",
-                                      "hub_get_rule_health", "hub_list_rule_local_variables"],
+                                      "hub_get_rule"],
             builtin_app_tools_crud: ["Safety model for native CRUD", "CRUD workflow example",
                                      "hub_delete_native_app",
                                      "hub_clone_native_app", "hub_export_native_app",
