@@ -6197,14 +6197,15 @@ private String _bugReportScrubSecrets(String text) {
     String keys = "${named}|signature|sig|auth|key|authorization|cookie"
     String narrowKeys = "${named}|signature|authorization|cookie"
     String start = /(?:(?<![\w-])|(?<=[_.-]))/
-    String notFlag = /(?!(?:true|false|null)(?:(?![^\s"'&}\])])|[,;](?:(?!\S)|[ \t]*["']?[\w.-]+["']?[ \t]*[:=])))/
+    String nextField = /["']?[\w.-]+["']?[ \t]*(?::|=(?=[^=\s"',;&}\])]))/
+    String notFlag = /(?!(?:true|false|null)(?:(?![^\s"'&}\])])|[,;](?:(?!\S)|[ \t]*${nextField})))/
     String out = text.replaceAll(/(?i)${start}(${keys})=${notFlag}(?!\\["'])[^&\s"']+/, '$1=<redacted>')
     out = out.replaceAll(/(?i)${start}((?:\\")?(?:${narrowKeys})\\"[ \t]*:[ \t]*\\")(?:\\\\(?:\\.|[^\\\r\n])|\\[^"\\\r\n]|[^\\"\r\n])*+(\\"|(?![^\r\n]))/, '$1<redacted>$2')
     String keyed = /(?:${start}\\?["']?(?:${narrowKeys})\\?["']?[ \t]*[:=][ \t]*|(?<![\w.-])\\?["']?(?:sig|auth|key)\\?["']?=)/
     out = out.replaceAll(/(?i)(${keyed})(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\\\r\n]))*+\2/, '$1$2<redacted>$2')
     out = out.replaceAll(/(?i)(${keyed}\\?["'])(?!<redacted>)\S+/, '$1<redacted>')
     String hv = /[^\s"',;})\]]/
-    String sep = /[,;](?=\S)(?!["']?[\w.-]+["']?[ \t]*[:=])/
+    String sep = /[,;](?=\S)(?!${nextField})/
     String plain = /[^\s"',;})\]0-9=+\/_~.]*+(?:\.(?!${hv}))?+/
     String shaped = /(?:(?!${plain}(?:${sep}${plain})*+(?!${hv}|${sep}))|(?=(?:${hv}|${sep}){16}))/
     out = out.replaceAll(/(?i)(?:(?<![\w-])|(?<=-))([A-Za-z0-9][A-Za-z0-9-]{0,63}-(?:${named})|api-key)[ \t]*:[ \t]*((?:Bearer|Basic|Digest|Token)[ \t]+(?!<redacted>)|${notFlag}(?!<redacted>)${shaped})${hv}++(?:${sep}${hv}*+)*+/, '$1: $2<redacted>')
