@@ -6203,7 +6203,7 @@ private String _bugReportScrubSecrets(String text) {
     out = out.replaceAll(/(?i)${start}((?:\\")?(?:${narrowKeys})\\"[ \t]*:[ \t]*\\")(?:\\\\(?:\\.|[^\\\r\n])|\\[^"\\\r\n]|[^\\"\r\n])*+(\\"|(?![^\r\n]))/, '$1<redacted>$2')
     String keyed = /(?:${start}\\?["']?(?:${narrowKeys})\\?["']?[ \t]*[:=][ \t]*|(?<![\w.-])\\?["']?(?:sig|auth|key)\\?["']?=)/
     out = out.replaceAll(/(?i)(${keyed})(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\\\r\n]))*+\2/, '$1$2<redacted>$2')
-    out = out.replaceAll(/(?i)(${keyed}\\?["'])(?!<redacted>)\S+/, '$1<redacted>')
+    out = out.replaceAll(/(?i)(${keyed}\\?["'])(?![ \t]*<redacted>)[ \t]*\S+/, '$1<redacted>')
     String hv = /[^\s"',;})\]]/
     String sep = /[,;](?=\S)(?!${nextField})/
     String plain = /[^\s"',;})\]0-9=+\/_~.]*+(?:\.(?!${hv}))?+/
