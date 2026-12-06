@@ -6197,7 +6197,7 @@ private String _bugReportScrubSecrets(String text) {
     String keys = "${named}|signature|sig|auth|key|authorization|cookie"
     String narrowKeys = "${named}|signature|authorization|cookie"
     String start = /(?:(?<![\w-])|(?<=[_.-]))/
-    String nextField = /["']?[\w.-]+["']?[ \t]*(?::|=(?=[^=\s"',;&}\])]))/
+    String nextField = /["']?[\w.-]+["']?[ \t]*(?::|=(?=[^=\s,;&}\])]|[ \t]*["']|[ \t]+[0-9]))/
     String notFlag = /(?!(?:true|false|null)(?:(?![^\s"'&}\])])|[,;](?:(?!\S)|[ \t]*${nextField})))/
     String out = text.replaceAll(/(?i)${start}(${keys})=${notFlag}(?!\\["'])[^&\s"']+/, '$1=<redacted>')
     out = out.replaceAll(/(?i)${start}((?:\\")?(?:${narrowKeys})\\"[ \t]*:[ \t]*\\")(?:\\\\(?:\\.|[^\\\r\n])|\\[^"\\\r\n]|[^\\"\r\n])*+(\\"|(?![^\r\n]))/, '$1<redacted>$2')
