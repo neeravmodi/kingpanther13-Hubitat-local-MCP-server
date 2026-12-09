@@ -6200,11 +6200,11 @@ private String _bugReportScrubSecrets(String text) {
     String keyed = /(?:${start}\\?["']?(?:${narrowKeys})\\?["']?[ \t]*[:=][ \t]*|(?<![\w.-])\\?["']?(?:sig|auth|key)\\?["']?=)/
     out = out.replaceAll(/(?i)(${keyed})(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\\\r\n]))*+\2/, '$1$2<redacted>$2')
     out = out.replaceAll(/(?i)(${keyed}\\?["'])(?![ \t]*<redacted>)[ \t]*\S+/, '$1<redacted>')
-    String hv = /(?:[^\s"',;})\]]|[})\]]++(?=[^\s"',;})\].]|\.[^\s"',;})\]]))/
     String sep = /[,;](?=\S)(?!${nextField})/
+    String hv = /(?:[^\s"',;})\]]|[})\]]++(?=[^\s"',;})\].]|\.[^\s"',;})\]]|${sep}))/
     String plain = /[^\s"',;})\]0-9=+\/_~.]*+(?:\.(?!${hv}))?+/
     String shaped = /(?:(?!${plain}(?:${sep}${plain})*+(?!${hv}|${sep}))|(?=(?:${hv}|${sep}){16}))/
-    out = out.replaceAll(/(?i)(?:(?<![\w-])|(?<=-))([A-Za-z0-9][A-Za-z0-9-]{0,63}-(?:${named})|api-key)[ \t]*:[ \t]*((?:Bearer|Basic|Digest|Token)[ \t]+(?!<redacted>)|${notFlag}(?!<redacted>)${shaped})${hv}++(?:${sep}${hv}*+)*+/, '$1: $2<redacted>')
+    out = out.replaceAll(/(?i)((?<=[A-Za-z0-9-])-(?:${named})|(?:(?<![\w-])|(?<=-))api-key)[ \t]*:[ \t]*((?:Bearer|Basic|Digest|Token)[ \t]+(?!<redacted>)|${notFlag}(?!<redacted>)${shaped})${hv}++(?:${sep}${hv}*+)*+/, '$1: $2<redacted>')
     out = out.replaceAll(/(?i)${start}(${narrowKeys})(\\?["']?)[ \t]*:[ \t]*${notFlag}(?:(?:true|false|null)[,;](?=\S))?(?=[A-Za-z0-9._~+\/=-]{16,})(?=[A-Za-z0-9._~+\/=-]*[0-9=+\/])[A-Za-z0-9._~+\/=-]{16,}/, '$1$2: <redacted>')
     out = out.replaceAll(/(?i)${start}(${pwKeys})[ \t]*:[ \t]*${notFlag}(?!<redacted>)[^\s"']{6,}/, '$1: <redacted>')
     out = out.replaceAll(/(?i)((?:Proxy-)?Authorization:[ \t]*(?:Bearer|Basic|Digest|Token)[ \t]+)[^\s"']+/, '$1<redacted>')
