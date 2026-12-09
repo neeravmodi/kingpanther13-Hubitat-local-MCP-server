@@ -5685,7 +5685,7 @@ def toolGenerateBugReport(args) {
     def allEntries = (history.entries ?: []).findAll { it.level == "error" || it.level == "warn" }
     def anchor = _bugReportResolveAnchor(args, allEntries)
     def scopedLogs = _bugReportScopedLogs(args, allEntries, anchor, windowMs)
-    def identity = mcpClientIdentity()
+    def identity = mcpClientIdentity(true)
     def env = _bugReportEnvironmentSummary(args, privacyMode, identity)
     def ruleInfo = _bugReportRuleInfo(args)
     def suggestedTitle = _bugReportSuggestedTitle(labelArgs, issueType)
@@ -6054,7 +6054,8 @@ private String _bugReportSubmitUrl(String issueType, String suggestedTitle, Map 
     return url.toString()
 }
 private String _bugReportField(value) {
-    return _bugReportScrubSecrets(_mcpClientString(value))
+    String s = _bugReportScrubSecrets(_mcpClientString(_bugReportScrubSecrets(value?.toString()), null))
+    return _mcpClientString(s)
 }
 private String _bugReportFormatLogEntry(entry) {
     def ts = formatTimestamp(entry.timestamp)
@@ -6199,7 +6200,7 @@ private String _bugReportScrubSecrets(String text) {
     String keyed = /(?:${start}\\?["']?(?:${narrowKeys})\\?["']?[ \t]*[:=][ \t]*|(?<![\w.-])\\?["']?(?:sig|auth|key)\\?["']?=)/
     out = out.replaceAll(/(?i)(${keyed})(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\\\r\n]))*+\2/, '$1$2<redacted>$2')
     out = out.replaceAll(/(?i)(${keyed}\\?["'])(?![ \t]*<redacted>)[ \t]*\S+/, '$1<redacted>')
-    String hv = /[^\s"',;})\]]/
+    String hv = /(?:[^\s"',;})\]]|[})\]]++(?=[^\s"',;})\].]|\.[^\s"',;})\]]))/
     String sep = /[,;](?=\S)(?!${nextField})/
     String plain = /[^\s"',;})\]0-9=+\/_~.]*+(?:\.(?!${hv}))?+/
     String shaped = /(?:(?!${plain}(?:${sep}${plain})*+(?!${hv}|${sep}))|(?=(?:${hv}|${sep}){16}))/
@@ -29051,7 +29052,8 @@ def _decodeHeaderValue(String value) {
         return null
     }
 }
-def mcpClientIdentity() {
+def mcpClientIdentity(boolean forReport = false) {
+    def clean = { v -> forReport && v != null ? _bugReportField(v) : _mcpClientString(v) }
     try {
         def body = request.JSON
         def messages = (body instanceof List) ? body : [body]
@@ -29060,12 +29062,12 @@ def mcpClientIdentity() {
         def chosen = valid.find { _mcpClientInfoFrom(it) != null } ?: valid[0]
         def params = (chosen.params instanceof Map) ? chosen.params : [:]
         def info = _mcpClientInfoFrom(chosen)
-        String name = info == null ? null : _mcpClientString(info["name"])
-        String version = info == null ? null : _mcpClientString(info["version"])
+        String name = info == null ? null : clean(info["name"])
+        String version = info == null ? null : clean(info["version"])
         Map client = [
             name: name,
             version: version,
-            title: info == null ? null : _mcpClientString(info["title"]),
+            title: info == null ? null : clean(info["title"]),
             wrapper: _mcpClientIsWrapper(name, version),
             protocolVersion: null,
             requestedProtocolVersion: null,
@@ -29075,14 +29077,14 @@ def mcpClientIdentity() {
         if (chosen.method == "initialize") {
             client.era = "legacy"
             def requested = params["protocolVersion"]
-            client.requestedProtocolVersion = _mcpClientString(requested)
+            client.requestedProtocolVersion = clean(requested)
             client.protocolVersion = _mcpClientString(_negotiatedProtocolVersion(requested))
         } else {
             client.protocolVersion = _requestHeader("MCP-Protocol-Version")
         }
         return [client: client]
     } catch (Throwable e) {
-        String detail = "${e.class.simpleName}: ${_bugReportScrubSecrets(_mcpClientString(e.message))}".toString()
+        String detail = "${e.class.simpleName}: ${forReport ? _bugReportField(e.message) : _bugReportScrubSecrets(_mcpClientString(e.message))}".toString()
         try {
             mcpLog("warn", "server", "MCP client identity read failed: ${detail}")
         } catch (Throwable ignored) {
@@ -29111,10 +29113,10 @@ private boolean _mcpClientIsWrapper(String name, String version) {
 private boolean _openAiClientRequest() {
     return mcpClientIdentity()?.client?.name == "openai-mcp"
 }
-private String _mcpClientString(value) {
+private String _mcpClientString(value, Integer maxChars = 120) {
     if (value == null) return null
     String s = value.toString().replaceAll(/[\r\n\t`]/, " ").replaceAll(/ {2,}/, " ").trim()
-    if (s.length() > 120) s = s.substring(0, 120)
+    if (maxChars != null && s.length() > maxChars) s = s.substring(0, maxChars)
     return s.isEmpty() ? null : s
 }
 def processJsonRpcMessage(msg) {
