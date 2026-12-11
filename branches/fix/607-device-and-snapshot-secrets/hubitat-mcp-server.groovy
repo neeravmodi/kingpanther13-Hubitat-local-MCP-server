@@ -10595,7 +10595,7 @@ def toolListDevices(Map args) {
     String lf = opts.labelFilter?.toLowerCase()
     String cf = opts.capabilityFilter
     String rf = opts.roomFilter
-    Map stateFilter = opts.stateFilter
+    Map stateFilter = opts.stateFilter?.collectEntries { k, v -> [(k): _listStateValue(k, v, opts.redact)] }
     Long staleMs = opts.staleHours != null ? (long) (opts.staleHours * 3600000L) : null
     Long sinceMs = opts.sinceDate?.time
     long nowMs = now()
@@ -10610,7 +10610,7 @@ def toolListDevices(Map args) {
         } else if (cf != null) continue
         if (opts.disabled != null && candidate.disabled != opts.disabled) continue
         if (rf != null && !rf.equalsIgnoreCase(candidate.roomName ?: "")) continue
-        if (stateFilter != null && stateFilter.any { k, v -> candidate.currentStates.get(k) != v }) continue
+        if (stateFilter != null && stateFilter.any { k, v -> _listStateValue(k, candidate.currentStates.get(k), opts.redact) != v }) continue
         if (staleMs != null || sinceMs != null) {
             Date la = candidate.lastActivity ? _parseSinceArg(candidate.lastActivity) : null
             if (candidate.lastActivity != null && la == null) { unanswered << candidate.id; continue }
@@ -10715,7 +10715,7 @@ private Map _listDeviceRecord(Map rec, Map opts, List attrNames, Map caps, Map b
     if (f.contains("mcpManaged") && childIds.contains(rec.id)) row.mcpManaged = true
     if (f.contains("linked") && rec.linked) row.linked = true
     if (f.contains("tags") && rec.tags) row.tags = rec.tags
-    if (f.contains("notes")) row.notes = rec.notes
+    if (f.contains("notes")) row.notes = _deviceConfigurationPublicValue(rec.notes)
     if (f.contains("source")) row.source = rec.source
     for (key in ["orphan", "user", "defaultCurrentState", "meshEnabled", "homekit", "showOnHome", "dashboardTypes", "defaultIcon", "remoteDeviceUrl"]) {
         if (f.contains(key)) row.put(key, rec.get(key))
@@ -11000,12 +11000,11 @@ private String _bypassDeviceLabel(Map fj, deviceId) {
     return fj?.device?.label ?: fj?.device?.name ?: "Device ${deviceId}".toString()
 }
 private Map _mapBypassEventRow(evt) {
-    boolean hidden = _redactsCredentials() && _deviceConfigurationSecretKey(evt.name)
     def row = [
         name: evt.name,
-        value: hidden && evt.value != null ? _appConfigRedactedMarker() : _deviceConfigurationPublicValue(evt.value),
+        value: _devicePublicAttributeValue(evt.name, evt.value),
         unit: evt.unit,
-        description: hidden && evt.descriptionText != null ? _appConfigRedactedMarker() : _deviceConfigurationPublicValue(evt.descriptionText),
+        description: _devicePublicAttributeValue(evt.name, evt.descriptionText),
         date: evt.date,
         isStateChange: evt.isStateChange
     ]
@@ -11204,7 +11203,10 @@ private _deviceConfigurationPublicValue(value, key = '') {
         return copy
     }
     if (value instanceof List) return value.collect { _deviceConfigurationPublicValue(it) }
-    if (value instanceof CharSequence) return _ruleSecretsMasked(value.toString(), [names: [], codes: []])
+    if (value instanceof CharSequence) {
+        String text = value.toString()
+        return text.indexOf('=') < 0 && text.indexOf('@') < 0 ? value : _ruleSecretsMasked(text, [names: [], codes: []])
+    }
     return value
 }
 private String _deviceMaskedNote() { 'secret parts masked' }
@@ -12241,6 +12243,8 @@ def _waitForCore(Map spec, List ids, boolean page, first, Long deadlineMs) {
     List readError = (0..<n).collect { false }
     def last = page ? [:] : first
     def pending = first
+    boolean redact = _redactsCredentials()
+    Set maskedMatchSet = redact ? spec.matchSet.collect { _deviceConfigurationPublicValue(it) } as Set : null
     Long conditionTrueSince = null
     boolean pastDeadline = false
     String outcome
@@ -12277,13 +12281,19 @@ def _waitForCore(Map spec, List ids, boolean page, first, Long deadlineMs) {
         polledCount++
         for (int i = 0; i < n; i++) {
             def v = values[i]
+            boolean hiding = false
+            if (redact && v instanceof CharSequence) {
+                def shown = _deviceConfigurationPublicValue(v)
+                hiding = shown.toString() != v.toString()
+                if (hiding) values[i] = v = shown
+            }
             if (v != null) {
                 everNonNull[i] = true
                 String cur = v.toString()
                 if (lastNonNull[i] != null && cur != lastNonNull[i]) sawChange[i] = true
                 lastNonNull[i] = cur
             }
-            def eval = _evalAttrCondition(v, comparator, spec.matchSet, spec.numericThreshold, spec.betweenLow, spec.betweenHigh)
+            def eval = _evalAttrCondition(v, comparator, hiding ? maskedMatchSet : spec.matchSet, spec.numericThreshold, spec.betweenLow, spec.betweenHigh)
             matched[i] = eval[0]
             if (eval[1]) sawNumeric[i] = true
         }
@@ -12425,8 +12435,8 @@ def toolGetDeviceHistory(args) {
             if (untilDate != null && evtDate != null && evtDate.after(untilDate)) continue
             appResults << [
                 name: evt.name,
-                value: evt.value,
-                description: evt.descriptionText,
+                value: _devicePublicAttributeValue(evt.name, evt.value),
+                description: _devicePublicAttributeValue(evt.name, evt.descriptionText),
                 date: evt.date
             ]
             if (appResults.size() >= limit) break
@@ -12489,9 +12499,9 @@ def toolGetDeviceHistory(args) {
                 if (untilDate != null && evtDate != null && evtDate.after(untilDate)) continue
                 locResults << [
                     name: evt.name,
-                    value: evt.value,
+                    value: _devicePublicAttributeValue(evt.name, evt.value),
                     unit: evt.unit,
-                    description: evt.descriptionText,
+                    description: _devicePublicAttributeValue(evt.name, evt.descriptionText),
                     date: evt.date,
                     type: evt.type,
                     isStateChange: evt.isStateChange,
@@ -12901,7 +12911,11 @@ private Map _applyDeviceEdit(deviceId, Map fj, Map fields, Map send, Map prefere
             for (item in wanted) {
                 if (actual instanceof Map && actual.get(item.key)?.toString() == item.value) {
                     if (d.data instanceof Map && d.data.get(item.key)?.toString() == item.value) unchanged << "dataValue.${item.key}".toString()
-                    else changes << [property: "dataValue.${item.key}", newValue: _deviceConfigurationPublicValue(item.value, item.key)]
+                    else {
+                        def change = [property: "dataValue.${item.key}", newValue: _deviceConfigurationPublicValue(item.value, item.key)]
+                        if (change.newValue != item.value) change.note = _deviceMaskedNote()
+                        changes << change
+                    }
                 }
                 else errors << [property: "dataValue.${item.key}", error: "Saved, but the data value reads back as ${_deviceShownJson(actual.get(item.key), item.key)}; inspect device data before retrying."]
             }
@@ -12917,7 +12931,7 @@ private Map _applyDeviceEdit(deviceId, Map fj, Map fields, Map send, Map prefere
             def before = _deviceEditCurrentValue(name, fj)
             def shown = name == 'room' ? (wanted ?: 'none') : wanted
             def change = [property: name, oldValue: _deviceConfigurationPublicValue(before, name), newValue: _deviceConfigurationPublicValue(shown, name)]
-            if (change.oldValue == change.newValue && (change.oldValue != before || change.newValue != shown)) change.note = _deviceMaskedNote()
+            if (change.oldValue != before || change.newValue != shown) change.note = _deviceMaskedNote()
             changes << change
         } else {
             def assistantError = specs[name].save == 'assistants' ?
@@ -13050,7 +13064,9 @@ private void _verifyDevicePreferenceWrite(String name, Map setting, List changes
         return
     }
     if (_devicePreferenceMatches(model, name, setting)) {
-        changes << [property: "preference.${name}", newValue: _devicePreferenceIsSecret(entry) ? [type: entry.type, value: _appConfigRedactedMarker()] : _deviceConfigurationPublicValue(setting)]
+        def change = [property: "preference.${name}", newValue: _devicePreferenceIsSecret(entry) ? [type: entry.type, value: _appConfigRedactedMarker()] : _deviceConfigurationPublicValue(setting)]
+        if (change.newValue != setting) change.note = _deviceMaskedNote()
+        changes << change
     } else {
         errors << [property: "preference.${name}", stage: "verify", status: "mismatch", error: "Saved, but the preference reads back as a different value. Inspect the device configuration before retrying."]
     }
@@ -23635,7 +23651,7 @@ private void _rmMaskSnapshotText(Map config, Map status, Map hidden, boolean rul
         if (node instanceof List) return node.collect { walk.call(it) }
         if (!(node instanceof Map)) return node
         node.collectEntries { k, v ->
-            [(k): v instanceof CharSequence ? (k in ['title', 'description', 'paragraph', 'url'] ? _ruleSecretsMasked(v, mask) : v) : (k == 'options' ? v : walk.call(v))]
+            [(k): v instanceof CharSequence ? (k in ['title', 'description', 'paragraph', 'text', 'url'] ? _ruleSecretsMasked(v, mask) : v) : (k == 'options' ? v : walk.call(v))]
         }
     }
     if (config?.configPage != null) config.configPage = walk.call(config.configPage)
@@ -36290,7 +36306,7 @@ MCP-managed virtual devices:
 
 Call `hub_get_device(deviceId=..., mode="configuration")` before an update. `editableFields` has one entry per `fields` name: its `name`, `type`, `minimum`/`maximum` for integers, `options` (or an `optionsReference` lookup, which may be paged: follow its `nextCursor`, or narrow it with `nameFilter` where the tool takes one) where the page offers choices, the current `value`, `writable` with a `reason` when this device does not offer it, and `requiresConfirmation` when it needs confirm=true. An unset field and one saved as null both read `value: null`. `preferences` lists the driver's declared preferences with type, options, range, default and saved value; `valueStatus` tells `stored` from `unset`, and a driver default does not prove the setting was saved. `deviceInfo` carries the driver identity; `preferenceRead` and `deviceInfoRead` give each read's status. Use `mode="details"` with optional `sections` for wider inspection.
 
-Details mode does not inline event or log history; it points to the read tools for them. With Hide passwords and credentials on (the default), password preferences and credential-named values read `***redacted (password)***`, and so do a secret-named URL query, matrix (`;`) or fragment (`#`) parameter and a URL's `user:password@` password inside any value, in every mode, in event rows, in hub_list_devices states and the context summary, and in hub_update_device's results, where a change or read-back error whose difference the masking hides says `secret parts masked`; hub_update_device refuses a field, data value or preference that contains a redaction marker (either marker). Missing or unrecognized native data is reported as partial or unavailable. It never proves the device has no settings. `driverSource` gives a ready hub_get_source call when a user driver resolves to exactly one driver. Otherwise it gives the hub_list_drivers lookup and the reason. Built-in driver source is not available. Driver source can show more declarations, but it never shows the device's saved preference values. Every mode is read-only (it is also in hub_read_devices), and device authorization still applies.
+Details mode does not inline event or log history; it points to the read tools for them. With Hide passwords and credentials on (the default), password preferences and credential-named values read `***redacted (password)***`. So do a secret-named URL query, matrix (`;`) or fragment (`#`) parameter and the password in a URL's `user:password@` part, inside any value. This holds in every mode, in device, app and location event rows, in hub_list_devices states, notes and the context summary, in `waitFor.finalValue`, and in hub_update_device's results. A hub_update_device change or read-back error that shows a masked value, a whole credential-named one included, says `secret parts masked`. hub_update_device refuses a field, data value or preference that contains a redaction marker (either marker). Missing or unrecognized native data is reported as partial or unavailable. It never proves the device has no settings. `driverSource` gives a ready hub_get_source call when a user driver resolves to exactly one driver. Otherwise it gives the hub_list_drivers lookup and the reason. Built-in driver source is not available. Driver source can show more declarations, but it never shows the device's saved preference values. Every mode is read-only (it is also in hub_read_devices), and device authorization still applies.
 
 For smaller expanded reads, pass `fields=[]` to discover `availableFields`, then select exact names. Configuration selection applies to preference names, editable property names and device-info keys. Details selection applies to section keys; attributes also accepts an individual attribute name. Commands and jobs use the row indices returned by `availableFields`, so duplicate or unnamed rows remain selectable. Omitting `fields` retains the full selected sections.
 Examples: `fields=["txtEnable"]` in configuration mode, or `sections=["state"], fields=["lastRefresh"]` in details mode.
@@ -36452,7 +36468,7 @@ Duplicates an existing MCP custom-engine rule into a new, independent rule with 
 ### Rule Backups (Automatic)
 - With `backupBeforeRuleEdits` enabled (default), hub_set_rule takes one fresh snapshot before an update batch and one before a native rule form workflow. Subsequent submissions in that workflow reuse its snapshot. Snapshot failure prevents the edit. Creating a new rule or navigating its parent does not have a previous child rule to restore.
 - hub_set_native_app updates and form workflows on other classic apps take one baseline snapshot first while `backupBeforeRuleEdits` is on, reused for the same app for one hour unless `backupEveryRuleWrite` is on, which takes a fresh snapshot before every edit. Its creates take none; a button_rule create takes one of its Button Controller.
-- Password-typed and credential-named settings are not stored in pre-write snapshots, whatever Hide passwords and credentials says: the snapshot lists them in `redactedSettings`, and their values read `***redacted (password)***` where the stored configure page's titles, descriptions, paragraphs and links print them, and in another app's stored state. Restore replays settings, so a non-secret setting whose value repeats a password keeps it; a Rule Machine or Button Rule's state and its App Cloner export (whose secret settings are still nulled) are not text-masked. A restore leaves a live password unchanged (`passwordsKept`); an app recreated by restore needs them re-entered in the native UI (`passwordsToReenter`); when the restored app's settings cannot be read to confirm them, they are listed in `passwordsUnverified`.
+- Password-typed and credential-named settings are not stored in pre-write snapshots, whatever Hide passwords and credentials says: the snapshot lists them in `redactedSettings`, and their values read `***redacted (password)***` where the stored configure page's titles, descriptions, paragraphs, text and links print them, and in another app's stored state, event subscriptions and scheduled jobs. Restore replays settings, so a non-secret setting whose value repeats a password keeps it; a Rule Machine or Button Rule's state and its App Cloner export (whose secret settings are still nulled) are not text-masked. A restore leaves a live password unchanged (`passwordsKept`); an app recreated by restore needs them re-entered in the native UI (`passwordsToReenter`); when the restored app's settings cannot be read to confirm them, they are listed in `passwordsUnverified`.
 - hub_delete_custom_rule auto-backs up to File Manager as mcp_rule_backup_<name>_<timestamp>.json
 - Restore via: hub_read_file → hub_import_custom_rule
 - Skip backup: set testRule=true when creating/updating
@@ -36625,7 +36641,7 @@ Issue-type routing: `issueType` picks the GitHub issue template behind `submitUr
 
 **Summary record.** `{id, label, name, driver, room, disabled, deviceNetworkId, lastActivity, currentStates}` plus `protocol` (zigbee/zwave/matter/network/bluetooth/virtual), `parentDeviceId` on child devices, `mcpManaged`, `linked` (Hub Mesh) and `tags` when they apply. `label` is the display name; group by `parentDeviceId` to count a parent's children.
 
-**Filters** apply before paging, in this order: scope, `disabled` (true = only disabled, false = only enabled), `labelFilter` (label substring), `capabilityFilter` (exact capability name), `roomFilter` (exact room name), `stateFilter` (`{"switch":"on"}`: every named attribute must read that value; a credential-named attribute is refused while Hide passwords and credentials is on), `staleHours` (no activity for that long; never-active devices count as stale), `changedSince` (active at or after epoch ms or ISO-8601 with an offset; a returned `lastActivity` round-trips). A device the capability feed does not list (for `capabilityFilter`) or whose `lastActivity` does not parse (for `staleHours`/`changedSince`) is excluded and named in `metadataUnavailableIds` with `partial: true`; a record showing `capabilities` or `buttonCount` for a device the feed does not list carries `metadataUnavailable: true`. A zero match carries `capabilityFilterMatchedKnownCapability` or `roomFilterMatchedKnownRoom` to tell a typo from an empty result. If the capability feed cannot be read or lists no device the response carries `capabilitiesUnavailable: true` and capabilityFilter matches nothing.
+**Filters** apply before paging, in this order: scope, `disabled` (true = only disabled, false = only enabled), `labelFilter` (label substring), `capabilityFilter` (exact capability name), `roomFilter` (exact room name), `stateFilter` (`{"switch":"on"}`: every named attribute must read that value; while Hide passwords and credentials is on, a credential-named attribute is refused and other values are compared with their URL secrets masked on both sides), `staleHours` (no activity for that long; never-active devices count as stale), `changedSince` (active at or after epoch ms or ISO-8601 with an offset; a returned `lastActivity` round-trips). A device the capability feed does not list (for `capabilityFilter`) or whose `lastActivity` does not parse (for `staleHours`/`changedSince`) is excluded and named in `metadataUnavailableIds` with `partial: true`; a record showing `capabilities` or `buttonCount` for a device the feed does not list carries `metadataUnavailable: true`. A zero match carries `capabilityFilterMatchedKnownCapability` or `roomFilterMatchedKnownRoom` to tell a typo from an empty result. If the capability feed cannot be read or lists no device the response carries `capabilitiesUnavailable: true` and capabilityFilter matches nothing.
 
 **Projection.** `fields` (format summary or detailed only) picks record fields (`id` always kept): id, label, name, driver, room, roomId, disabled, deviceNetworkId, lastActivity, protocol, parentDeviceId, mcpManaged, linked, tags, notes, source, currentStates, capabilities, attributes, commands, orphan (its parent device is gone), user (user-installed driver), defaultCurrentState, meshEnabled (shared over Hub Mesh), homekit (exposed to HomeKit; false while the HomeKit integration is off), showOnHome, dashboardTypes, defaultIcon, remoteDeviceUrl (a linked device's page on its source hub), buttonCount (button devices only; 1 when the driver reports no numberOfButtons). With `scope='all'`, `fields` takes identity fields only (the refusal lists them). `attributeNames` (format summary or context only) picks the attributes in `currentStates` and context lines; the default set is switch, level, motion, contact, presence, lock, temperature, humidity, illuminance, battery, power, energy, thermostatMode, thermostatOperatingState, heatingSetpoint, coolingSetpoint, speed, position, valve, water and smoke. An explicit set that matches nothing in context returns `attributeNamesMatchedNoAttributes: true`.
 
@@ -36643,7 +36659,7 @@ Only query devices the user has mentioned or that are relevant to their request.
 
 To read one attribute, take it from `attributes[]` by name; an absent entry means the driver never reported it.
 
-**waitFor** (summary mode only) blocks until an attribute matches, then returns the summary from the last check plus a `waitFor` block `{attribute, expected, converged, finalValue, elapsedMs, polledCount}`. One call replaces client-side read-and-sleep loops: confirm a command took effect, wait for a sensor threshold, detect that Z-Wave inclusion finished. Each check reads the device once; the first check is the summary read itself.
+**waitFor** (summary mode only) blocks until an attribute matches, then returns the summary from the last check plus a `waitFor` block `{attribute, expected, converged, finalValue, elapsedMs, polledCount}`. One call replaces client-side read-and-sleep loops: confirm a command took effect, wait for a sensor threshold, detect that Z-Wave inclusion finished. Each check reads the device once; the first check is the summary read itself. While Hide passwords and credentials is on, a value with URL secrets is compared and reported with them masked, and the expected values are masked the same way.
 - Keys: `attribute` plus exactly one of `expectedValue` / `expectedValues`. `comparator`: eq (default, value in the set), ne (a non-null value not in the set), gt/gte/lt/lte (numeric threshold in `expectedValue`), between (inclusive `[low, high]` in `expectedValues`); a numeric comparator never matches a null or non-numeric value. `stableForMs` (default 0, below timeoutMs): the match must hold that long, and a value that leaves the condition restarts the window. `timeoutMs` 100-60000 (default 5000). `pollIntervalMs` 50-5000 (default 200, clamped to timeoutMs) is the target cadence: each check's read time comes off the sleep, down to half the interval. Unknown keys are refused.
 - A wait that does not converge is not an error: `converged: false`, `timedOut: true`, the last `finalValue` and `transitioning` (the value was still changing). `neverReported: true` means no value all window (often a misspelled attribute); `nonNumericAttribute: true` with a `note` means a numeric comparator met a non-numeric value. `readError: true` means a read failed on some check, which counted as no value; `interrupted: true` means the hub reloaded mid-wait.
 - On the cloud relay, or with a LAN time budget set, the wait ends by the request deadline: `budgetLimited: true` with `budgetNote`, `requestedTimeoutMs` and `timeoutMs`; wait again in a new call. A `stableForMs` that cannot settle in the time left is refused.
