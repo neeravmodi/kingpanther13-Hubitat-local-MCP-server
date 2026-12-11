@@ -10473,9 +10473,9 @@ private Map _listDevicesOptions(Map args) {
         }
         stateFilter = [:]
         args.stateFilter.each { k, v -> stateFilter.put(k.toString(), v.toString()) }
-        List hidden = _redactsCredentials() ? stateFilter.keySet().findAll { _deviceConfigurationSecretKey(it) } as List : []
+        List hidden = stateFilter.keySet().findAll { _deviceAttributeHidden(it) } as List
         if (hidden) {
-            throw new IllegalArgumentException("stateFilter cannot match ${hidden.join(', ')}: credential-named attributes are hidden while 'Hide passwords and credentials' is on.")
+            throw new IllegalArgumentException("stateFilter cannot match ${hidden.join(', ')}: ${_hiddenAttributeReason()}")
         }
     }
     for (argName in ["attributeNames", "fields"]) {
@@ -10536,7 +10536,7 @@ private Map _listDevicesOptions(Map args) {
         roomFilter: args.roomFilter ?: null, disabled: args.disabled, staleHours: args.staleHours,
         stateFilter: stateFilter ?: null, sinceDate: sinceDate,
         attributeNames: args.attributeNames ?: null, limit: args.limit != null ? (Math.min(args.limit as long, (long) Integer.MAX_VALUE) as int) : 0,
-        cursor: args.cursor?.toString(), redact: _redactsCredentials(), deviceIds: deviceIds,
+        cursor: args.cursor?.toString(), redact: _redactsCredentials(), redactTokens: _redactsAccessTokens(), deviceIds: deviceIds,
         waitFor: args.waitFor != null ? _waitForSpec(args.waitFor, true, 60000, 200) : null]
     if (sinceDate != null) {
         opts.changedSince = (since instanceof Number || since.toString().trim().isLong()) ?
@@ -10595,7 +10595,7 @@ def toolListDevices(Map args) {
     String lf = opts.labelFilter?.toLowerCase()
     String cf = opts.capabilityFilter
     String rf = opts.roomFilter
-    Map stateFilter = opts.stateFilter?.collectEntries { k, v -> [(k): _listStateValue(k, v, opts.redact)] }
+    Map stateFilter = opts.stateFilter?.collectEntries { k, v -> [(k): _stateFilterValue(k, v, opts)] }
     Long staleMs = opts.staleHours != null ? (long) (opts.staleHours * 3600000L) : null
     Long sinceMs = opts.sinceDate?.time
     long nowMs = now()
@@ -10610,7 +10610,7 @@ def toolListDevices(Map args) {
         } else if (cf != null) continue
         if (opts.disabled != null && candidate.disabled != opts.disabled) continue
         if (rf != null && !rf.equalsIgnoreCase(candidate.roomName ?: "")) continue
-        if (stateFilter != null && stateFilter.any { k, v -> _listStateValue(k, candidate.currentStates.get(k), opts.redact) != v }) continue
+        if (stateFilter != null && stateFilter.any { k, v -> _stateFilterValue(k, candidate.currentStates.get(k), opts) != v }) continue
         if (staleMs != null || sinceMs != null) {
             Date la = candidate.lastActivity ? _parseSinceArg(candidate.lastActivity) : null
             if (candidate.lastActivity != null && la == null) { unanswered << candidate.id; continue }
@@ -10758,6 +10758,19 @@ private Map _listDeviceRecord(Map rec, Map opts, List attrNames, Map caps, Map b
 }
 private _listStateValue(String name, value, boolean redact) {
     return redact ? _devicePublicAttributeValue(name, value) : value
+}
+private _stateFilterValue(String name, value, Map opts) {
+    return _deviceComparedValue(_listStateValue(name, value, opts.redact), false, opts.redactTokens == true)
+}
+private _deviceComparedValue(value, boolean credentials, boolean tokens) {
+    def v = credentials ? _deviceConfigurationPublicValue(value) : value
+    return tokens && v instanceof CharSequence ? _redactAccessTokens(v.toString()) : v
+}
+private boolean _deviceAttributeHidden(name) {
+    return (_redactsCredentials() && _deviceConfigurationSecretKey(name)) || (_redactsAccessTokens() && name?.toString() ==~ /(?i)access_?token/)
+}
+private String _hiddenAttributeReason() {
+    return "credential-named attributes are hidden while 'Hide passwords and credentials' is on, and access tokens while 'Hide access tokens' is on."
 }
 private Map _emptyDeviceList(String format, String message) {
     if (format == "ids") return [deviceIds: [], count: 0, total: 0, message: message]
@@ -12177,8 +12190,8 @@ def _evalAttrCondition(value, comparator, matchSet, numericThreshold, betweenLow
     return [matched, true]
 }
 private void _refuseCredentialPoll(attribute) {
-    if (attribute != null && _redactsCredentials() && _deviceConfigurationSecretKey(attribute)) {
-        throw new IllegalArgumentException("Cannot wait for a value of ${attribute}: credential-named attributes are hidden while 'Hide passwords and credentials' is on.")
+    if (attribute != null && _deviceAttributeHidden(attribute)) {
+        throw new IllegalArgumentException("Cannot wait for a value of ${attribute}: ${_hiddenAttributeReason()}")
     }
 }
 private void _refuseUnsettledWait(Map spec, reqT0) {
@@ -12244,7 +12257,8 @@ def _waitForCore(Map spec, List ids, boolean page, first, Long deadlineMs) {
     def last = page ? [:] : first
     def pending = first
     boolean redact = _redactsCredentials()
-    Set maskedMatchSet = redact ? spec.matchSet.collect { _deviceConfigurationPublicValue(it) } as Set : null
+    boolean tokens = _redactsAccessTokens()
+    Set maskedMatchSet = (redact || tokens) ? spec.matchSet.collect { _deviceComparedValue(it, redact, tokens) } as Set : null
     Long conditionTrueSince = null
     boolean pastDeadline = false
     String outcome
@@ -12282,8 +12296,8 @@ def _waitForCore(Map spec, List ids, boolean page, first, Long deadlineMs) {
         for (int i = 0; i < n; i++) {
             def v = values[i]
             boolean hiding = false
-            if (redact && v instanceof CharSequence) {
-                def shown = _deviceConfigurationPublicValue(v)
+            if ((redact || tokens) && v instanceof CharSequence) {
+                def shown = _deviceComparedValue(v, redact, tokens)
                 hiding = shown.toString() != v.toString()
                 if (hiding) values[i] = v = shown
             }
@@ -36641,7 +36655,7 @@ Issue-type routing: `issueType` picks the GitHub issue template behind `submitUr
 
 **Summary record.** `{id, label, name, driver, room, disabled, deviceNetworkId, lastActivity, currentStates}` plus `protocol` (zigbee/zwave/matter/network/bluetooth/virtual), `parentDeviceId` on child devices, `mcpManaged`, `linked` (Hub Mesh) and `tags` when they apply. `label` is the display name; group by `parentDeviceId` to count a parent's children.
 
-**Filters** apply before paging, in this order: scope, `disabled` (true = only disabled, false = only enabled), `labelFilter` (label substring), `capabilityFilter` (exact capability name), `roomFilter` (exact room name), `stateFilter` (`{"switch":"on"}`: every named attribute must read that value; while Hide passwords and credentials is on, a credential-named attribute is refused and other values are compared with their URL secrets masked on both sides, as hub_get_device masks them), `staleHours` (no activity for that long; never-active devices count as stale), `changedSince` (active at or after epoch ms or ISO-8601 with an offset; a returned `lastActivity` round-trips). A device the capability feed does not list (for `capabilityFilter`) or whose `lastActivity` does not parse (for `staleHours`/`changedSince`) is excluded and named in `metadataUnavailableIds` with `partial: true`; a record showing `capabilities` or `buttonCount` for a device the feed does not list carries `metadataUnavailable: true`. A zero match carries `capabilityFilterMatchedKnownCapability` or `roomFilterMatchedKnownRoom` to tell a typo from an empty result. If the capability feed cannot be read or lists no device the response carries `capabilitiesUnavailable: true` and capabilityFilter matches nothing.
+**Filters** apply before paging, in this order: scope, `disabled` (true = only disabled, false = only enabled), `labelFilter` (label substring), `capabilityFilter` (exact capability name), `roomFilter` (exact room name), `stateFilter` (`{"switch":"on"}`: every named attribute must read that value; while Hide passwords and credentials is on, a credential-named attribute is refused (an `accessToken` one while Hide access tokens is on) and other values are compared with their URL secrets masked on both sides, as hub_get_device masks them), `staleHours` (no activity for that long; never-active devices count as stale), `changedSince` (active at or after epoch ms or ISO-8601 with an offset; a returned `lastActivity` round-trips). A device the capability feed does not list (for `capabilityFilter`) or whose `lastActivity` does not parse (for `staleHours`/`changedSince`) is excluded and named in `metadataUnavailableIds` with `partial: true`; a record showing `capabilities` or `buttonCount` for a device the feed does not list carries `metadataUnavailable: true`. A zero match carries `capabilityFilterMatchedKnownCapability` or `roomFilterMatchedKnownRoom` to tell a typo from an empty result. If the capability feed cannot be read or lists no device the response carries `capabilitiesUnavailable: true` and capabilityFilter matches nothing.
 
 **Projection.** `fields` (format summary or detailed only) picks record fields (`id` always kept): id, label, name, driver, room, roomId, disabled, deviceNetworkId, lastActivity, protocol, parentDeviceId, mcpManaged, linked, tags, notes, source, currentStates, capabilities, attributes, commands, orphan (its parent device is gone), user (user-installed driver), defaultCurrentState, meshEnabled (shared over Hub Mesh), homekit (exposed to HomeKit; false while the HomeKit integration is off), showOnHome, dashboardTypes, defaultIcon, remoteDeviceUrl (a linked device's page on its source hub), buttonCount (button devices only; 1 when the driver reports no numberOfButtons). With `scope='all'`, `fields` takes identity fields only (the refusal lists them). `attributeNames` (format summary or context only) picks the attributes in `currentStates` and context lines; the default set is switch, level, motion, contact, presence, lock, temperature, humidity, illuminance, battery, power, energy, thermostatMode, thermostatOperatingState, heatingSetpoint, coolingSetpoint, speed, position, valve, water and smoke. An explicit set that matches nothing in context returns `attributeNamesMatchedNoAttributes: true`.
 
@@ -36663,7 +36677,7 @@ To read one attribute, take it from `attributes[]` by name; an absent entry mean
 - Keys: `attribute` plus exactly one of `expectedValue` / `expectedValues`. `comparator`: eq (default, value in the set), ne (a non-null value not in the set), gt/gte/lt/lte (numeric threshold in `expectedValue`), between (inclusive `[low, high]` in `expectedValues`); a numeric comparator never matches a null or non-numeric value. `stableForMs` (default 0, below timeoutMs): the match must hold that long, and a value that leaves the condition restarts the window. `timeoutMs` 100-60000 (default 5000). `pollIntervalMs` 50-5000 (default 200, clamped to timeoutMs) is the target cadence: each check's read time comes off the sleep, down to half the interval. Unknown keys are refused.
 - A wait that does not converge is not an error: `converged: false`, `timedOut: true`, the last `finalValue` and `transitioning` (the value was still changing). `neverReported: true` means no value all window (often a misspelled attribute); `nonNumericAttribute: true` with a `note` means a numeric comparator met a non-numeric value. `readError: true` means a read failed on some check, which counted as no value; `interrupted: true` means the hub reloaded mid-wait.
 - On the cloud relay, or with a LAN time budget set, the wait ends by the request deadline: `budgetLimited: true` with `budgetNote`, `requestedTimeoutMs` and `timeoutMs`; wait again in a new call. A `stableForMs` that cannot settle in the time left is refused.
-- The wait BLOCKS the request and queues concurrent MCP calls; keep timeoutMs tight. A credential-named attribute (lockCodes, a PIN or code) reads as the redaction marker while Hide passwords and credentials is on, and a wait on one is refused, since a match would confirm a guess.
+- The wait BLOCKS the request and queues concurrent MCP calls; keep timeoutMs tight. A credential-named attribute (lockCodes, a PIN or code) reads as the redaction marker while Hide passwords and credentials is on, and a wait on one is refused, since a match would confirm a guess; so is a wait on an `accessToken` attribute while Hide access tokens is on.
 
 ### hub_list_device_events
 - Higher limits (50+) may slow the hub; default limit applies otherwise.
