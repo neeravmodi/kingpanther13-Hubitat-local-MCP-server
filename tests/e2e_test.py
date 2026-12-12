@@ -6795,6 +6795,7 @@ def pagePw() {
             paragraph "p-state: ${settings.p == 'SECRET_VALUE' ? 'kept' : 'changed'}"
             paragraph "login: ${settings.p}"
             paragraph "short: ${settings.p3}; pw12 stays"
+            paragraph "toggle: true"
             href "pageMore", title: "More", description: "open"
         }
     }
@@ -6802,7 +6803,10 @@ def pagePw() {
 
 def pageMore() {
     dynamicPage(name: "pageMore", title: "More") {
-        section { input "note2", "text", title: "Second note", required: false }
+        section {
+            input "note2", "text", title: "Second note", required: false
+            input "usePassword", "bool", title: "Use password", required: false
+        }
     }
 }
 
@@ -6847,6 +6851,9 @@ def updated() {}
                                                            "doorLedPin": "13", "lockErrorCode": "E42",
                                                            "p2": "temp", "p3": "pw1"}}, instance_id)
             assert first.get("success") is True, f"setting the password failed: {first}"
+            # A credential-named toggle stored on another page: its "true" is not a secret to look for in this page's text.
+            toggled = self._native_app("update", {"fields": {"usePassword": True}, "page": "pageMore"}, instance_id)
+            assert toggled.get("success") is True, f"storing the toggle failed: {toggled}"
             # Credential-named text inputs: the form result masks them like hub_get_app_config does.
             form = self._native_app_form(instance_id, {"kind": "open"})
             shown = {f["name"]: f.get("value") for f in form.get("fields", []) if f["name"] in ("apiKey", "disarmPin")}
@@ -6870,6 +6877,7 @@ def updated() {}
                 text = json.dumps(payload)
                 assert "login: ***redacted (password)***" in text and secret not in text, f"{where} printed the stored password: {payload}"
                 assert "short: ***redacted (password)***; pw12 stays" in text, f"{where} did not mask the short password as a word: {payload}"
+                assert "toggle: true" in text, f"{where} masked a toggle's value in the page text: {payload}"
                 names = {i.get("name") for s in (payload.get("page") or {}).get("sections", []) for i in s.get("inputs", [])}
                 assert "temperatureSensor" in names, f"{where} rewrote an input name holding a password: {sorted(names)}"
                 ids = {c.get("controlId") for c in payload.get("controls") or []}
@@ -9539,7 +9547,8 @@ def updated() {}
     @test("native_apps")
     def test_set_rule_setvariable_from_device_and_math(self) -> None:
         # Set Variable from a device attribute, variable math, string copy and offsets; a numeric
-        # source cannot fill a String or Boolean target; running the actions computes the value.
+        # source cannot fill a String or Boolean target; running the actions computes the value. A Token
+        # action's position is readable: its setting name (valToken) only looks like a credential.
         temperature = self.get_test_temperature_ids()[0]
         switch = self._ensure_perm_fixture("switch_a")
         names = self._ensure_perm_variables("sv_number", "sv_num_src", "sv_string", "sv_str_src", "sv_bool")
@@ -9558,10 +9567,14 @@ def updated() {}
             math("+", 10), math("-", target), math("+", 5.5), math("absolute", None),
             native_change("action", type="modeActs", subtype="getSetVariable", fields=[
                 native_field("xVarV.#", "enum", text), native_field("valStringOp.#", "enum", "Copy variable"),
-                native_field("xVar3.#", "enum", text_source)])])
+                native_field("xVar3.#", "enum", text_source)]),
+            native_change("action", type="modeActs", subtype="getSetVariable", fields=[
+                native_field("xVarV.#", "enum", text), native_field("valStringOp.#", "enum", "Token"),
+                native_field("uVar2.#", "bool", True), native_field("xVar2.#", "enum", text_source),
+                native_field("valDelim.#", "text", ","), native_field("valToken.#", "number", 2)])])
         runner = None
         try:
-            device, plus, minus, plus_dec, absolute, copied = [str(r["id"]) for r in created["actions"]]
+            device, plus, minus, plus_dec, absolute, copied, token = [str(r["id"]) for r in created["actions"]]
             values = self._rm_values(app_id)
             self._rm_assert_stored(values, device, {"tCustomAttr": "temperature", "customDev": [temperature]})
             self._rm_assert_stored(values, plus, {"xVar3": target, "valMathOp": "+", "valConst2": 10})
@@ -9569,6 +9582,8 @@ def updated() {}
             self._rm_assert_stored(values, plus_dec, {"valConst2": 5.5})
             assert "xVar4." + absolute not in values and "valConst2." + absolute not in values, values
             self._rm_assert_stored(values, copied, {"xVar3": text_source, "valStringOp": "Copy variable"})
+            self._rm_assert_stored(values, token, {"valStringOp": "Token", "valToken": 2})
+            assert "token(2)" in self._rm_page(app_id, "selectActions"), "the rule's page masked the token position"
             assert "numOp." + copied not in values and "customDev." + copied not in values, values
             self._rm_refuse_all(app_id, [[self._rm_variable_action(bad, "device attribute", [
                 native_field("customDev.#", "capability.*", str(switch)), native_field("tCustomAttr.#", "enum", "switch")])]

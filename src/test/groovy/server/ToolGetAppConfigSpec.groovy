@@ -1205,6 +1205,63 @@ class ToolGetAppConfigSpec extends ToolSpecBase {
         !hubGet.calls.any { it.path.toString().startsWith('/installedapp/statusJson') }
     }
 
+    // Live: the configure page returns toggles as strings, and one declared on another page has no type here, so its
+    // "true" was collected as a secret and masked in every sentence the page printed.
+    @spock.lang.Unroll
+    def "a credential-named toggle's true or false is not masked in the page text (#flags)"() {
+        given:
+        settingsMap.enableRead = true
+        def sections = [[title: '', input: [], body: [[element: 'paragraph', description: 'Returns true or false; key APIKEY99, PIN 13']]]]
+        hubGet.register('/installedapp/configure/json/35') { params ->
+            makeAppConfigJson([configPage: [name: 'mainPage', title: 'App', install: true, refreshInterval: null, sections: sections],
+                               settings: [redactCredentials: 'true', redactAccessTokens: 'false', apiKey: 'APIKEY99', alarmPin: '13']])
+        }
+        registerStatusJson([redactCredentials: 'bool', redactAccessTokens: 'bool', apiKey: 'text', alarmPin: 'text'])
+
+        when:
+        def result = script.toolGetAppConfig([appId: 35] + flags)
+
+        then: 'a real secret beside them, a short PIN included, is still masked'
+        result.page.sections[0].paragraphs == ['Returns true or false; key ***redacted (password)***, PIN ***redacted (password)***']
+
+        where:
+        flags << [[:], [includeSettings: true], [includeStatus: true]]
+    }
+
+    def "a password setting whose value is the word true is still masked"() {
+        given:
+        settingsMap.enableRead = true
+        hubGet.register('/installedapp/configure/json/35') { params -> makeAppConfigJson([settings: [brokerPw: 'true', authToken: 'true']]) }
+        registerStatusJson([brokerPw: 'password', authToken: 'text'])
+
+        expect:
+        script.toolGetAppConfig([appId: 35, includeSettings: true]).settings == [brokerPw: '***redacted (password)***', authToken: 'true']
+    }
+
+    // Live: the 2 in a Set Variable "Token" action read as a secret, and masked the 2 in unrelated text too.
+    @spock.lang.Unroll
+    def "a Rule Machine token position reads as stored and masks nothing (#flags)"() {
+        given:
+        settingsMap.enableRead = true
+        String summary = "Set out635 with token(2) delimited by ',' from 'variable: src635"
+        def sections = [[title: '', input: [], body: [[element: 'paragraph', description: summary], [element: 'paragraph', description: "Log: 'step 2 of 12 done'"]]]]
+        hubGet.register('/installedapp/configure/json/35') { params ->
+            makeAppConfigJson([configPage: [name: 'mainPage', title: 'Rule', install: true, refreshInterval: null, sections: sections],
+                               settings: ['valToken.1': '2', 'valStringOp.1': 'Token']])
+        }
+        registerStatusJson(['valToken.1': 'number', 'valStringOp.1': 'enum'])
+
+        when:
+        def result = script.toolGetAppConfig([appId: 35] + flags)
+
+        then:
+        result.page.sections[0].paragraphs == [summary, "Log: 'step 2 of 12 done'"]
+        !flags.includeSettings || result.settings['valToken.1'] == '2'
+
+        where:
+        flags << [[:], [includeSettings: true], [includeStatus: true]]
+    }
+
     // Live: a page that throws on its stored password renders no inputs, so neither the page nor the setting's name said
     // it was one, and the default call returned it in configPageError.
     def "a page error quoting a stored password is masked by its App Status type (#label)"() {

@@ -524,6 +524,7 @@ class NativeDocumentsSpec extends ToolSpecBase {
             [name: 'lockCode', type: 'number', value: 4321],
             [name: 'passwordHint', type: 'text', value: 'visible hint'],
             [name: 'flag', type: 'bool', value: false],
+            [name: 'valToken.1', type: 'number', multiple: false, value: '2', deviceIds: null],
             [name: 'count', type: 'number', value: 0]
         ]]) }
         when:
@@ -539,6 +540,7 @@ class NativeDocumentsSpec extends ToolSpecBase {
         result.settings.findAll { !(it.name in ['credential', 'apiKey', 'lockCode']) }.every { !it.containsKey('redacted') }
         result.settings.find { it.name == 'flag' }.value == false
         result.settings.find { it.name == 'count' }.value == 0
+        result.settings.find { it.name == 'valToken.1' }.value == '2'
         events.isEmpty()
     }
 

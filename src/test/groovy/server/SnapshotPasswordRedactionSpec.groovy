@@ -95,7 +95,7 @@ class SnapshotPasswordRedactionSpec extends ToolSpecBase {
             deviceReplacements: [:],
             appData: ['42': [state: [actionList: []], subscriptions: [], appSettings: [
                 [name: 'origLabel', type: 'text', value: 'Hall'], [name: 'token', type: 'password', value: 'live-secret'],
-                [name: 'apiKey', type: 'text', value: 'ak-live-2']]]]])
+                [name: 'apiKey', type: 'text', value: 'ak-live-2'], [name: 'valToken.1', type: 'number', value: '2']]]]])
 
         when:
         def built = script._rmBuildNativeEditSnapshot(42, 'pre-native-form', export)
@@ -109,6 +109,9 @@ class SnapshotPasswordRedactionSpec extends ToolSpecBase {
         snap.redactedSettings.sort() == ['apiKey', 'token']
         !snap.configJson.settings.containsKey('token')
         snap.configJson.settings.origLabel == 'Hall'
+
+        and: "a Set Variable token position is kept, so a restore brings it back"
+        new JsonSlurper().parseText(snap.nativeExport).appData['42'].appSettings.find { it.name == 'valToken.1' }.value == '2'
 
         and: "an export without secrets is stored byte for byte"
         String plain = export.replace('"password"', '"text"').replace('"token"', '"note"').replace('"apiKey"', '"memo"')
