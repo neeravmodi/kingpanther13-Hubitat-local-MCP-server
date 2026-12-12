@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * with a built-in custom rule engine for creating automations via Claude.
  *
- * Version: 5.3.5 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 5.3.6 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -7752,6 +7752,27 @@ private Map _troubleshootingCenter(Number resolvedSinceHours = null) {
             note: "The Troubleshooting Center needs hub firmware 2.5.3 or later; on 2.5.3 or later, retry. The rest of this result is unaffected. See hub_get_tool_guide(section='performance_devices')."]
     }
 }
+private Map _pageTroubleshooting(Map tc, String pageCursor) {
+    if (pageCursor == null || tc.error) return tc
+    List keys = ["findings", "appFindings", "generalFindings", "recentlyResolved"].findAll { tc.get(it) instanceof List }
+    int total = keys.sum(0) { tc.get(it).size() } as int
+    int start = pageCursor ? pageCursor.toInteger() : 0
+    if (start > 0 && start >= total) {
+        throw new IllegalArgumentException("troubleshootingCursor ${pageCursor} is out of range (size=${total}): the findings changed, or resolvedSinceHours differs from the first page. Start again with ''.")
+    }
+    int end = Math.min(start + 50, total)
+    int before = 0
+    keys.each { key ->
+        List rows = tc.get(key)
+        int from = Math.min(Math.max(start - before, 0), rows.size())
+        int to = Math.min(Math.max(end - before, 0), rows.size())
+        tc.put(key, rows.subList(from, to))
+        before += rows.size()
+    }
+    tc.total = total
+    if (end < total) tc.nextCursor = end.toString()
+    return tc
+}
 private Long _tcTimeMs(v) {
     return v instanceof Number ? ((Number) v).longValue() : null
 }
@@ -7784,6 +7805,15 @@ def toolDeviceHealthCheck(args) {
             throw new IllegalArgumentException("resolvedSinceHours must be a number above 0 and at most 168 (got ${resolvedHours})")
         }
     }
+    def tcCursor = args.troubleshootingCursor
+    if (tcCursor != null) {
+        if (args.includeTroubleshooting != true) throw new IllegalArgumentException("troubleshootingCursor needs includeTroubleshooting=true")
+        if (!(tcCursor instanceof String) || !(tcCursor ==~ /\d{0,9}/)) {
+            throw new IllegalArgumentException('troubleshootingCursor must be "" for the first page or a prior troubleshootingCenter.nextCursor')
+        }
+    }
+    Map troubleshooting = args.includeTroubleshooting ?
+        _pageTroubleshooting(_troubleshootingCenter((Number) resolvedHours), (String) tcCursor) : null
     def pingResults = pingHosts ? runPingChecks(pingHosts, pingCount) : null
     Map tracerouteResult = null
     if (args?.tracerouteHost != null) {
@@ -7824,7 +7854,6 @@ def toolDeviceHealthCheck(args) {
             mcpLog("warn", "monitoring", "hub_get_device_health identifyHub blinkLED request failed [${e.class.simpleName}]: ${msg}")
         }
     }
-    Map troubleshooting = args.includeTroubleshooting ? _troubleshootingCenter((Number) resolvedHours) : null
     def inventory
     try {
         inventory = _deviceHealthInventory()
@@ -8903,8 +8932,9 @@ def _getAllToolDefinitions_partDiagnostics() {
                     tracerouteHost: [type: "string", description: "Optional single IPv4 dotted-quad host (e.g. '8.8.8.8') to traceroute; plain-text route table returned under traceroute.output."],
                     speedtest: [type: "boolean", description: "If true, run the hub's WAN download speedtest; plain-text wget log with the measured speed returned under speedtest.output. Default: false."],
                     identifyHub: [type: "boolean", description: "Blink hub LED to identify hub. Default: false.", default: false],
-                    includeTroubleshooting: [type: "boolean", description: "Also read the hub's Troubleshooting Center findings (firmware 2.5.3+) under troubleshootingCenter. Default: false.[[FLAT_TRIM]] Read-only; see hub_get_tool_guide(section='performance_devices').[[/FLAT_TRIM]]", default: false],
+                    includeTroubleshooting: [type: "boolean", description: "Also read the hub's Troubleshooting Center findings (firmware 2.5.3+) under troubleshootingCenter. Default: false.[[FLAT_TRIM]] See hub_get_tool_guide(section='performance_devices').[[/FLAT_TRIM]]", default: false],
                     resolvedSinceHours: [type: "number", description: "With includeTroubleshooting, list findings resolved in the last N hours (max 168) under recentlyResolved."],
+                    troubleshootingCursor: [type: "string", description: "Page the findings 50 at a time: '' first, then troubleshootingCenter.nextCursor."],
                     cursor: [type: "string", description: "Opt-in pagination cursor for the staleDevices array.[[FLAT_TRIM]] Omit to get all stale devices in one response (subject to the universal response-size guard). Pass nextCursor from a prior call to fetch the next page (page size 100). unknownDevices and healthyDevices are always returned in full alongside the page.[[/FLAT_TRIM]]"]
                 ]
             ]
@@ -11576,7 +11606,7 @@ private Map _deviceDetailSourceCoverage(Map fj) {
     def unknownDevice = fj?.device instanceof Map ? fj.device.keySet().findAll { !deviceKeys.contains(it) }.toList() : []
     return [status: fj?.device instanceof Map ? (unknownRoot || unknownDevice ? 'partial' : 'complete') : 'unavailable',
             unmappedRootFields: unknownRoot, unmappedDeviceFields: unknownDevice,
-            representedSeparately: [settings: 'configuration.preferences', inputValues: 'configuration.preferences',
+            representedSeparately: [appsUsingForDialog: 'relationships.appsUsing', appsUsingForDialogMore: 'relationships.appsUsing', settings: 'configuration.preferences', inputValues: 'configuration.preferences',
                                    'device.dataJson': 'data (parsed native data map; raw duplicate omitted)']]
 }
 private Map _deviceDetailReadStatus(String section, Map fj, Map d, value, deviceId) {
@@ -11591,7 +11621,7 @@ private Map _deviceDetailReadStatus(String section, Map fj, Map d, value, device
         commands: [root: [commands: 'list']], data: [device: [data: 'map']],
         state: [root: [deviceState: 'map']], jobs: [root: [scheduledJobs: 'list']],
         relationships: [root: [parentApp: 'map', childDevices: 'map', hasChildren: 'scalar',
-            appsUsing: 'list', appsUsingCount: 'scalar', appsUsingForDialog: 'list', appsUsingForDialogMore: 'scalar']],
+            appsUsing: 'list', appsUsingCount: 'scalar']],
         integrations: [root: [amazonAlexaEnabled: 'scalar', amazonAlexaInstalled: 'scalar', amazonAlexaSupported: 'scalar',
             googleHomeEnabled: 'scalar', googleHomeInstalled: 'scalar', googleHomeSupported: 'scalar',
             homeKitEnabled: 'scalar', homeKitSelectionEnabled: 'scalar', dashboards: 'list', hasDashboards: 'scalar',
@@ -11793,7 +11823,7 @@ private Map _deviceExpandedResult(deviceId, Map identity, Map fj, String mode, s
                 if (fj?.parentApp instanceof Map) value.parentApp = [id: fj.parentApp.id, name: fj.parentApp.name,
                     label: fj.parentApp.label, parentAppId: fj.parentApp.parentAppId]
                 else if (fj?.containsKey('parentApp')) value.parentApp = fj.parentApp
-                value.putAll(_deviceConfigurationProjection(fj, ['childDevices', 'hasChildren', 'appsUsingForDialog', 'appsUsingForDialogMore']))
+                value.putAll(_deviceConfigurationProjection(fj, ['childDevices', 'hasChildren']))
                 value.putAll(_deviceDependents(deviceId.toString(), fj, dependentsCursor))
                 value.device = _deviceConfigurationProjection(d, ['parentDeviceId', 'parentAppId', 'displayAsChild', 'compatibleDeviceId', 'linkedDevice', 'linkedAndDisabled'])
                 break
@@ -13810,150 +13840,94 @@ def toolCallDeviceSwap(args) {
     if (!fromId) throw new IllegalArgumentException("fromDeviceId is required")
     if (!toId) throw new IllegalArgumentException("toDeviceId is required")
     if (fromId == toId) throw new IllegalArgumentException("fromDeviceId and toDeviceId must be different devices")
-    boolean fromListed = _requireDeviceToolAccess(fromId)
-    boolean toListed = _requireDeviceToolAccess(toId)
-    for (def entry in [[id: fromId, listed: fromListed], [id: toId, listed: toListed]]) {
-        if (!entry.listed) {
-            def metadata = _fetchDeviceFullJson(entry.id)
-            if (!(metadata?.device instanceof Map) || metadata.device.id?.toString() != entry.id) {
-                return [success: false, error: "Device metadata could not be verified for ${entry.id}.",
-                        note: "Verify the device exists in the native Devices page and retry. Nothing was swapped."]
-            }
-        }
-    }
-    def fromBefore = _deviceSwapSnapshot(fromId)
-    def toBefore = _deviceSwapSnapshot(toId)
-    def unread = [[fromId, fromBefore], [toId, toBefore]]
-        .findAll { it[1] == null || (it[1].dni == null && it[1].createTime == null) }.collect { it[0] }
-    if (unread) {
-        return [success: false,
-                error: "Device(s) ${unread.join(', ')} could not be read before the swap, so its outcome could not be verified. Nothing was swapped.".toString(),
-                note: "Check the device(s) with hub_get_device, then retry."]
-    }
-    def beforeCount = fromBefore?.dependents
-    mcpLog("info", "device-swap", "Swap requested: ${fromId} -> ${toId}; ${beforeCount == null ? 'unknown' : beforeCount} dependent app(s) before swap")
-    def appId = _resolveDirectAppId("swapDevice")
-    if (appId == null) {
-        return [success: false,
-                error: "Could not open the built-in Swap Device tool (direct/swapDevice did not resolve to an app instance).",
-                note: "Likely causes: the firmware does not expose the direct/swapDevice alias, the redirect chain shape changed, or the hub auto-followed an absolute Location (200 with no Location header). A hub-admin warn log entry summarizes which; hub_set_log_level(level=info) captures per-hop detail on retry. Verify Settings > Swap Apps Device exists in the hub UI, then retry. Nothing was swapped."]
-    }
-    mcpLog("info", "device-swap", "Swap Device transient instance ${appId} opened")
+    _requireDeviceToolAccess(fromId)
+    _requireDeviceToolAccess(toId)
+    String path = "/hub2/swapDevice/${fromId}/${toId}".toString()
+    def review = null
     try {
-        def oldDevOptions = _deviceSwapEnumOptions(_deviceSwapFindInput(_rmFetchConfigJson(appId, "mainPage"), "oldDev"))
-        if (!oldDevOptions.any { it.id == fromId }) {
-            mcpLog("warn", "device-swap", "fromDeviceId ${fromId} not among ${oldDevOptions.size()} swappable oldDev option(s) -- closing instance ${appId}")
-            _deviceSwapCleanup(appId)
-            return [success: false,
-                    error: "The hub's Swap Device tool does not offer device ${fromId} as swappable.",
-                    oldDevOptionCount: oldDevOptions.size(),
-                    note: "Swap Device only offers devices that are referenced by at least one app AND not owned as another app's child/component device. MCP-created virtual devices (hub_manage_virtual_device) are child devices and are always ineligible. Pick a free-standing fromDeviceId, or check hub_get_device(deviceId=${fromId}, mode='details', sections=['relationships']) to confirm an app references it. Nothing was swapped; the transient instance was closed."]
-        }
-        def applied = []
-        def skipped = []
-        _rmWriteSettingOnPage(appId, "mainPage", "oldDev", fromId, applied, null, skipped)
-        def oldDevSkip = skipped.find { it.key == "oldDev" }
-        if (oldDevSkip) {
-            _deviceSwapCleanup(appId)
-            return [success: false,
-                    error: "Swap Device page did not accept the oldDev selection (${oldDevSkip.reason}).",
-                    note: "Hub firmware may have renamed the device pickers on the Swap Device page. Nothing was swapped; the transient instance was closed."]
-        }
-        mcpLog("info", "device-swap", "oldDev=${fromId} written on instance ${appId}")
-        def cfg = _rmFetchConfigJson(appId, "mainPage")
-        def options = _deviceSwapEnumOptions(_deviceSwapFindInput(cfg, "newDev"))
-        if (!options.any { it.id == toId }) {
-            mcpLog("warn", "device-swap", "toDeviceId ${toId} not among ${options.size()} compatible replacement(s) for ${fromId} -- closing instance ${appId}")
-            _deviceSwapCleanup(appId)
-            return [success: false,
-                    error: options.isEmpty()
-                        ? "The hub offered NO compatible replacement devices for ${fromId}."
-                        : "Device ${toId} is not a compatible replacement for ${fromId} -- the hub did not offer it.",
-                    compatibleOptions: options.take(30),
-                    compatibleOptionCount: options.size(),
-                    note: "The Swap Device tool only offers devices with compatible capabilities, and excludes devices owned as another app's child/component device -- toDeviceId may be an app child device (every MCP-created virtual device is one). Pick a toDeviceId from compatibleOptions${options.size() > 30 ? " (showing first 30 of ${options.size()})" : ""}, or choose free-standing replacement hardware of the same device class. Nothing was swapped."]
-        }
-        _rmWriteSettingOnPage(appId, "mainPage", "newDev", toId, applied, null, skipped)
-        def newDevSkip = skipped.find { it.key == "newDev" }
-        if (newDevSkip) {
-            _deviceSwapCleanup(appId)
-            return [success: false,
-                    error: "Swap Device page did not accept the newDev selection (${newDevSkip.reason}).",
-                    note: "The replacement was offered but the write did not land -- likely a transient hub blip. Nothing was swapped; the transient instance was closed. Retry the call."]
-        }
-        mcpLog("info", "device-swap", "newDev=${toId} written on instance ${appId}")
-        def buttons = _deviceSwapActionButtons(_rmFetchConfigJson(appId, "mainPage"))
-        if (buttons.size() != 1) {
-            mcpLog("warn", "device-swap", "Expected exactly one swap-action button, found ${buttons.size()} ${buttons} -- closing instance ${appId}")
-            _deviceSwapCleanup(appId)
-            return [success: false,
-                    error: buttons.isEmpty()
-                        ? "No swap-action button appeared after selecting both devices -- the hub did not unlock the swap."
-                        : "Ambiguous Swap Device page: ${buttons.size()} action buttons found (${buttons.join(', ')}); refusing to click blindly.",
-                    buttonsFound: buttons,
-                    note: "Hub firmware may have changed the Swap Device page layout. Nothing was swapped; the transient instance was closed. Verify the swap manually via Settings > Swap Apps Device and report the button names with hub_report_issue if this persists."]
-        }
-        mcpLog("info", "device-swap", "Clicking swap action '${buttons[0]}' on instance ${appId}")
-        _rmClickAppButton(appId, buttons[0], null, "mainPage")
-        def instanceGone = false
-        try {
-            _rmFetchConfigJson(appId, "mainPage")
-        } catch (Exception e) {
-            instanceGone = true
-            mcpLog("warn", "device-swap", "post-click render threw ${e.class.simpleName}: ${e.message} -- the identity read-back below decides whether the swap ran")
-        }
-        boolean instanceDeleted = _deviceSwapCleanup(appId)
-        def fromAfter = _deviceSwapSnapshot(fromId)
-        def toAfter = _deviceSwapSnapshot(toId)
-        def outcome = _deviceSwapIdentityOutcome(fromBefore, toBefore, fromAfter, toAfter)
-        def leftover = { Map r ->
-            if (!instanceDeleted) {
-                r.leftoverSwapInstance = appId
-                r.warning = "The transient Swap Device instance ${appId} could not be deleted. Do NOT open it in the hub UI: every render of its page swaps the two devices again. Delete it with hub_delete_native_app(appId=${appId}, force=true).".toString()
-            }
-            return r
-        }
-        if (outcome == "unchanged") {
-            return leftover([success: false, verified: true,
-                    error: "The Swap Device action was clicked but neither device changed identity -- nothing was swapped.",
-                    note: "Both devices kept their own label and network id. Check that both still exist and are compatible (hub_get_device), then retry."])
-        }
-        if (outcome != "exchanged") {
-            return leftover([success: false, verified: false,
-                    error: "The Swap Device action was clicked but the swap could not be confirmed (${outcome == 'unreadable' ? 'a device could not be read back' : 'the two devices did not cleanly trade identities'}).",
-                    note: "Inspect devices ${fromId} and ${toId} with hub_get_device before doing anything else. Do NOT simply retry: if the swap did take, running it again swaps the devices back."])
-        }
-        mcpLog("info", "device-swap", "Swap ${fromId} -> ${toId} complete; identities exchanged; post-click render ${instanceGone ? 'threw' : 'ran'}; instance ${instanceDeleted ? 'deleted' : 'NOT deleted'}")
-        def toDeps = toBefore?.dependents
-        String toNote = (toDeps == 0) ?
-            "Device ${toId} now carries the old device's identity ('${toAfter.label}'); nothing used it before the swap, so it can be removed once you confirm the automations behave." :
-            (toBefore?.onlySelf ?
-                "Device ${toId} now carries the old device's identity ('${toAfter.label}'); only this MCP server's device selection used it, nothing else, so it can be removed once you confirm the automations behave." :
-            (toDeps == null ?
-                "Device ${toId} now carries the old device's identity ('${toAfter.label}'); apps that used it now run on the OLD hardware -- check its apps with hub_get_device(deviceId=${toId}, mode='details', sections=['relationships']) before removing it." :
-                "Device ${toId} now carries the old device's identity ('${toAfter.label}'), and the ${toDeps} app(s) that used it now run on the OLD hardware -- re-point them (hub_get_device(deviceId=${toId}, mode='details', sections=['relationships']) lists them) before removing it."))
-        def result = [success: true,
-                      swapped: [from: fromId, to: toId],
-                      identityExchanged: true,
-                      verified: true,
-                      fromDevice: [id: fromId, label: fromAfter.label, deviceNetworkId: fromAfter.dni],
-                      toDevice: [id: toId, label: toAfter.label, deviceNetworkId: toAfter.dni],
-                      fromDeviceDependents: beforeCount,
-                      toDeviceDependents: toDeps,
-                      note: "The hub exchanged the two devices' identities (name, label, network id, driver, room, current state; event history stays with the id). Every app that referenced device ${fromId} still references id ${fromId}, which now carries the replacement's identity ('${fromAfter.label}') and hardware. ${toNote} Running the swap again would swap them back.".toString()]
-        return leftover(result)
+        review = _deviceSwapParse(hubInternalGet(path), fromId, toId)
     } catch (Exception e) {
-        mcpLogError("device-swap", "hub_call_device_swap ${fromId} -> ${toId} failed", e)
-        boolean closed = _deviceSwapCleanup(appId)
-        def failed = [success: false,
-                error: "Device swap failed: ${e.message}",
-                note: "The swap may or may not have committed: app references stay on their ids either way, so compare devices ${fromId} and ${toId} with hub_get_device (label and network id) -- if they traded, the swap ran. Do NOT retry before checking; a second swap swaps them back.".toString()]
-        if (!closed) {
-            failed.leftoverSwapInstance = appId
-            failed.warning = "The transient Swap Device instance ${appId} could not be deleted. Do NOT open it in the hub UI: every render of its page swaps the two devices again. Delete it with hub_delete_native_app(appId=${appId}, force=true).".toString()
-        }
-        return failed
+        if (_httpStatusOf(e) == 409) return _deviceSwapRefusal(fromId, toId, _hubErrorMessage(e))
+        mcpLogError("device-swap", "review of ${fromId} -> ${toId} failed", e)
+        return [success: false, error: "The hub could not review the swap: ${_hubErrorMessage(e)}".toString(),
+                note: "Nothing was swapped. Check both devices with hub_get_device, then retry."]
     }
+    if (!review?.token) {
+        mcpLog("warn", "device-swap", "review of ${fromId} -> ${toId} was not usable")
+        return [success: false, error: "The hub's answer was not a usable swap review for devices ${fromId} and ${toId}.".toString(),
+                note: "Nothing was swapped. Check both devices with hub_get_device and the Hub Security credentials, then retry."]
+    }
+    boolean confirmed = false
+    String failure = "the hub's answer was not a swap result"
+    try {
+        confirmed = _deviceSwapParse(hubInternalPostWithHeaders(path, ["X-Hubitat-Swap-Review": review.token.toString()]), fromId, toId) != null
+    } catch (Exception e) {
+        failure = _hubErrorMessage(e)
+        if (_httpStatusOf(e) in [400, 409]) {
+            mcpLog("warn", "device-swap", "hub refused swap ${fromId} -> ${toId}: ${failure}")
+            return [success: false, error: failure,
+                    note: "Nothing was swapped. The call reviews the devices again each time, so it is safe to repeat."]
+        }
+        mcpLogError("device-swap", "apply of swap ${fromId} -> ${toId} failed (HTTP ${_httpStatusOf(e) ?: 'none'})", e)
+    }
+    if (!confirmed) {
+        mcpLog("error", "device-swap", "outcome of swap ${fromId} -> ${toId} is unknown: ${failure}")
+        return [success: false, outcomeUnknown: true, error: "The hub did not confirm the swap: ${failure}".toString(),
+                note: "The swap may have run. Compare devices ${fromId} and ${toId} with hub_get_device: if they traded labels and network ids, it did. Do NOT retry before checking, because a second swap reverses the first.".toString()]
+    }
+    mcpLog("info", "device-swap", "Swapped ${fromId} -> ${toId}")
+    def side = { String id, Map apps, Map identity ->
+        [id: id, name: identity.name, apps: (apps.apps instanceof List) ? apps.apps.collect { [id: it?.id, name: it?.name] } : null]
+    }
+    def result = [success: true, swapped: [from: fromId, to: toId],
+                  fromDevice: side(fromId, review.original, review.replacement),
+                  toDevice: side(toId, review.replacement, review.original)]
+    def missing = (review.original.features ?: []) - (review.replacement.features ?: [])
+    if (missing) result.missingFeatures = missing
+    result.note = ("The apps listed under fromDevice now run on '${review.replacement.name}'; those under toDevice now run on '${review.original.name}': re-point any automations there before removing that hardware." +
+        (missing ? " The replacement lacks missingFeatures: check the fromDevice apps that use them." : "") +
+        " Running the swap again reverses it.").toString()
+    return result
+}
+private Map _deviceSwapParse(raw, String fromId, String toId) {
+    def parsed = null
+    try { parsed = raw ? new groovy.json.JsonSlurper().parseText(raw.toString()) : null } catch (Exception ignored) { }
+    boolean matches = parsed instanceof Map && parsed.original instanceof Map && parsed.replacement instanceof Map &&
+        parsed.original.id?.toString() == fromId && parsed.replacement.id?.toString() == toId
+    return matches ? (Map) parsed : null
+}
+private Map _deviceSwapRefusal(String fromId, String toId, String hubMessage) {
+    mcpLog("warn", "device-swap", "hub refused to review swap ${fromId} -> ${toId}: ${hubMessage}")
+    def out = [success: false, error: hubMessage]
+    def eligible = null
+    try {
+        def parsed = new groovy.json.JsonSlurper().parseText(hubInternalGet("/hub2/swapDevice/devices"))
+        if (parsed instanceof List) eligible = parsed.findAll { it instanceof Map }
+        else mcpLog("warn", "device-swap", "eligible-device read returned no list")
+    } catch (Exception e) {
+        mcpLog("warn", "device-swap", "eligible-device read failed (${e.class.simpleName}): ${e.message}")
+    }
+    if (eligible == null) {
+        out.note = "Nothing was swapped. The hub's list of swappable devices could not be read, so the reason may be either device."
+        return out
+    }
+    def notEligible = [fromId, toId].findAll { id -> !eligible.any { it.id?.toString() == id } }
+    if (notEligible) {
+        out.notEligible = notEligible
+        out.note = "Nothing was swapped. The hub does not offer the notEligible device(s) for swapping: either it has no device with that id, or an app owns the device, which includes every virtual device made with hub_manage_virtual_device."
+        return out
+    }
+    def features = eligible.find { it.id?.toString() == fromId }.features ?: []
+    def allowedIds = _mcpAuthorizedIds(getChildDevices() ?: [])
+    def options = eligible.findAll { row ->
+        String id = row.id?.toString()
+        id != fromId && (allowedIds == null || allowedIds.contains(id)) && (row.features ?: []).any { it in features }
+    }
+    out.compatibleOptions = options.take(30).collect { [id: it.id?.toString(), name: it.name, features: it.features] }
+    out.compatibleOptionCount = options.size()
+    out.note = options ? "Nothing was swapped. Pick toDeviceId from compatibleOptions, the devices that share a function with fromDeviceId." :
+        "Nothing was swapped. No other device within current MCP device access shares a function with fromDeviceId."
+    return out
 }
 def toolCallDeviceReplace(args) {
     def oldId = args?.oldDeviceId?.toString()?.trim()
@@ -13983,7 +13957,7 @@ def toolCallDeviceReplace(args) {
                 return [success: false, error: "Replacement-options read returned an unexpected (non-list) response.", response: raw?.take(300),
                         note: "Verify oldDeviceId (from hub_list_devices) and Hub Security credentials; the hub did not return a candidate list."]
             }
-            def allowedIds = _bypassEnabled() ? null : (((selectedDevices ?: []) + (getChildDevices() ?: [])).collect { it.id?.toString() } as Set)
+            def allowedIds = _mcpAuthorizedIds(getChildDevices() ?: [])
             def candidates = allowedIds == null ? parsed : parsed.findAll { it instanceof Map && allowedIds.contains(it.id?.toString()) }
             def options = candidates.collect { [id: it?.id?.toString(), name: it?.name, deviceTypes: it?.deviceTypes] }
             def out = [success: true, listOptions: true, oldDeviceId: oldId, options: options, optionCount: options.size(),
@@ -14014,81 +13988,6 @@ def toolCallDeviceReplace(args) {
         mcpLogError("device-replace", "replace ${oldId} -> ${newId} failed", e)
         return [success: false, error: "Device replace failed: ${e.message}",
                 note: "Verify the device ids and Hub Security credentials. The replace may not have committed -- check hub_get_device(deviceId=${oldId})."]
-    }
-}
-private Map _deviceSwapSnapshot(String deviceId) {
-    try {
-        def responseText = hubInternalGet("/device/fullJson/${deviceId}")
-        if (!responseText) return null
-        def parsed = new groovy.json.JsonSlurper().parseText(responseText)
-        if (!(parsed instanceof Map)) return null
-        Integer dependents = (parsed.appsUsing instanceof List) ? (parsed.appsUsing as List).size() : null
-        try {
-            if (parsed.appsUsingCount != null) dependents = parsed.appsUsingCount as Integer
-        } catch (NumberFormatException ignored) { }
-        def selfId = app?.id?.toString()
-        boolean onlySelf = dependents == 1 && selfId && (parsed.appsUsing instanceof List) &&
-            (parsed.appsUsing as List).any { it instanceof Map && it.id?.toString() == selfId }
-        def dev = (parsed.device instanceof Map) ? parsed.device : [:]
-        return [dependents: dependents, onlySelf: onlySelf, dni: dev.deviceNetworkId?.toString(),
-                createTime: dev.createTime?.toString(), label: dev.label?.toString()]
-    } catch (Exception e) {
-        mcpLog("warn", "device-swap", "snapshot read failed for device ${deviceId} (${e.message}) -- swap verification degraded")
-        return null
-    }
-}
-private String _deviceSwapIdentityOutcome(Map fromBefore, Map toBefore, Map fromAfter, Map toAfter) {
-    if (fromBefore == null || toBefore == null || fromAfter == null || toAfter == null) return "unreadable"
-    for (key in ["dni", "createTime"]) {
-        def fb = fromBefore[key], tb = toBefore[key], fa = fromAfter[key], ta = toAfter[key]
-        if (fb == null || tb == null || fa == null || ta == null || fb == tb) continue
-        if (fa == tb && ta == fb) return "exchanged"
-        if (fa == fb && ta == tb) return "unchanged"
-        return "inconsistent"
-    }
-    return "unreadable"
-}
-private Map _deviceSwapFindInput(Map cfg, String name) {
-    for (s in (cfg?.configPage?.sections ?: [])) {
-        for (i in (s?.input ?: [])) {
-            if (i instanceof Map && i.name?.toString() == name) return i
-        }
-    }
-    return null
-}
-private List _deviceSwapEnumOptions(Map input) {
-    def out = []
-    def opts = input?.options
-    if (opts instanceof Map) {
-        opts.each { k, v -> out << [id: k?.toString(), label: v?.toString()] }
-    } else if (opts instanceof List) {
-        for (opt in opts) {
-            if (opt instanceof Map) {
-                opt.each { k, v -> out << [id: k?.toString(), label: v?.toString()] }
-            }
-        }
-    }
-    return out
-}
-private List _deviceSwapActionButtons(Map cfg) {
-    def names = []
-    for (s in (cfg?.configPage?.sections ?: [])) {
-        for (i in (s?.input ?: [])) {
-            if (i instanceof Map && i.type?.toString() == "button" && i.name && i.name.toString() != "closeApp") {
-                names << i.name.toString()
-            }
-        }
-    }
-    return names
-}
-private boolean _deviceSwapCleanup(Integer appId) {
-    try {
-        hubInternalGetRaw("/installedapp/delete/${appId}")
-        mcpLog("info", "device-swap", "Transient Swap Device instance ${appId} deleted")
-        return true
-    } catch (Exception e) {
-        mcpLogError("device-swap", "Delete of Swap Device instance ${appId} failed -- opening it in the hub UI would swap the devices again", e)
-        return false
     }
 }
 private Map _waitForSchema(boolean multi) {
@@ -14242,7 +14141,7 @@ Pre-flight (mandatory): 1) hub backup <24h (hub_create_backup); 2) hub_get_devic
                 type: "object",
                 properties: [
                     fromDeviceId: [type: "string", description: "Device the apps use today (from hub_list_devices).[[FLAT_TRIM]] Its id keeps every app reference and takes on the replacement's identity.[[/FLAT_TRIM]]"],
-                    toDeviceId: [type: "string", description: "Replacement device ID. Must be capability-compatible — on mismatch the error lists the compatible candidates."],
+                    toDeviceId: [type: "string", description: "Replacement device ID. Must share a function with fromDeviceId — on mismatch the error lists the compatible candidates."],
                     confirm: [type: "boolean", description: "REQUIRED: Must be true. Confirms a hub backup exists (<24h) and the user approved the swap."]
                 ],
                 required: ["fromDeviceId", "toDeviceId", "confirm"]
@@ -14846,7 +14745,7 @@ private String _hubVarsModelError(Exception e) {
 private void _hubVarsNativePost(String action, Map body) {
     def response
     try { response = hubInternalPostJson("/hub2/variables/${action}", groovy.json.JsonOutput.toJson(body)) }
-    catch (Exception e) { throw new IllegalStateException("Hub Variables ${action} failed: ${_hubVarsHubMessage(e)}", e) }
+    catch (Exception e) { throw new IllegalStateException("Hub Variables ${action} failed: ${_hubErrorMessage(e)}", e) }
     if (response instanceof Map && response._unparseable == true) {
         throw new IllegalStateException("Hub Variables ${action}: the hub answered with a page that is not the Hub Variables response, so whether it applied the change is unknown (${response.message?.toString()?.take(200)})")
     }
@@ -14864,21 +14763,6 @@ private Exception _hubVarsWithTypeHint(Exception e, String name, String type) {
         default: return e
     }
     return new IllegalStateException("${e.message} ${hint}".toString(), e.cause)
-}
-private String _hubVarsHubMessage(Exception e) {
-    def message = null
-    try {
-        def resp = e.response
-        def data = resp?.data
-        if (data instanceof Map) message = data.message
-        else if (data != null) {
-            String text = _readRespText(resp)
-            def parsed = null
-            try { parsed = text ? new groovy.json.JsonSlurper().parseText(text) : null } catch (Exception ignored) { }
-            message = (parsed instanceof Map) ? parsed.message : text
-        }
-    } catch (Exception ignored) { }
-    return (message ?: e.message ?: e.class.simpleName).toString().take(200)
 }
 private boolean _hubVarsRefused(Exception e) {
     Integer status = _hubVarsStatus(e)
@@ -15497,7 +15381,7 @@ private String _hubVarsRenameDone(Map rule, String oldName, String newName) {
             try { new groovy.json.JsonSlurper().parseText(body.toString()) }
             catch (Exception e) { return "its Done answered with a page that is not the rule's response, so whether it ran is unknown" }
         }
-    } catch (Exception e) { return "its Done failed (${_hubVarsHubMessage(e)})".toString() }
+    } catch (Exception e) { return "its Done failed (${_hubErrorMessage(e)})".toString() }
     Map raw, status
     try {
         raw = _rmFetchStatusJson(id)
@@ -26037,7 +25921,7 @@ private void _nmWriteActionOrder(Long ruleId, List actionList) {
     _nrPage(ruleId, _nrRulePages(ruleId).actions)
     _nrHandle(ruleId).markIfs()
 }
-@groovy.transform.Field static final List ND_EXPRESSION_SUBTYPES = ['getIfThen', 'getElseIf', 'getWaitRule']
+@groovy.transform.Field static final List ND_EXPRESSION_SUBTYPES = ['getIfThen', 'getElseIf', 'getWhile', 'getWaitRule']
 @groovy.transform.Field static final Map ND_TERMINATOR_METHODS = [endIf: 'getEndIf', 'else': 'getElse', endRep: 'getEndRepeat']
 @groovy.transform.Field static final Map ND_CHANGE_KEYS = [condition: ['id', 'capability', 'fields'], trigger: ['id', 'capability', 'fields'],
     action: ['id', 'type', 'subtype', 'fields', 'expression', 'events', 'condition'], expression: ['id', 'tokens'],
@@ -26404,10 +26288,20 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
             }
             List was = deletes ? references(null) : []
             if (change.part in ['condition', 'trigger'] && value.containsKey('id')) _ndKnownRow(rows.get(change.part), value.id.toString(), 'Native row does not exist')
-            if (change.part == 'action' && value.containsKey('id') && _ndKnownRow(rows.action, value.id.toString(), 'Native action does not exist')) {
+            if (change.part == 'action' && value.containsKey('id')) {
+                boolean stored = _ndKnownRow(rows.action, value.id.toString(), 'Native action does not exist')
                 def prior = projectedActions.get(value.id.toString())
-                if (!(prior instanceof Map)) throw new IllegalArgumentException('Native action does not exist')
-                if (value.subtype == 'getWaitEvents' && (!(prior.wait instanceof List) || prior.wait.size() != value.events.size())) throw new IllegalArgumentException('Editing waits currently requires the existing event count')
+                if (stored && !(prior instanceof Map)) throw new IllegalArgumentException('Native action does not exist')
+                if (value.subtype == 'getWaitEvents' && (!(prior?.wait instanceof List) || prior.wait.size() != value.events.size())) throw new IllegalArgumentException('Editing waits currently requires the existing event count')
+                String typeName = "actType.${value.id}".toString()
+                def type = stored ? _nrSettings(id, [typeName]).get(typeName)?.value : prior?.type
+                if (!(type instanceof String && type)) {
+                    def row = [getElse: 'ELSE', getElseIf: 'ELSE-IF', getEndIf: 'END-IF', getEndRepeat: 'END-REP'].get(prior?.method) ?: prior?.method
+                    throw new IllegalArgumentException("Action ${value.id} (${row}) has no stored type, so it cannot be edited. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
+                }
+                def keptAs = type instanceof String && type && type != value.type ? type :
+                    (prior instanceof Map && prior.method && value.subtype && prior.method != value.subtype ? prior.method : null)
+                if (keptAs) throw new IllegalArgumentException("Action ${value.id} is ${keptAs}, not ${keptAs == type ? value.type : value.subtype}; an edit keeps an action's type and subtype. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
             }
             List named = change.part in ['expression', 'required'] ? value.tokens :
                 (change.part == 'action' ? (value.expression instanceof List ? value.expression : []) + (value.containsKey('condition') ? [value.condition] : []) : [])
@@ -26445,6 +26339,8 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
                 String method = change.part == 'terminator' ? ND_TERMINATOR_METHODS.get(value.subtype) : value.subtype
                 def prior = projectedActions.get(actionId)
                 Map record = (prior instanceof Map ? [:] + prior : [:]) + [method: method]
+                if (change.part == 'action') record.type = value.type
+                if (change.part == 'action' && value.subtype == 'getWaitEvents' && value.events instanceof List) record.wait = value.events
                 if (change.part == 'action' && value.containsKey('condition')) record.cond = value.condition.toString()
                 if (change.part == 'action' && value.expression instanceof List) record.tokens = value.expression
                 projectedActions.put(actionId, record)
@@ -26905,10 +26801,12 @@ Writes require confirm=true and a recent hub backup. Automatic pre-edit recovery
 
 Each change is {part,value}. Supported parts:
 - condition or trigger: {id?,capability,fields:[{name,type,value}]}.
-- action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action.
+- action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action. An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of a row with no stored type (ELSE, END-IF, END-REP, or an ELSE-IF saved by Rule Machine's page). To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch). On an active rule, pause it first with hub_call_rule(action:'pause') and resume it after the order call, so the new action cannot run outside its block in between.
 - expression: {id,tokens}, id 1 or more; required: {tokens} sets the Required Expression (expression 0, which an expression change refuses).
 - getWaitEvents actions accept events:[{capability,fields}] (1 through 16 native event rows); an edit preserves the event count. Duration fields remain native typed fields.
-- getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF and Wait for Expression actions require expression tokens.
+- getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF, Repeat While (repeatActs getWhile, closed by an endRep terminator) and Wait for Expression actions require expression tokens.
+- Fields take Rule Machine's stored values, which for some flags are the inverse of what the page shows: Set Private Boolean pvTF.# false sets it True and true sets it False; pause/resume pR.# false pauses and true resumes. Read the rule's page with hub_get_app_config to confirm the wording.
+- A Certain Time trigger's atTime# keeps only the time of day, so it runs every day whatever date the value carries. For one date, add date#:true and atDate#:"yyyy-MM-dd" (trigger capability "Certain Time (and optional date)").
 - variable: {operation:create|set|delete,name,type?,value?}. Create types: integer,bigdecimal,boolean,string,datetime. DateTime uses native ISO text, e.g. 2026-01-01T12:30:00.000-0500; native date-only/time-only sentinels are accepted.
 - terminator: {subtype:endIf|else|endRep}.
 - delete: {part:action|condition|trigger,id}; a condition still in use (Rule Machine lists it, a ticked Conditional Trigger, the Required Expression, an IF or wait expression or a conditional action uses it) must be detached first. Detaching and deleting can share a batch.
@@ -29835,6 +29733,7 @@ private Map _writeOutcome(result) {
                 : [outcome: "partial", error: "paused with remaining work in the result"]
         }
         if (r.partial == true) return [outcome: "partial", error: _writeOutcomeCode(r, "some items did not apply")]
+        if (r.outcomeUnknown == true) return [outcome: "unknown", error: _writeOutcomeCode(r, "the hub did not confirm the write")]
         if (_isFailureResult(r)) {
             boolean appliedSome = r.applied instanceof List && !r.applied.isEmpty()
             return [outcome: appliedSome ? "partial" : "failed", error: _writeOutcomeCode(r, "tool returned a failure result")]
@@ -31558,7 +31457,7 @@ def _responseTooLargeSuggestion(String toolName) {
         case "hub_list_files":
             return "Pagination here is OPT-IN: with no cursor the tool returns the WHOLE listing, so a large File Manager has no natural page break. Re-issue with cursor='' to page through it, or narrow with filter='<substring of the name>'."
         case "hub_get_device_health":
-            return "Set includeHealthy=false (the default), narrow staleHours, pass cursor to page through staleDevices, or omit includeTroubleshooting."
+            return "Set includeHealthy=false (the default), narrow staleHours, pass cursor to page through staleDevices, or pass troubleshootingCursor='' to page through the Troubleshooting Center findings."
         case "hub_get_memory_history":
             return "Pass a smaller limit (e.g. 100). limit=0 returns the entire hub ring buffer which can be thousands of entries."
         case "hub_get_logs":
@@ -31833,7 +31732,7 @@ def getGatewayConfig() {
                     hub_get_metrics: "Get hub metrics (memory, temp, DB) with CSV trend history + the hub's own health alerts (radio offline, backup failures, low memory, DB bloat, safeMode). Read-only by default; recordSnapshot=true also persists a snapshot. Args: recordSnapshot, trendPoints",
                     hub_get_memory_history: "Get free OS memory and CPU load history. Returns most recent entries with summary stats. Args: limit (default 100, 0 for all). Requires Read master",
                     hub_call_gc: "Force JVM garbage collection to reclaim memory. Returns before/after free memory. Requires the Write master",
-                    hub_get_device_health: "Check device staleness; read the hub Troubleshooting Center findings; run network diagnostics: ICMP-ping arbitrary IPs (router, NAS, server), traceroute to one IPv4, WAN download speedtest; and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts (max 5 IPv4), pingCount (1-5), tracerouteHost (IPv4), speedtest (bool), identifyHub, includeTroubleshooting, resolvedSinceHours",
+                    hub_get_device_health: "Check device staleness; read the hub Troubleshooting Center findings; run network diagnostics: ICMP-ping arbitrary IPs (router, NAS, server), traceroute to one IPv4, WAN download speedtest; and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts (max 5 IPv4), pingCount (1-5), tracerouteHost (IPv4), speedtest (bool), identifyHub, includeTroubleshooting, resolvedSinceHours, troubleshootingCursor",
                     hub_get_radio_details: "Z-Wave/Zigbee/Matter radio info + the read-only radio surface (topology, per-node state, status pollers, channel scan, SmartStart, firmware lists, Zigbee last-message times, Z-Wave backup jobs, Matter Wi-Fi). Args: radio (zwave|zigbee|matter, omit for Z-Wave+Zigbee), nodeId?, includeTopology/includeStatus/includeLogs/includeChannelScan/includeSmartStart/includeFirmware/includeDevices?, backupJobId?. Requires Read master",
                     hub_list_captured_states: "List saved device state snapshots",
                     hub_delete_captured_state: "Delete a captured state by stateId, or ALL captured states when stateId is omitted. Args: stateId (optional)"
@@ -31891,7 +31790,7 @@ def getGatewayConfig() {
                     hub_get_logs: "Read Logs page tabs or the MCP log. Args: mode (one tab or a list: past default, devices, apps, cloudCalls, locationEvents, hubEvents, scheduledJobs, runningJobs, hubActions, mcp, status), level, deviceId|appId, pattern/patterns, since/until, sortBy (devices/apps only), limit, cursor, pageSize (50 per tab when several are listed); each mode takes its own subset",
                     hub_get_metrics: "Get hub metrics (memory, temp, DB) with CSV trend history + the hub's own health alerts (radio offline, backup failures, low memory, DB bloat, safeMode). Read-only by default; pass recordSnapshot=true to also append a snapshot to the File Manager. Args: recordSnapshot?, trendPoints?",
                     hub_get_memory_history: "Get free OS memory and CPU load history with summary stats. Args: limit",
-                    hub_get_device_health: "Check device staleness; read the hub Troubleshooting Center findings; run network diagnostics (ICMP-ping arbitrary IPs, traceroute to one IPv4, WAN download speedtest); and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts, pingCount, tracerouteHost, speedtest, identifyHub, includeTroubleshooting, resolvedSinceHours",
+                    hub_get_device_health: "Check device staleness; read the hub Troubleshooting Center findings; run network diagnostics (ICMP-ping arbitrary IPs, traceroute to one IPv4, WAN download speedtest); and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts, pingCount, tracerouteHost, speedtest, identifyHub, includeTroubleshooting, resolvedSinceHours, troubleshootingCursor",
                     hub_get_radio_details: "Z-Wave and/or Zigbee radio info (firmware, channel, PAN/home ID, device count), or Matter fabric/device details. Args: radio (zwave|zigbee|matter, omit for Z-Wave+Zigbee)",
                     hub_list_captured_states: "List saved device state snapshots"
                 ],
@@ -33422,6 +33321,21 @@ private Integer _httpStatusOf(Exception e) {
     try { resp = e.response } catch (Exception ignore) { resp = null }
     try { return resp?.status as Integer } catch (Exception ignore) { return null }
 }
+private String _hubErrorMessage(Exception e) {
+    def message = null
+    try {
+        def resp = e.response
+        def data = resp?.data
+        if (data instanceof Map) message = data.message
+        else if (data != null) {
+            String text = _readRespText(resp)
+            def parsed = null
+            try { parsed = text ? new groovy.json.JsonSlurper().parseText(text) : null } catch (Exception ignored) { }
+            message = (parsed instanceof Map) ? parsed.message : text
+        }
+    } catch (Exception ignored) { }
+    return (message ?: e.message ?: e.class.simpleName).toString().take(200)
+}
 private boolean shouldRetryWithFreshCookie(Exception e, boolean isRetry) {
     if (isRetry || !settings.hubSecurityEnabled) return false
     Integer status = _httpStatusOf(e)
@@ -33460,7 +33374,7 @@ private _hubRequest(String method, String path, Map opts = [:]) {
     if (opts.query) params.query = opts.query
     if (opts.requestContentType) params.requestContentType = opts.requestContentType
     if (opts.followRedirects != null) params.followRedirects = opts.followRedirects
-    def headers = [:]
+    def headers = [:] + (opts.headers ?: [:])
     if (opts.keepAlive) headers["Connection"] = "keep-alive"
     if (cookie || opts.cookie) headers["Cookie"] = [cookie, opts.cookie].findAll { it }.join("; ")
     if (headers) params.headers = headers
@@ -33501,7 +33415,7 @@ private _hubRequest(String method, String path, Map opts = [:]) {
             }
         }
         _hubRtOutcome = e.class.simpleName
-        if (shouldRetryWithFreshCookie(e, opts.isRetry)) {
+        if (shouldRetryWithFreshCookie(e, opts.isRetry == true)) {
             _hubRtLogged = true
             try { _hubRtLog(method, path, now() - _hubRtT0, "${_hubRtOutcome}, retrying".toString()) }
             catch (Exception logErr) { log.warn "[hubrt] diagnostic logging failed: ${logErr.message}" }
@@ -33546,38 +33460,6 @@ def hubInternalGetInSession(String path, Map query, String sessionCookie, int ti
 def hubInternalGetRaw(String path, Map query = null, int timeout = 30, boolean isRetry = false) {
     _hubRequest('GET', path, [query: query, timeout: timeout, returnShape: 'struct',
                               followRedirects: false, handle3xx: true, isRetry: isRetry])
-}
-private Integer _resolveDirectAppId(String alias) {
-    def path = "/installedapp/direct/${alias}"
-    for (int hop = 1; hop <= 2; hop++) {
-        def resp = null
-        try {
-            resp = hubInternalGetRaw(path)
-        } catch (Exception e) {
-            mcpLog("debug", "hub-admin", "_resolveDirectAppId(${alias}): hop ${hop} GET ${path} threw ${e.toString()}")
-            mcpLog("warn", "hub-admin", "_resolveDirectAppId(${alias}) -> null: hop ${hop} GET threw ${e.class.simpleName}: ${e.message}")
-            return null
-        }
-        Integer status = null
-        try { status = resp?.status as Integer } catch (Exception ignore) { status = null }
-        def location = resp?.location?.toString()
-        if (status == null || status < 300 || status >= 400 || !location) {
-            mcpLog("debug", "hub-admin", "_resolveDirectAppId(${alias}): hop ${hop} ${path} status=${status} location=${location} -- not a redirect")
-            mcpLog("warn", "hub-admin", "_resolveDirectAppId(${alias}) -> null: hop ${hop} returned status=${status} instead of a redirect -- a 200 with no Location usually means the hub auto-followed an absolute Location (hubInternalGetRaw caveat)")
-            return null
-        }
-        def cfg = (location =~ /\/installedapp\/configure\/(\d+)/)
-        if (cfg) return cfg[0][1] as Integer
-        def create = (location =~ /\/installedapp\/create\/(\d+)/)
-        if (create && hop == 1) {
-            path = "/installedapp/create/${create[0][1]}"
-            continue
-        }
-        mcpLog("debug", "hub-admin", "_resolveDirectAppId(${alias}): hop ${hop} unexpected Location ${location}")
-        mcpLog("warn", "hub-admin", "_resolveDirectAppId(${alias}) -> null: hop ${hop} redirected to an unexpected Location shape -- the direct/create/configure chain may have changed on this firmware (the debug-logging toggle surfaces the raw Location in the hub logs)")
-        return null
-    }
-    return null
 }
 private String _fetchSourceFromUrl(urlArg) {
     if (urlArg == null) {
@@ -33646,6 +33528,9 @@ private Map _httpFetchUrl(String url) {
 }
 def hubInternalPost(String path, Map body = null, int timeout = 30, boolean isRetry = false) {
     _hubRequest('POST', path, [body: body, timeout: timeout, returnShape: 'text', isRetry: isRetry])
+}
+def hubInternalPostWithHeaders(String path, Map headers, int timeout = 120) {
+    _hubRequest('POST', path, [headers: headers, timeout: timeout, returnShape: 'text'])
 }
 def hubInternalPostFormRaw(String path, String encodedBody, int timeout = 420, boolean isRetry = false) {
     _hubRequest('POST', path, [body: encodedBody, timeout: timeout,
@@ -35693,7 +35578,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "5.3.5"
+    return "5.3.6"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
@@ -36099,11 +35984,13 @@ A malformed `waitFor` spec is rejected before the command fires, so the device i
 
 ### hub_call_device_swap
 
-Drives the hub's built-in Swap Device tool; use to move automations onto new hardware or swap out a failing device without editing each automation.
+Runs the hub's own Swap Device: use it to move automations onto new hardware or swap out a failing device without editing each automation.
 
-The hub exchanges the two device records' identities -- name, label, network id, driver, room, notes and current state; event history stays with the id -- and leaves every app and rule reference on its id. Afterwards `fromDeviceId` (the id its apps use) is the replacement hardware, and `toDeviceId` holds the old device's identity, so any app that used `toDeviceId` now runs on the OLD hardware. Check `hub_get_device(mode='details', sections=['relationships'])` for BOTH ids before swapping. The tool verifies the swap by that exchange and returns `swapped`, `identityExchanged`, the post-swap `fromDevice` / `toDevice`, and `fromDeviceDependents` / `toDeviceDependents` (how many apps used each id before the swap); it suggests removing `toDeviceId` only when nothing used it. Running it again swaps the devices back, so never retry a swap whose outcome is unconfirmed -- inspect both devices with `hub_get_device` first. The swap runs when the hub renders the transient Swap Device instance's page, and every render swaps again, so the tool renders it once and deletes it; a `leftoverSwapInstance` in the result must be deleted without opening its page.
+The hub exchanges the two device records' identities -- name, label, network id, driver, room, notes and current state; event history stays with the id -- and leaves every app and rule reference on its id. Afterwards `fromDeviceId` (the id its apps use) is the replacement hardware, and `toDeviceId` holds the old device's identity, so any app that used `toDeviceId` now runs on the OLD hardware. Check `hub_get_device(mode='details', sections=['relationships'])` for BOTH ids before swapping.
 
-The hub only offers compatible replacement devices: an incompatible toDeviceId fails with a structured error listing the compatible options. Child devices (including every MCP-created virtual device) are not eligible.
+The result gives `fromDevice` and `toDevice`, each with its id, its name after the swap and `apps`, the hub's own list of the apps that use that id. The list includes this MCP server and the hub's automatic dashboards (All Devices, Devices without room), so an entry does not always mean an automation. `missingFeatures` lists functions the replacement lacks.
+
+The two devices must share at least one function (Switch, SwitchLevel, ...). When the hub refuses a pair, `error` is the hub's own reason, usually with `notEligible` (ids the hub does not offer for swapping) or `compatibleOptions` (up to 30 devices that would work, among those MCP can access; `compatibleOptionCount` is the full count). A device owned by an app, including every virtual device made with `hub_manage_virtual_device`, is never eligible. Running the swap again reverses it, so never retry when the result has `outcomeUnknown: true` (the hub did not confirm it) -- compare both devices with `hub_get_device` first.
 
 ### hub_call_device_replace
 
@@ -36639,7 +36526,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 **Cursor pagination.** List tools that take `cursor` return the whole list when it is omitted, subject to the guard. These always return one page: `hub_list_backups` (scope=source), with `hasMore: true` and `nextCursor` when more backups follow; `hub_list_drivers(include='all')`, whose full catalog is too large for one response; and `hub_list_devices` in `format='context'` when `limit` is unset. Pass `cursor: ""` for the first page, then pass each returned `nextCursor` until it is absent. A malformed or out-of-range cursor is rejected as a validation error. Page sizes:
 - 25: `hub_list_hpm_packages`.
-- 50: `hub_list_apps` (pages the filtered set), `hub_list_drivers`, `hub_list_libraries`, `hub_list_bundles`, `hub_list_dashboards`, `hub_list_rules`, `hub_get_custom_rule` (list mode), `hub_list_captured_states`, `hub_list_backups` (scope=source, newest first), and `hub_list_devices` in `format='context'` when `limit` is unset (the other formats are unpaged until a `cursor` or a positive `limit` is given).
+- 50: `hub_list_apps` (pages the filtered set), `hub_list_drivers`, `hub_list_libraries`, `hub_list_bundles`, `hub_list_dashboards`, `hub_list_rules`, `hub_get_custom_rule` (list mode), `hub_list_captured_states`, `hub_list_backups` (scope=source, newest first), `hub_list_devices` in `format='context'` when `limit` is unset (the other formats are unpaged until a `cursor` or a positive `limit` is given), and `hub_get_device_health` (Troubleshooting Center findings, via `troubleshootingCursor`).
 - 100: `hub_list_variables` (hubVariables; ruleVariables stay whole), `hub_list_files`, `hub_list_rooms`, `hub_get_device` (relationships.appsUsing, via `dependentsCursor`), `hub_get_logs` (50 per tab when several are listed), `hub_get_memory_history`, and `hub_get_device_health` (staleDevices).
 - `hub_get_device` and `hub_get_tool_guide` page oversized responses automatically.
 
@@ -36669,10 +36556,11 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 - Budgeted modern calls run the complete health check in a background read; continuations and terminal replay reuse its result without repeating probes or the LED blink. Traceroute keeps its 30s timeout and speedtest its 90s timeout. Long probes or combinations may exceed the eight-slice continuation window or the client's retry limit; `slow_read_timeout` is an explicit failure and does not cancel the worker. Do not automatically start another health check after a timeout.
 - **Cursor pagination (staleDevices):** page size 100. Omit the cursor to get all stale devices in one response (subject to the response-size guard). unknownDevices and healthyDevices are always returned in full alongside the page.
 - **includeTroubleshooting=true** adds `troubleshootingCenter`: the hub's own Troubleshooting Center scan (hub firmware 2.5.3 or later) -- generatedAt, thresholdHours, monitoredDeviceCount, findings (device check-in findings), appFindings (rules with no trigger evidence or overdue schedules), generalFindings (the hub's own radio, cloud, load and device-signal verdicts), settings (thresholds, ignored and on-demand devices, snoozes), backgroundScanIntervalHours and lastBackgroundScanAt. Every finding has findingType, severity and recommendations. Device findings (findingType silentDevice) carry deviceId, deviceName, deviceType, protocol, hoursSilent, lastCommunicationAt and affectedApps, and no id or title; app findings carry appId, appName, appType, title, explanation and metrics; general findings carry id, title, subtitle, explanation, metrics, observedAt, affectedApps and, for a device verdict, deviceId. Snoozed findings are still listed; one snoozed now carries snoozedUntil (epoch ms), the same value as settings.snoozedUntil, which is keyed by a general finding's id, or device:<kind>:<deviceId> / app:<kind>:<appId>. A finding the hub's history lists also carries firstSeenAt (when this occurrence began, epoch ms); a reopened finding is dated by its open entry. The hub runs a fresh scan on each read, which takes a few seconds on a large hub. The raw first/last-seen history is omitted.
-- **resolvedSinceHours** (needs includeTroubleshooting=true; above 0, at most 168) adds `troubleshootingCenter.recentlyResolved`: history entries resolved in the last N hours, newest first, each with findingId, findingType, title, firstSeenAt and resolvedAt (epoch ms). The hub keeps only its recent history (about 100 entries), so a long window may be incomplete.
+- **resolvedSinceHours** (needs includeTroubleshooting=true; above 0, at most 168) adds `troubleshootingCenter.recentlyResolved`: history entries resolved in the last N hours, newest first, each with findingId, findingType, title, firstSeenAt and resolvedAt (epoch ms). The hub keeps at most 100 history entries, so a long window may be incomplete.
+- **Paging the findings:** without a cursor every list comes back whole, which can be large on a hub with many rules. `troubleshootingCursor: ""` pages findings, appFindings, generalFindings and recentlyResolved as one sequence in that order, 50 entries in all per page, and adds `troubleshootingCenter.total` and `troubleshootingCenter.nextCursor`; pass nextCursor back, with the same resolvedSinceHours, until it is absent. A list whose turn has not come, or is done, is an empty array on that page. Each page is a fresh hub scan, so findings that change between pages can shift. `cursor` pages only staleDevices.
 - With allowlist bypass OFF, findings for devices outside the selected devices and MCP-owned children are removed, with the device ids and snoozes in settings; recentlyResolved entries keyed to such a device (`device:` keys) or to a removed finding are removed too. `findingsWithheld` (on every successful read; 0 when nothing was removed) counts every removed finding and entry. App and hub-wide findings are kept. With allowlist bypass ON every monitored device's findings are returned.
 - On older firmware, or if the hub's reply is unreadable, `troubleshootingCenter` holds `error` and `note` and the rest of the result is unchanged.
-- Read-only: snooze, ignore, settings and device tests stay in the hub's Troubleshooting Center page.
+- Snooze, ignore, settings and device tests stay in the hub's Troubleshooting Center page. Each read also updates the last-seen time of the open entries in that page's history, as opening the page does.
 
 ### hub_get_metrics (hub metrics + the hub's own health alerts)
 - `current` snapshot fields: timestamp, timestampEpoch, freeMemoryKB, internalTempC, databaseSizeMB (the hub reports its database size in MB), uptimeSeconds, uptimeFormatted; the readings are numbers (a reading the hub did not answer with a number stays as its text). `current` also carries locally-derived warning notes when thresholds are crossed: memoryWarning (<50 MB free), temperatureWarning (>70 °C), databaseWarning (>500 MB) — with softer memoryNote/temperatureNote variants below those thresholds.
@@ -36735,7 +36623,7 @@ Issue-type routing: `issueType` picks the GitHub issue template behind `submitUr
 
 Use when you need a single device's complete profile — e.g. to discover which commands it supports and which attributes it has reported before calling hub_call_device_command. Attributes are reported current states only (details mode says so via `attributeCoverage`): an attribute the driver declares but has never set is absent, not unsupported. For a multi-device listing use hub_list_devices instead.
 
-**Dependents.** `mode='details'` with `sections=['relationships']` lists every app that uses the device in `appsUsing` -- check it before deleting, disabling or replacing a device. The list joins the device page's own list with the apps only the platform's app-usage lookup reports (the page leaves some out, such as Easy Mobile Dashboards that show every device). Rows carry id, name (the app type), label, trueLabel, disabled and `source`: `devicePage`, or `platform` for a row only the lookup reports. A `devicePage` row for a legacy Hubitat Dashboard that has the device selected carries `legacyDashboard: true`. A `platform` row carries `parentAppId` when the hub's Apps list places it under a parent, and `notAddedByUser: true` when the app is missing from the Apps list or hidden there (itself or its parent): an app the hub created on its own, such as the Easy Mobile Dashboard it keeps for every room and for All Devices, not something the user set up. The Apps list is read only when the lookup reports such rows. `appsUsingCount` is the larger of the device page's own count and the rows listed; `dependentsTotal` is the row count. `platformLookup: "unavailable"` means the lookup failed, so such apps may be missing; `appListLookup: "unavailable"` means the Apps list could not be read, so `platform` rows lack those markers. `countMismatch` flags a device page whose count disagrees with its list, and `appsUsingError` a device page list in an unexpected shape. `parentApp` is the device's parent app, by id, name, label and parentAppId. The list is whole by default; `dependentsCursor: ""` pages it 100 at a time, adding `dependentsTotal` and `dependentsNextCursor`.
+**Dependents.** `mode='details'` with `sections=['relationships']` lists every app that uses the device in `appsUsing` -- check it before deleting, disabling or replacing a device. The list joins the device page's own list with the apps only the platform's app-usage lookup reports (the page leaves some out, such as Easy Mobile Dashboards that show every device). Rows carry id, name (the app type), label, trueLabel, disabled and `source`: `devicePage`, or `platform` for a row only the lookup reports. A `devicePage` row for a legacy Hubitat Dashboard that has the device selected carries `legacyDashboard: true`. A `platform` row carries `parentAppId` when the hub's Apps list places it under a parent, and `notAddedByUser: true` when the app is missing from the Apps list or hidden there (itself or its parent): an app the hub created on its own, such as the Easy Mobile Dashboard it keeps for every room and for All Devices, not something the user set up. The Apps list is read only when the lookup reports such rows. `appsUsingCount` is the larger of the device page's own count and the rows listed. `platformLookup: "unavailable"` means the lookup failed, so such apps may be missing; `appListLookup: "unavailable"` means the Apps list could not be read, so `platform` rows lack those markers. `countMismatch` flags a device page whose count disagrees with its list, and `appsUsingError` a device page list in an unexpected shape. `parentApp` is the device's parent app, by id, name, label and parentAppId. The list is whole by default; `dependentsCursor: ""` pages it 100 at a time, adding `dependentsTotal` (the row count of the whole list) and `dependentsNextCursor`.
 
 Only query devices the user has mentioned or that are relevant to their request. Do not probe random devices.
 
