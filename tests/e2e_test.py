@@ -3962,7 +3962,7 @@ class TestRunner:
                     self.client.call_tool_result("hub_manage_virtual_device", {
                         "action": "delete", "deviceNetworkId": toggle_dni, "confirm": True})
                 self.client.call_tool_result("hub_manage_code", {
-                    "tool": "hub_delete_driver", "args": {"driverId": driver["driverId"], "confirm": True}})
+                    "tool": "hub_delete_item", "args": {"type": "driver", "itemId": driver["driverId"], "confirm": True}})
             # A credential-named ATTRIBUTE (a lock's lockCodes) hides the same way in the command
             # snapshot and the event rows, where the description repeats the value.
             lock_label = f"{PREFIX}LockCodes"
