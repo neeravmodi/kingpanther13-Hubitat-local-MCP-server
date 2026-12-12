@@ -715,14 +715,10 @@ class NativeDocumentsSpec extends ToolSpecBase {
         batch << [
             [[part: 'action', value: [id: '1', type: 'messageActs', subtype: 'getNotifyMsg', fields: []]]],
             [logChange(), [part: 'action', value: [id: '4', type: 'delayActs', subtype: 'getWaitRule', fields: [], expression: ['4']]]],
-            [logChange(), [part: 'action', value: [id: '4', type: 'messageActs', subtype: 'getNotifyMsg', fields: []]]],
-            // An END-IF the batch added has no type, so only its subtype is compared.
-            [[part: 'action', value: [type: 'condActs', subtype: 'getIfThen', fields: [], expression: ['4']]], [part: 'terminator', value: [subtype: 'endIf']],
-             [part: 'action', value: [id: '5', type: 'condActs', subtype: 'getElse', fields: []]]]]
+            [logChange(), [part: 'action', value: [id: '4', type: 'messageActs', subtype: 'getNotifyMsg', fields: []]]]]
         prefix << ['changes[1]: Action 1 is getLogMsg, not getNotifyMsg',
                    'changes[2]: Action 4 is messageActs, not delayActs',
-                   'changes[2]: Action 4 is getLogMsg, not getNotifyMsg',
-                   'changes[3]: Action 5 is getEndIf, not getElse']
+                   'changes[2]: Action 4 is getLogMsg, not getNotifyMsg']
     }
 
     def 'an action added earlier in the batch can be edited when type and subtype stay'() {
@@ -751,24 +747,32 @@ class NativeDocumentsSpec extends ToolSpecBase {
     }
 
     // Live: an edit of an END-IF (no stored type) after a variable create wrote the variable and a backup, then stopped
-    // at actType.N, which the page does not expose.
+    // at actType.N, which the page does not expose. So did an edit of an END-IF added earlier in the batch, and of an
+    // ELSE-IF that Rule Machine's page saved without a type.
     def 'an edit of an action with no stored type is refused before any write (#label)'() {
         given:
         def backups = backupsOn()
         typedSettings.remove('actType.1')
+        nativeState.actions['1'] = [method: method]
+        List condIf = [[part: 'action', value: [type: 'condActs', subtype: 'getIfThen', fields: [], expression: ['4']]], [part: 'terminator', value: [subtype: 'endIf']]]
+        Map edit = [log: logChange().value + [id: '1'], notify: logChange().value + [id: '1', subtype: 'getNotifyMsg', fields: []],
+                    elseIf: [id: '1', type: 'condActs', subtype: 'getElseIf', fields: [], expression: ['4']],
+                    endIf: [id: '5', type: 'condActs', subtype: 'getEndIf', fields: []]].get(kind)
         when:
         def result = script.toolUpdateRuleDocument([ruleId: 42, confirm: true, changes: [
-            [part: 'variable', value: [operation: 'create', name: 'lvI607', type: 'integer', value: 1]],
-            [part: 'action', value: logChange().value + [id: '1'] + edit]]])
+            [part: 'variable', value: [operation: 'create', name: 'lvI607', type: 'integer', value: 1]]] +
+            (kind == 'endIf' ? condIf : []) + [[part: 'action', value: edit]]])
         then:
         result.success == false && result.partial == false
-        result.error.startsWith('changes[1]: Action 1 has no type (an ELSE, END-IF or END-REP row), so it cannot be edited.')
+        result.error.startsWith(prefix + ' has no stored type, so it cannot be edited.')
         backups.isEmpty()
         events.empty
         where:
-        label              | edit
-        'same subtype'     | [:]
-        'another subtype'  | [subtype: 'getNotifyMsg', fields: []]
+        label                     | method      | kind     | prefix
+        'same subtype'            | 'getLogMsg' | 'log'    | 'changes[1]: Action 1 (getLogMsg)'
+        'another subtype'         | 'getLogMsg' | 'notify' | 'changes[1]: Action 1 (getLogMsg)'
+        'UI-saved ELSE-IF'        | 'getElseIf' | 'elseIf' | 'changes[1]: Action 1 (ELSE-IF)'
+        'END-IF added in a batch' | 'getLogMsg' | 'endIf'  | 'changes[3]: Action 5 (END-IF)'
     }
 
     // Live: [variable create, add a 1-event wait, edit it by its predicted id with 2 events] wrote the variable, the

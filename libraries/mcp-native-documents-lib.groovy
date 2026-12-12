@@ -455,10 +455,15 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
                 // Rule Machine's editor shows no type or subtype selector for an action that exists, one added earlier in
                 // this batch included, so the write would stop there after the batch's earlier changes landed. The type is
                 // compared with the stored one (the batch's for an action it added) and the subtype with the action's method.
-                // An ELSE, END-IF or END-REP row stores no type and its page has no type input, so any edit of it is refused.
+                // An ELSE, END-IF or END-REP row stores no type and its page has no type input, so any edit of it is refused,
+                // one added earlier in this batch included. So is an ELSE-IF that Rule Machine's own page saved without a
+                // type: the write cannot set the type it lacks.
                 String typeName = "actType.${value.id}".toString()
                 def type = stored ? _nrSettings(id, [typeName]).get(typeName)?.value : prior?.type
-                if (stored && !(type instanceof String && type)) throw new IllegalArgumentException("Action ${value.id} has no type (an ELSE, END-IF or END-REP row), so it cannot be edited. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
+                if (!(type instanceof String && type)) {
+                    def row = [getElse: 'ELSE', getElseIf: 'ELSE-IF', getEndIf: 'END-IF', getEndRepeat: 'END-REP'].get(prior?.method) ?: prior?.method
+                    throw new IllegalArgumentException("Action ${value.id} (${row}) has no stored type, so it cannot be edited. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
+                }
                 def keptAs = type instanceof String && type && type != value.type ? type :
                     (prior instanceof Map && prior.method && value.subtype && prior.method != value.subtype ? prior.method : null)
                 if (keptAs) throw new IllegalArgumentException("Action ${value.id} is ${keptAs}, not ${keptAs == type ? value.type : value.subtype}; an edit keeps an action's type and subtype. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
@@ -1048,7 +1053,7 @@ Writes require confirm=true and a recent hub backup. Automatic pre-edit recovery
 
 Each change is {part,value}. Supported parts:
 - condition or trigger: {id?,capability,fields:[{name,type,value}]}.
-- action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action. An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of an ELSE, END-IF or END-REP row. To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch).
+- action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action. An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of a row with no stored type (ELSE, END-IF, END-REP, or an ELSE-IF saved by Rule Machine's page). To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch). On an active rule, pause it first with hub_call_rule(action:'pause') and resume it after the order call, so the new action cannot run outside its block in between.
 - expression: {id,tokens}, id 1 or more; required: {tokens} sets the Required Expression (expression 0, which an expression change refuses).
 - getWaitEvents actions accept events:[{capability,fields}] (1 through 16 native event rows); an edit preserves the event count. Duration fields remain native typed fields.
 - getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF, Repeat While (repeatActs getWhile, closed by an endRep terminator) and Wait for Expression actions require expression tokens.
