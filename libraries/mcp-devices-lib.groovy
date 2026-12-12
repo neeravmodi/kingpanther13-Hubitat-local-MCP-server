@@ -967,8 +967,10 @@ private Map _lookupDevicePreference(Map model, name) {
     return model?.entries?.find { it.name == name?.toString() }
 }
 
+// A toggle ("usePassword") says something about a secret but never holds one.
 private boolean _devicePreferenceIsSecret(Map entry) {
-    return _redactsCredentials() && (entry?.type?.toString() == 'password' || _deviceConfigurationSecretKey(entry?.name))
+    String type = entry?.type?.toString()
+    return _redactsCredentials() && type != 'bool' && (type == 'password' || _deviceConfigurationSecretKey(entry?.name))
 }
 
 private boolean _deviceConfigurationSecretKey(key) {

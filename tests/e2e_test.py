@@ -3935,6 +3935,34 @@ class TestRunner:
                 f"enable + dataValues on a disabled device must land both: {re_enabled}"
             assert {row.get("property") for row in re_enabled.get("changes", [])} == {"enabled", "dataValue.afterEnable"}, \
                 f"both the enable and the data value must report as changes: {re_enabled}"
+            # A credential-named toggle preference holds no secret, so it reads and echoes as stored.
+            toggle_driver = "Deadman Test Target Toggle Driver"
+            driver = self.client.call_tool("hub_manage_code", {"tool": "hub_create_driver", "args": {"confirm": True, "source":
+                f'metadata {{ definition(name: "{toggle_driver}", namespace: "mcptest", author: "ci") {{ capability "Switch" }}\n'
+                'preferences { input "usePassword", "bool", title: "Use password"\ninput "lockPin", "text", title: "PIN" } }\n'
+                'def on() {}\ndef off() {}\n'}})
+            assert driver.get("driverId"), f"creating the toggle driver failed: {driver}"
+            toggle_dni = ""
+            try:
+                made = self.client.call_tool("hub_manage_virtual_device", {
+                    "action": "create", "customDriver": {"namespace": "mcptest", "name": toggle_driver},
+                    "deviceLabel": f"{PREFIX}Toggle", "confirm": True}).get("device") or {}
+                toggle_dni = str(made.get("deviceNetworkId") or "")
+                assert made.get("id") and toggle_dni, f"could not create the toggle device: {made}"
+                saved = self.client.call_tool("hub_update_device", {"deviceId": str(made["id"]), "preferences": {
+                    "usePassword": {"type": "bool", "value": True}, "lockPin": {"type": "text", "value": "4321"}}})
+                shown = {row.get("property"): (row.get("newValue") or {}).get("value") for row in saved.get("changes", [])}
+                assert shown == {"preference.usePassword": True, "preference.lockPin": "***redacted (password)***"}, saved
+                prefs = {p.get("name"): p for p in self.client.call_tool("hub_get_device", {
+                    "deviceId": str(made["id"]), "mode": "configuration"}).get("preferences") or []}
+                assert prefs["usePassword"].get("value") is True and "redacted" not in prefs["usePassword"], prefs
+                assert prefs["lockPin"].get("value") == "***redacted (password)***", prefs
+            finally:
+                if toggle_dni:
+                    self.client.call_tool_result("hub_manage_virtual_device", {
+                        "action": "delete", "deviceNetworkId": toggle_dni, "confirm": True})
+                self.client.call_tool_result("hub_manage_code", {
+                    "tool": "hub_delete_driver", "args": {"driverId": driver["driverId"], "confirm": True}})
             # A credential-named ATTRIBUTE (a lock's lockCodes) hides the same way in the command
             # snapshot and the event rows, where the description repeats the value.
             lock_label = f"{PREFIX}LockCodes"

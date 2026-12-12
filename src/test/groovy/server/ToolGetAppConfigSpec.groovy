@@ -1211,24 +1211,26 @@ class ToolGetAppConfigSpec extends ToolSpecBase {
     def "a credential-named toggle's true or false is not masked in the page text (#flags)"() {
         given:
         settingsMap.enableRead = true
-        def sections = [[title: '', input: [], body: [[element: 'paragraph', description: 'Returns true or false; key APIKEY99, PIN 13']]]]
+        def sections = [[title: '', input: [[name: 'debugLogging', type: 'bool', title: 'Debug'], [name: 'note', type: 'text', title: 'Note']],
+            body: [[element: 'paragraph', description: 'Returns true or false; key APIKEY99, PIN 13']]]]
         hubGet.register('/installedapp/configure/json/35') { params ->
             makeAppConfigJson([configPage: [name: 'mainPage', title: 'App', install: true, refreshInterval: null, sections: sections],
-                               settings: [redactCredentials: 'true', redactAccessTokens: 'false', apiKey: 'APIKEY99', alarmPin: '13']])
+                               settings: [debugLogging: 'true', note: 'false', redactCredentials: 'true', redactAccessTokens: 'false', apiKey: 'APIKEY99', alarmPin: '13']])
         }
-        registerStatusJson([redactCredentials: 'bool', redactAccessTokens: 'bool', apiKey: 'text', alarmPin: 'text'])
+        registerStatusJson([debugLogging: 'bool', note: 'text', redactCredentials: 'bool', redactAccessTokens: 'bool', apiKey: 'text', alarmPin: 'text'])
 
         when:
         def result = script.toolGetAppConfig([appId: 35] + flags)
 
         then: 'a real secret beside them, a short PIN included, is still masked'
         result.page.sections[0].paragraphs == ['Returns true or false; key ***redacted (password)***, PIN ***redacted (password)***']
+        result.page.sections[0].inputs.collectEntries { [(it.name): it.value.toString()] } == [debugLogging: 'true', note: 'false']
 
         where:
         flags << [[:], [includeSettings: true], [includeStatus: true]]
     }
 
-    def "a password setting whose value is the word true is still masked"() {
+    def "the word true is masked in a password setting and read as stored in a credential-named text one"() {
         given:
         settingsMap.enableRead = true
         hubGet.register('/installedapp/configure/json/35') { params -> makeAppConfigJson([settings: [brokerPw: 'true', authToken: 'true']]) }
@@ -2798,6 +2800,15 @@ class ToolGetAppConfigSpec extends ToolSpecBase {
         'apiTokens'    | null                | []         | false
         'usePassword'  | 'bool'              | true       | false
         'usePassword'  | null                | false      | false
+        'usePassword'  | null                | 'true'     | false
+        'usePassword'  | null                | 'false'    | false
+        'hubPassword'  | null                | 'true1'    | true
+        'hubPassword'  | 'password'          | 'true'     | true
+        'valToken.1'   | 'number'            | '2'        | false
+        'valToken.12'  | null                | '2'        | false
+        'valToken.1'   | 'password'          | '2'        | true
+        'valToken'     | 'text'              | 'abc'      | true
+        'myvalToken.1' | 'text'              | 'abc'      | true
         'passwordMode' | 'enum'              | 'strict'   | false
         'tokenDevice'  | 'capability.switch' | 'Porch'    | false
         'tokenDevice'  | 'device.Switch'     | 'Porch'    | false
