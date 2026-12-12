@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * with a built-in custom rule engine for creating automations via Claude.
  *
- * Version: 5.3.4 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 5.3.5 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -244,15 +244,13 @@ private Map _getDashboard(String id, Map read) {
     return summary + [partial: true, note: "Only id + name could be read (the dashboard's config page was unreadable); tile/device/pin fields are unavailable, not defaulted. Retry hub_get_dashboard."]
 }
 private Map _dashboardStatus(String id) {
-    def parsed
+    Map parsed
     try {
-        def raw = hubInternalGet("/installedapp/statusJson/${id}")
-        parsed = raw ? new groovy.json.JsonSlurper().parseText(raw) : null
+        parsed = _rmFetchStatusJson(id as Integer)
     } catch (Exception e) {
         mcpLogError("dashboard", "dashboard status read failed for ${id}", e)
         return null
     }
-    if (!(parsed instanceof Map)) return null
     def ia = parsed.installedApp
     boolean present = ia instanceof Map && !ia.isEmpty()
     boolean systemApp = present && ia.systemAppType == true
@@ -25939,7 +25937,7 @@ private void _nmWriteActionOrder(Long ruleId, List actionList) {
     _nrPage(ruleId, _nrRulePages(ruleId).actions)
     _nrHandle(ruleId).markIfs()
 }
-@groovy.transform.Field static final List ND_EXPRESSION_SUBTYPES = ['getIfThen', 'getElseIf', 'getWaitRule']
+@groovy.transform.Field static final List ND_EXPRESSION_SUBTYPES = ['getIfThen', 'getElseIf', 'getWhile', 'getWaitRule']
 @groovy.transform.Field static final Map ND_TERMINATOR_METHODS = [endIf: 'getEndIf', 'else': 'getElse', endRep: 'getEndRepeat']
 @groovy.transform.Field static final Map ND_CHANGE_KEYS = [condition: ['id', 'capability', 'fields'], trigger: ['id', 'capability', 'fields'],
     action: ['id', 'type', 'subtype', 'fields', 'expression', 'events', 'condition'], expression: ['id', 'tokens'],
@@ -26313,7 +26311,10 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
                 if (value.subtype == 'getWaitEvents' && (!(prior?.wait instanceof List) || prior.wait.size() != value.events.size())) throw new IllegalArgumentException('Editing waits currently requires the existing event count')
                 String typeName = "actType.${value.id}".toString()
                 def type = stored ? _nrSettings(id, [typeName]).get(typeName)?.value : prior?.type
-                if (stored && !(type instanceof String && type)) throw new IllegalArgumentException("Action ${value.id} has no type (an ELSE, END-IF or END-REP row), so it cannot be edited. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
+                if (!(type instanceof String && type)) {
+                    def row = [getElse: 'ELSE', getElseIf: 'ELSE-IF', getEndIf: 'END-IF', getEndRepeat: 'END-REP'].get(prior?.method) ?: prior?.method
+                    throw new IllegalArgumentException("Action ${value.id} (${row}) has no stored type, so it cannot be edited. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
+                }
                 def keptAs = type instanceof String && type && type != value.type ? type :
                     (prior instanceof Map && prior.method && value.subtype && prior.method != value.subtype ? prior.method : null)
                 if (keptAs) throw new IllegalArgumentException("Action ${value.id} is ${keptAs}, not ${keptAs == type ? value.type : value.subtype}; an edit keeps an action's type and subtype. Delete it and add the new action without id; see hub_get_tool_guide(section='set_rule_reference')".toString())
@@ -26816,10 +26817,12 @@ Writes require confirm=true and a recent hub backup. Automatic pre-edit recovery
 
 Each change is {part,value}. Supported parts:
 - condition or trigger: {id?,capability,fields:[{name,type,value}]}.
-- action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action. An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of an ELSE, END-IF or END-REP row. To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch).
+- action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action. An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of a row with no stored type (ELSE, END-IF, END-REP, or an ELSE-IF saved by Rule Machine's page). To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch). On an active rule, pause it first with hub_call_rule(action:'pause') and resume it after the order call, so the new action cannot run outside its block in between.
 - expression: {id,tokens}, id 1 or more; required: {tokens} sets the Required Expression (expression 0, which an expression change refuses).
 - getWaitEvents actions accept events:[{capability,fields}] (1 through 16 native event rows); an edit preserves the event count. Duration fields remain native typed fields.
-- getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF and Wait for Expression actions require expression tokens.
+- getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF, Repeat While (repeatActs getWhile, closed by an endRep terminator) and Wait for Expression actions require expression tokens.
+- Fields take Rule Machine's stored values, which for some flags are the inverse of what the page shows: Set Private Boolean pvTF.# false sets it True and true sets it False; pause/resume pR.# false pauses and true resumes. Read the rule's page with hub_get_app_config to confirm the wording.
+- A Certain Time trigger's atTime# keeps only the time of day, so it runs every day whatever date the value carries. For one date, add date#:true and atDate#:"yyyy-MM-dd" (trigger capability "Certain Time (and optional date)").
 - variable: {operation:create|set|delete,name,type?,value?}. Create types: integer,bigdecimal,boolean,string,datetime. DateTime uses native ISO text, e.g. 2026-01-01T12:30:00.000-0500; native date-only/time-only sentinels are accepted.
 - terminator: {subtype:endIf|else|endRep}.
 - delete: {part:action|condition|trigger,id}; a condition still in use (Rule Machine lists it, a ticked Conditional Trigger, the Required Expression, an IF or wait expression or a conditional action uses it) must be detached first. Detaching and deleting can share a batch.
@@ -34895,7 +34898,12 @@ private Map _rmPagePostResponse(postResp) {
     return null
 }
 private Map _rmFetchStatusJson(Integer appId) {
-    def responseText = hubInternalGet("/installedapp/statusJson/${appId}")
+    def responseText
+    try { responseText = hubInternalGet("/installedapp/statusJson/${appId}") }
+    catch (Exception e) {
+        if (_httpStatusOf(e) == 404) return [:]
+        throw e
+    }
     if (!responseText) {
         throw new IllegalArgumentException("Empty response from /installedapp/statusJson/${appId}")
     }
@@ -35602,7 +35610,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "5.3.4"
+    return "5.3.5"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
