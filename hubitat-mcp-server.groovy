@@ -3446,13 +3446,12 @@ private Set _mrtrSnapshotReadTools() { ["hub_get_device", "hub_list_devices", "h
 
 // A waitFor runs inline on the request clock, so a budgeted transport ends it by the deadline. Only a
 // channel scan makes a radio read slow, and it runs only for a Zigbee or omitted radio (_attachRadioIncludes);
-// every other radio read stays inline. The radio match is exact to save constant-pool entries: a
-// capitalised "ZWave" still goes to the background, where it runs no scan and usually finishes within the first leg.
+// every other radio read stays inline. The leaf lowercases radio, so this match does too.
 private boolean _deviceSnapshotRead(leaf, leafArgs) {
     String tool = leaf?.toString()
     return _mrtrSnapshotReadTools().contains(tool) && !(leafArgs instanceof Map && leafArgs.waitFor != null) &&
         (tool != "hub_get_radio_details" || (leafArgs instanceof Map && leafArgs.includeChannelScan == true &&
-            !(leafArgs.radio in ["zwave", "matter"])))
+            !(leafArgs.radio?.toString()?.toLowerCase() in ["zwave", "matter"])))
 }
 
 private def _executeWithDeviceReadContext(tool, Map args, Map context, boolean bpsChecked = false) {
@@ -4311,7 +4310,9 @@ def _mrtrReserve(outerTool, leafTool, Map binding, String readSnapshotId = null)
                 outcome = [accepted: false, refusal: [
                     success: false, isError: true, status: "request_state_capacity",
                     limit: limit,
-                    note: "All ${limit} retained ${readLeaf ? 'read' : 'write'} requestState records are active. Nothing was run; finish or let an existing operation expire before starting another."
+                    note: readLeaf ?
+                        "All ${limit} retained read requestState records are active. This read was started in the background, but its result cannot be handed back. Let an existing read finish or expire, then call again; after a channel scan, wait a minute first." :
+                        "All ${limit} retained write requestState records are active. Nothing was run; finish or let an existing operation expire before starting another."
                 ]]
             } else {
                 String stateId = "mrtr-${java.util.UUID.randomUUID()}".toString()

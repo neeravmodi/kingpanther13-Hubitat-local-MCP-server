@@ -3723,11 +3723,6 @@ class TestRunner:
         except McpToolError as exc:
             assert "slow_read_timeout" in str(exc) and "wait a minute" in str(exc), f"channel scan failed: {exc}"
             result = None
-        except (McpError, requests.HTTPError) as exc:
-            if not any(code in str(exc) for code in ("502", "503", "504")):
-                raise
-            print(f"    channel scan: response lost to relay 5xx (acceptable): {str(exc)[:160]}")
-            result = None
         if result is not None:
             scan = result.get("channelScan") if isinstance(result, dict) else None
             row_keys = {"allowingJoin", "channel", "extendedPanId", "lastHopLqi", "lastHopRssi",
