@@ -3928,6 +3928,12 @@ class TestRunner:
             assert split_pw.get("success") is True and not re.search(r"E2EVIS|E2ESEC", json.dumps([split_pw, split_listed])) and \
                 [d.get("notes") for d in split_listed.get("devices", [])] == ["http://u:***redacted (password)***@h.invalid/"], \
                 f"a URL password holding ';token=' must be masked whole: {split_pw} {split_listed}"
+            # A secret parameter whose value holds a URL with a password is masked whole, not cut at that password.
+            nested_pw = self.client.call_tool("hub_update_device", {"deviceId": dev_id, "fields": {"notes": "http://h.invalid/?token=E2EPRE://u:E2EIN@i.invalid/E2ETAIL&x=1"}})
+            nested_listed = self.client.call_tool("hub_list_devices", {"deviceIds": [dev_id], "fields": ["notes"]})
+            assert nested_pw.get("success") is True and not re.search(r"E2EPRE|E2EIN|E2ETAIL", json.dumps([nested_pw, nested_listed])) and \
+                [d.get("notes") for d in nested_listed.get("devices", [])] == ["http://h.invalid/?token=***redacted (password)***&x=1"], \
+                f"a secret parameter holding a URL password must be masked whole: {nested_pw} {nested_listed}"
             # With Hide access tokens on, a change that shows a masked access token says so as well.
             try:
                 self.client.call_tool("hub_manage_mcp", {"tool": "hub_update_mcp_settings",

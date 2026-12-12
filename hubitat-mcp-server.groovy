@@ -10602,7 +10602,10 @@ private Object _ruleSecretsMasked(Object value, Map lock) {
         // raw '/' in it cannot be told from the path, so that one stays. It runs before the parameter scan, which would otherwise end a
         // password holding ';token=' or '&key=' at its '@' and leave its start visible. The user name stays, and an email address has
         // no '://'. The scheme is capped at 32 characters, so each letter of a long word is tried over at most 32 characters.
-        if (credentials) text = text.replaceAll(/([A-Za-z][\w+.\-]{0,31}:\/\/[^\s:\/@?#"'<>]*:)[^\s\/?#"'<>]+(?=@)/) { all, pre -> "${pre}${marker}".toString() }
+        // It writes a placeholder with no space or stop character, swapped for the marker after the parameter scan, so a
+        // secret parameter whose value holds such a URL (token=x://u:pw@h/rest) is still masked whole.
+        String held = '\u0001'
+        if (credentials) text = text.replaceAll(/([A-Za-z][\w+.\-]{0,31}:\/\/[^\s:\/@?#"'<>]*:)[^\s\/?#"'<>]+(?=@)/) { all, pre -> "${pre}${held}".toString() }
         if (credentials) {
             def pair = text =~ /([?&;#])([^=&;\s"'<>#?]+)=([^&;\s"'<>#?]*)/
             def stop = text =~ /[&\s"'<>#]/
@@ -10619,7 +10622,7 @@ private Object _ruleSecretsMasked(Object value, Map lock) {
                 else { end = pair.end(); out.append(text.substring(pos, end)) }
                 pos = end
             }
-            text = out.append(text.substring(pos)).toString()
+            text = out.append(text.substring(pos)).toString().replace(held, marker)
         }
         // In page text, where a PIN sits among other words.
         if (credentials && text =~ /\s/) lock.codes.each { code -> text = text.replaceAll('(?<![\\w.])' + java.util.regex.Pattern.quote(code) + '(?![\\w.])', marker) }

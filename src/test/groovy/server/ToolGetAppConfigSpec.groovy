@@ -1643,6 +1643,8 @@ class ToolGetAppConfigSpec extends ToolSpecBase {
         'http://h/t?access_token=T?psw=x&room=den'              | 'http://h/t?access_token=T?psw=***redacted (password)***&room=den'
         'http://u:VIS;token=SEC@cam.invalid/x'                  | 'http://u:***redacted (password)***@cam.invalid/x'
         'http://u:VIS&key=SEC@cam.invalid/x?psw=pw'             | 'http://u:***redacted (password)***@cam.invalid/x?psw=***redacted (password)***'
+        // A secret value holding a URL with a password is masked whole, not cut at that password's marker.
+        'http://o/?token=PRE://u:pw@in/TAILSECRET&room=den'    | 'http://o/?token=***redacted (password)***&room=den'
         'GET http://h/x?psw=ab?cd<br>then'                      | 'GET http://h/x?psw=***redacted (password)***<br>then'
         // Every nested query is judged, however deep.
         'http://h/?a=?b=?c=?apikey=SECRET'                      | 'http://h/?a=?b=?c=?apikey=***redacted (password)***'
