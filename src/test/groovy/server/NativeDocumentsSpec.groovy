@@ -2349,7 +2349,12 @@ class NativeDocumentsSpec extends ToolSpecBase {
         nativeState.inUseConds = '[4]'
         nativeState.lastActivity = 1
         List patches = []
-        script.metaClass._nrStatePatch = { Long id, Map put, List remove = [] -> patches << [put: put, remove: remove]; [:] }
+        script.metaClass._nrStatePatch = { Long id, Map put, List remove = [] ->
+            patches << [id: id, put: put, remove: remove]
+            nativeState.putAll(put)
+            remove.each { nativeState.remove(it) }
+            [:]
+        }
         lineTexts['thisActionLabel:1'] = { ->
             nativeState.actLabelIndent = 1
             nativeState.nestedLabel << 'b'
@@ -2364,7 +2369,10 @@ class NativeDocumentsSpec extends ToolSpecBase {
         def document = script.toolGetRuleDocument([ruleId: 42, sections: ['actions']])
         then:
         document.actions[1].label == "Log: 'New name'"
-        patches == [[put: [actLabelIndent: 0, nestedLabel: ['a'], broken: false, inUseConds: '[4]'], remove: ['nestedElse']]]
+        patches == [[id: 42L, put: [actLabelIndent: 0, nestedLabel: ['a'], broken: false, inUseConds: '[4]'], remove: ['nestedElse']]]
+        [nativeState.actLabelIndent, nativeState.nestedLabel, nativeState.broken, nativeState.inUseConds] == [0, ['a'], false, '[4]']
+        !nativeState.containsKey('nestedElse')
+        nativeState.lastActivity == 2
     }
 
     def 'a label state that cannot be put back fails the read, naming the keys'() {
