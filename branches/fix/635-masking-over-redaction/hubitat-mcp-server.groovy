@@ -17097,7 +17097,7 @@ def toolGetAppConfig(args) {
         def rawState = fetched.status instanceof Map ? fetched.status.appState : null
         Map rawRows = rawState instanceof Map ? rawState : (rawState instanceof List ? rawState.findAll { it instanceof Map }.collectEntries { [(it.name?.toString()): it.value] } : [:])
         if (includeStatus) rawRows.each { name, raw ->
-            def masked = _appStateMasked(name?.toString(), raw)
+            def masked = _appStateMasked(name?.toString(), raw, null, null, true)
             _appConfigMaskedLeaves(raw, maskTokens ? _redactAccessTokens([(name): masked]).get(name) : masked, hidden)
         }
         if (typeNames.any { _rmIsEditableRuleType(appTypeNamespace, it) }) {
@@ -34938,7 +34938,7 @@ Map _appStatusRead(Integer appId, Object fetched = null) {
     boolean maskTokens = _redactsAccessTokens()
     [appStateMissing: rawState == null, appSettingsMalformed: settingsMalformed, appState: appState.findAll { it instanceof Map }.collect { row ->
         String key = row.name?.toString()
-        def value = _appStateMasked(key, row.value)
+        def value = _appStateMasked(key, row.value, null, null, true)
         if (maskTokens) value = _redactAccessTokens([(key): value]).get(key)
         def masked = _ruleSecretsMasked(value, [names: [], codes: []])
         masked == row.value ? [name: row.name, value: masked] : [name: row.name, value: masked, redacted: true]
@@ -34951,12 +34951,13 @@ Map _appStatusRead(Integer appId, Object fetched = null) {
      installedApp: [label: status.installedApp?.label?.toString(), disabled: status.installedApp?.disabled,
                     typeName: status.installedApp?.appType?.name?.toString(), namespace: status.installedApp?.appType?.namespace?.toString()]]
 }
-private Object _appStateMasked(String name, Object value, String type = null, String parent = null) {
-    boolean secret = _appConfigMasksSetting(name, type, value) || (parent != null && _appConfigMasksSetting("${parent} ${name}".toString(), type, value))
+private Object _appStateMasked(String name, Object value, String type = null, String parent = null, boolean appState = false) {
+    String t = type ?: (appState ? 'text' : null)
+    boolean secret = _appConfigMasksSetting(name, t, value) || (parent != null && _appConfigMasksSetting("${parent} ${name}".toString(), t, value))
     if (secret) return _appConfigRedactedMarker()
     String row = value instanceof Map && value.name instanceof CharSequence && value.containsKey('value') ? value.name.toString() : null
-    if (value instanceof Map) return value.collectEntries { k, v -> [(k): k == 'value' && row != null ? _appStateMasked(row, v) : _appStateMasked(k?.toString(), v, null, name)] }
-    if (value instanceof List) return value.collect { item -> _appStateMasked(name, item, null, parent) }
+    if (value instanceof Map) return value.collectEntries { k, v -> [(k): k == 'value' && row != null ? _appStateMasked(row, v, null, null, appState) : _appStateMasked(k?.toString(), v, null, name, appState)] }
+    if (value instanceof List) return value.collect { item -> _appStateMasked(name, item, null, parent, appState) }
     value
 }
 private Map _appStatusLists(Object subscriptions, Object jobs) {
