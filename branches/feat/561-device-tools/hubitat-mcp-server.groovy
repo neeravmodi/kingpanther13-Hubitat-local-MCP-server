@@ -7667,22 +7667,6 @@ def toolForceGarbageCollection(args) {
     mcpLog("info", "server", "Forced GC: before=${beforeKB}KB, after=${afterKB}KB")
     return result
 }
-private Map _deviceHealthInventory() {
-    Set allowedIds = _mcpAuthorizedIds(getChildDevices() ?: [])
-    if (allowedIds != null && !allowedIds) {
-        return [devices: [], message: "No devices selected for MCP access and no MCP-managed virtual devices"]
-    }
-    Map byId = [:]
-    for (record in _readDevicesPage()) {
-        if (allowedIds == null || allowedIds.contains(record.id)) {
-            byId.put(record.id, [id: record.id, label: record.label, lastActivity: record.lastActivity])
-        }
-    }
-    allowedIds?.each { id ->
-        if (!byId.containsKey(id)) byId.put(id, [id: id, metadataUnavailable: true])
-    }
-    return [devices: byId.values() as List]
-}
 private Map _troubleshootingCenter(Number resolvedSinceHours = null) {
     try {
         def data = new groovy.json.JsonSlurper().parseText(hubInternalGet("/hub/reliability/checkins") ?: "")
@@ -7777,9 +7761,6 @@ private Long _tcTimeMs(v) {
     return v instanceof Number ? ((Number) v).longValue() : null
 }
 def toolDeviceHealthCheck(args) {
-    def staleHours = args.staleHours ?: 24
-    def includeHealthy = args.includeHealthy ?: false
-    def cursor = args.cursor
     def pingHosts = (args.pingHosts ?: []) as List
     def pingCount
     if (args.pingCount == null) {
@@ -7798,6 +7779,9 @@ def toolDeviceHealthCheck(args) {
     if (args.includeTroubleshooting != null && !(args.includeTroubleshooting instanceof Boolean)) {
         throw new IllegalArgumentException("includeTroubleshooting must be a boolean (got ${args.includeTroubleshooting})")
     }
+    if (args.pingGateway != null && !(args.pingGateway instanceof Boolean)) {
+        throw new IllegalArgumentException("pingGateway must be a boolean (got ${args.pingGateway})")
+    }
     def resolvedHours = args.resolvedSinceHours
     if (resolvedHours != null) {
         if (args.includeTroubleshooting != true) throw new IllegalArgumentException("resolvedSinceHours needs includeTroubleshooting=true")
@@ -7812,37 +7796,31 @@ def toolDeviceHealthCheck(args) {
             throw new IllegalArgumentException('troubleshootingCursor must be "" for the first page or a prior troubleshootingCenter.nextCursor')
         }
     }
+    String tracerouteHost = null
+    if (args?.tracerouteHost != null) {
+        tracerouteHost = args.tracerouteHost.toString().trim()
+        if (!(tracerouteHost ==~ /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/)) {
+            throw new IllegalArgumentException("traceroute must be a dotted-quad IPv4 literal (hostnames not supported, pass an IP), got '${tracerouteHost}'")
+        }
+    }
+    if (!pingHosts && args.pingGateway != true && tracerouteHost == null && args.speedtest != true &&
+            args.identifyHub != true && args.includeTroubleshooting != true) {
+        throw new IllegalArgumentException("No check was requested. For devices with no recent activity use hub_list_devices(staleHours=24); " +
+            "for the hub's own device findings pass includeTroubleshooting: true; for network checks pass pingHosts, pingGateway, tracerouteHost or speedtest.")
+    }
     Map troubleshooting = args.includeTroubleshooting ?
         _pageTroubleshooting(_troubleshootingCenter((Number) resolvedHours), (String) tcCursor) : null
     def pingResults = pingHosts ? runPingChecks(pingHosts, pingCount) : null
     Map tracerouteResult = null
-    if (args?.tracerouteHost != null) {
-        def host = args.tracerouteHost.toString().trim()
-        if (!(host ==~ /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/)) {
-            throw new IllegalArgumentException("traceroute must be a dotted-quad IPv4 literal (hostnames not supported, pass an IP), got '${host}'")
-        }
-        def endpoint = "/hub/networkTest/traceroute/${host}"
-        tracerouteResult = [host: host, endpoint: endpoint]
-        try {
-            def txt = hubInternalGet(endpoint, [:], 30)
-            tracerouteResult.output = txt?.take(8000)
-        } catch (Exception e) {
-            tracerouteResult.error = "traceroute failed: ${e.message}"
-            mcpLog("warn", "monitoring", "hub_get_device_health traceroute to ${host} failed: ${e.message}")
-        }
+    if (tracerouteHost != null) {
+        String endpoint = "/hub/networkTest/traceroute/${tracerouteHost}".toString()
+        tracerouteResult = [host: tracerouteHost] +
+            _healthTextProbe(endpoint, "traceroute", "traceroute") { hubInternalGet(endpoint, [:], 30) }
     }
-    Map speedtestResult = null
-    if (args?.speedtest == true) {
-        def endpoint = "/hub/networkTest/speedtest"
-        speedtestResult = [endpoint: endpoint]
-        try {
-            def txt = hubInternalGet(endpoint, [:], 90)
-            speedtestResult.output = txt?.take(8000)
-        } catch (Exception e) {
-            speedtestResult.error = "speedtest failed: ${e.message}"
-            mcpLog("warn", "monitoring", "hub_get_device_health speedtest failed: ${e.message}")
-        }
-    }
+    Map pingGatewayResult = args?.pingGateway == true ?
+        _healthTextProbe("/hub/networkTest/ping/gateway", "gateway ping", "gateway ping log") { hubInternalGet("/hub/networkTest/ping/gateway", [:], 30) } : null
+    Map speedtestResult = args?.speedtest == true ?
+        _healthTextProbe("/hub/networkTest/speedtest", "speedtest", "speedtest log") { hubInternalGet("/hub/networkTest/speedtest", [:], 90) } : null
     Map identifyHubFields = null
     if (args?.identifyHub == true) {
         try {
@@ -7854,132 +7832,39 @@ def toolDeviceHealthCheck(args) {
             mcpLog("warn", "monitoring", "hub_get_device_health identifyHub blinkLED request failed [${e.class.simpleName}]: ${msg}")
         }
     }
-    def inventory
-    try {
-        inventory = _deviceHealthInventory()
-    } catch (Exception e) {
-        mcpLog("error", "monitoring", "hub_get_device_health native inventory failed (${e.class.simpleName})")
-        inventory = [success: false, error: "Native device inventory could not be read (${e.class.simpleName})."]
+    def result = [checkedAt: formatTimestamp(now())]
+    if (pingResults != null) result.pingResults = pingResults
+    if (pingGatewayResult != null) result.pingGateway = pingGatewayResult
+    if (tracerouteResult != null) result.traceroute = tracerouteResult
+    if (speedtestResult != null) result.speedtest = speedtestResult
+    if (identifyHubFields != null) result.putAll(identifyHubFields)
+    if (troubleshooting != null) result.troubleshootingCenter = troubleshooting
+    Map failed = [pingHosts: pingResults != null && pingResults.every { it.error != null },
+                  pingGateway: pingGatewayResult?.error != null,
+                  tracerouteHost: tracerouteResult?.error != null,
+                  speedtest: speedtestResult?.error != null,
+                  identifyHub: identifyHubFields?.identifyHubTriggered == false,
+                  includeTroubleshooting: troubleshooting?.error != null]
+    int requested = [pingResults, pingGatewayResult, tracerouteResult, speedtestResult, identifyHubFields, troubleshooting].count { it != null }
+    List failedChecks = failed.findAll { it.value }.collect { it.key }
+    if (failedChecks.size() == requested) {
+        return [success: false, error: "Every requested check failed: ${failedChecks.join(', ')}.".toString(),
+                note: "Each section below carries the hub's error. Check that the hub is reachable, then retry the checks that failed."] + result
     }
-    if (inventory?.success == false || !(inventory?.devices instanceof List)) {
-        def failedResult = [success: false,
-            error: inventory?.error ?: "Native device inventory returned an unexpected response.",
-            note: inventory?.note ?: "Retry the native inventory read; device health could not be assessed."]
-        if (pingResults != null) failedResult.pingResults = pingResults
-        if (tracerouteResult != null) failedResult.traceroute = tracerouteResult
-        if (speedtestResult != null) failedResult.speedtest = speedtestResult
-        if (identifyHubFields != null) failedResult.putAll(identifyHubFields)
-        if (troubleshooting != null) failedResult.troubleshootingCenter = troubleshooting
-        return failedResult
-    }
-    def devices = inventory.devices
-    if (!devices) {
-        def emptyResult = [
-            message: inventory.message ?: "No devices available for MCP access",
-            summary: [totalDevices: 0, healthyCount: 0, staleCount: 0, unknownCount: 0]
-        ]
-        if (pingResults != null) emptyResult.pingResults = pingResults
-        if (tracerouteResult != null) emptyResult.traceroute = tracerouteResult
-        if (speedtestResult != null) emptyResult.speedtest = speedtestResult
-        if (identifyHubFields != null) emptyResult.putAll(identifyHubFields)
-        if (troubleshooting != null) emptyResult.troubleshootingCenter = troubleshooting
-        return emptyResult
-    }
-    def staleThreshold = now() - (staleHours * 3600000L)
-    def healthy = []
-    def stale = []
-    def unknown = []
-    devices.each { device ->
-        try {
-            def deviceLabel = device.label ?: device.name ?: "Device ${device.id}"
-            def entry = [
-                id: device.id.toString(),
-                name: deviceLabel
-            ]
-            if (device.metadataUnavailable == true) {
-                entry.lastActivity = "unavailable"
-                entry.hoursAgo = null
-                entry.metadataUnavailable = true
-                unknown << entry
-                return
-            }
-            def lastActivity = device.lastActivity != null ? _parseSinceArg(device.lastActivity) : null
-            if (device.lastActivity != null && lastActivity == null) {
-                mcpLog("error", "monitoring", "hub_get_device_health could not parse native lastActivity for device ${device.id}")
-                entry.lastActivity = "unavailable"
-                entry.hoursAgo = null
-                entry.metadataUnavailable = true
-                unknown << entry
-                return
-            }
-            if (lastActivity) {
-                try {
-                    entry.lastActivity = lastActivity.format("yyyy-MM-dd'T'HH:mm:ss.SSSZ")
-                    def activityTime = lastActivity.getTime()
-                    entry.hoursAgo = (Math.round((now() - activityTime) / 3600000.0 * 10) / 10.0) as double
-                    if (activityTime < staleThreshold) {
-                        stale << entry
-                    } else {
-                        healthy << entry
-                    }
-                } catch (Exception e) {
-                    entry.lastActivity = "error: ${e.message}"
-                    unknown << entry
-                }
-            } else {
-                entry.lastActivity = "never"
-                entry.hoursAgo = null
-                unknown << entry
-            }
-        } catch (Exception e) {
-            mcpLog("warn", "monitoring", "hub_get_device_health failed to inspect device ${device?.id}: ${e.class.simpleName}: ${e.message}")
-            unknown << [id: device.id?.toString() ?: "unknown", name: "Error: ${e.message}", lastActivity: "error", errorClass: e.class.simpleName]
-        }
-    }
-    stale.sort { a, b -> (b.hoursAgo ?: 0) <=> (a.hoursAgo ?: 0) }
-    def paged = _paginateList(stale, cursor, 100, "hub_get_device_health")
-    def result = [
-        summary: [
-            totalDevices: devices.size(),
-            healthyCount: healthy.size(),
-            staleCount: stale.size(),
-            unknownCount: unknown.size(),
-            staleThresholdHours: staleHours,
-            checkedAt: formatTimestamp(now())
-        ],
-        staleDevices: paged.page,
-        unknownDevices: unknown
-    ]
-    if (cursor != null) {
-        result.total = stale.size()
-        result.summary.staleDevicesInPage = paged.page.size()
-        if (paged.nextCursor != null) result.nextCursor = paged.nextCursor
-    }
-    if (includeHealthy) {
-        result.healthyDevices = healthy
-    }
-    if (stale.size() > 0 || unknown.size() > 0) {
-        result.recommendation = "Found ${stale.size()} stale and ${unknown.size()} unknown devices. " +
-            "Stale devices may have dead batteries, be out of range, or be orphaned/ghost devices. " +
-            "Use 'hub_get_device' on individual devices for more details."
-    }
-    if (pingResults != null) {
-        result.pingResults = pingResults
-    }
-    if (tracerouteResult != null) {
-        result.traceroute = tracerouteResult
-    }
-    if (speedtestResult != null) {
-        result.speedtest = speedtestResult
-    }
-    if (identifyHubFields != null) {
-        result.putAll(identifyHubFields)
-    }
-    if (troubleshooting != null) {
-        result.troubleshootingCenter = troubleshooting
-    }
-    mcpLog("info", "monitoring", "Device health check: ${healthy.size()} healthy, ${stale.size()} stale, ${unknown.size()} unknown (threshold: ${staleHours}h)")
     return result
+}
+private Map _healthTextProbe(String endpoint, String label, String emptyName, Closure fetch) {
+    Map out = [endpoint: endpoint]
+    try {
+        def txt = fetch()
+        if (txt?.toString()?.trim()) out.output = txt.toString().take(8000)
+        else out.error = "the hub returned an empty ${emptyName}".toString()
+    } catch (Exception e) {
+        String msg = e.message ?: e.toString()
+        out.error = "${label} failed: ${msg}".toString()
+        mcpLog("warn", "monitoring", "hub_get_device_health ${label} ${endpoint} failed: ${msg}")
+    }
+    return out
 }
 def runPingChecks(List rawHosts, Integer count) {
     def results = []
@@ -8921,21 +8806,19 @@ def _getAllToolDefinitions_partDiagnostics() {
         ],
         [
             name: "hub_get_device_health",
-            description: "Hub network diagnostics + device-staleness checks, plus the hub's Troubleshooting Center findings on request. Checks selected devices and MCP-managed children, or all hub devices when allowlist bypass is enabled, for no activity in staleHours.",
+            description: "Hub network diagnostics (ping LAN hosts or the default gateway, traceroute, WAN speedtest, identify-LED blink) and, with includeTroubleshooting, the hub's own Troubleshooting Center findings (silent devices, low battery, weak signal, rules with no trigger evidence). Run any combination; a call with no option is refused. For devices with no activity in N hours use hub_list_devices(staleHours=N).",
             inputSchema: [
                 type: "object",
                 properties: [
-                    staleHours: [type: "integer", description: "Flag devices with no activity in this many hours. Default: 24.", default: 24],
-                    includeHealthy: [type: "boolean", description: "Include healthy devices in the response (can be large). Default: false.", default: false],
                     pingHosts: [type: "array", items: [type: "string"], description: "Optional IPv4 addresses to ICMP-ping (max 5 per call)."],
                     pingCount: [type: "integer", description: "Packets to send per host (1-5). Default: 3.", default: 3],
+                    pingGateway: [type: "boolean", description: "If true, ping the hub's default gateway (router), as the hub's Network Test page does; plain-text ping log returned under pingGateway.output. Default: false.", default: false],
                     tracerouteHost: [type: "string", description: "Optional single IPv4 dotted-quad host (e.g. '8.8.8.8') to traceroute; plain-text route table returned under traceroute.output."],
                     speedtest: [type: "boolean", description: "If true, run the hub's WAN download speedtest; plain-text wget log with the measured speed returned under speedtest.output. Default: false."],
                     identifyHub: [type: "boolean", description: "Blink hub LED to identify hub. Default: false.", default: false],
                     includeTroubleshooting: [type: "boolean", description: "Also read the hub's Troubleshooting Center findings (firmware 2.5.3+) under troubleshootingCenter. Default: false.[[FLAT_TRIM]] See hub_get_tool_guide(section='performance_devices').[[/FLAT_TRIM]]", default: false],
                     resolvedSinceHours: [type: "number", description: "With includeTroubleshooting, list findings resolved in the last N hours (max 168) under recentlyResolved."],
-                    troubleshootingCursor: [type: "string", description: "Page the findings 50 at a time: '' first, then troubleshootingCenter.nextCursor."],
-                    cursor: [type: "string", description: "Opt-in pagination cursor for the staleDevices array.[[FLAT_TRIM]] Omit to get all stale devices in one response (subject to the universal response-size guard). Pass nextCursor from a prior call to fetch the next page (page size 100). unknownDevices and healthyDevices are always returned in full alongside the page.[[/FLAT_TRIM]]"]
+                    troubleshootingCursor: [type: "string", description: "Page the findings 50 at a time: '' first, then troubleshootingCenter.nextCursor."]
                 ]
             ]
         ],
@@ -9116,7 +8999,7 @@ def _toolDisplayMeta_partDiagnostics() {
         hub_get_metrics: [title: "Get Hub Metrics", summary: "Hub metrics with CSV trend history."],
         hub_get_memory_history: [title: "Get Memory History", summary: "Free-memory and CPU-load history with summary stats."],
         hub_call_gc: [title: "Force Garbage Collection", summary: "Force JVM garbage collection and report freed memory."],
-        hub_get_device_health: [title: "Get Device Health", summary: "Find stale devices, read Troubleshooting Center findings, ping LAN hosts, run traceroute/speedtest, or blink the hub LED."],
+        hub_get_device_health: [title: "Get Device Health", summary: "Read Troubleshooting Center findings, ping LAN hosts or the gateway, run traceroute/speedtest, or blink the hub LED."],
         hub_get_radio_details: [title: "Get Radio Details", summary: "Radio details, topology, node state, status, channel scan, SmartStart, firmware, Zigbee activity, Z-Wave backup jobs."],
         hub_set_zwave: [title: "Set Z-Wave Radio", summary: "Enable/disable the Z-Wave radio, set region and long-range channel, or switch to or from Z-Wave JS."],
         hub_set_zigbee: [title: "Set Zigbee Radio", summary: "Enable/disable the radio, set channel/power, radio settings (rebuild-on-reboot, ping-inactive), or per-device keep-alive ping."],
@@ -13834,7 +13717,15 @@ def toolDeleteDevice(args) {
     ]
 }
 def toolCallDeviceSwap(args) {
-    requireDestructiveConfirm(args?.confirm as Boolean)
+    boolean reviewOnly = args?.review == true
+    if (!reviewOnly) {
+        try {
+            requireDestructiveConfirm(args?.confirm as Boolean)
+        } catch (IllegalArgumentException e) {
+            if (args?.confirm as Boolean) throw e
+            throw new IllegalArgumentException("${e.message} Or pass review: true to preview the swap without changing anything.".toString())
+        }
+    }
     def fromId = args?.fromDeviceId?.toString()?.trim()
     def toId = args?.toDeviceId?.toString()?.trim()
     if (!fromId) throw new IllegalArgumentException("fromDeviceId is required")
@@ -13857,6 +13748,31 @@ def toolCallDeviceSwap(args) {
         return [success: false, error: "The hub's answer was not a usable swap review for devices ${fromId} and ${toId}.".toString(),
                 note: "Nothing was swapped. Check both devices with hub_get_device and the Hub Security credentials, then retry."]
     }
+    def lacking = [['original.apps', review.original.apps], ['original.features', review.original.features],
+                   ['replacement.apps', review.replacement.apps], ['replacement.features', review.replacement.features]]
+        .findAll { !(it[1] instanceof List) }.collect { it[0] }
+    if (lacking) {
+        mcpLog("warn", "device-swap", "review of ${fromId} -> ${toId} lacked ${lacking.join(', ')}")
+        return [success: false, error: "The hub's swap review for devices ${fromId} and ${toId} lacked ${lacking.join(', ')}.".toString(),
+                note: "Nothing was swapped. Check which apps use each device by hand with hub_get_device(mode='details', sections=['relationships']) on both ids, then retry."]
+    }
+    def side = { String id, Map apps, Map identity, List missing ->
+        def out = [id: id, name: identity.name, apps: apps.apps.collect { [id: it?.id, name: it?.name] }]
+        if (missing) out.missingFeatures = missing
+        out
+    }
+    def fromMissing = review.original.features - review.replacement.features
+    def toMissing = review.replacement.features - review.original.features
+    String missingNote = (fromMissing || toMissing) ?
+        " Check the apps under ${[fromMissing ? 'fromDevice' : null, toMissing ? 'toDevice' : null].findAll().join(' and ')}: the hardware they move to lacks the listed missingFeatures (whether an app uses them is not checked).".toString() : ""
+    if (reviewOnly) {
+        mcpLog("info", "device-swap", "Reviewed swap ${fromId} -> ${toId}")
+        return [success: true, review: true,
+                fromDevice: side(fromId, review.original, review.original, fromMissing),
+                toDevice: side(toId, review.replacement, review.replacement, toMissing),
+                note: ("Nothing was swapped. A swap would run the fromDevice apps on '${review.replacement.name}' and the toDevice apps on '${review.original.name}'." +
+                    missingNote + " To apply, call again with confirm: true instead of review.").toString()]
+    }
     boolean confirmed = false
     String failure = "the hub's answer was not a swap result"
     try {
@@ -13876,18 +13792,11 @@ def toolCallDeviceSwap(args) {
                 note: "The swap may have run. Compare devices ${fromId} and ${toId} with hub_get_device: if they traded labels and network ids, it did. Do NOT retry before checking, because a second swap reverses the first.".toString()]
     }
     mcpLog("info", "device-swap", "Swapped ${fromId} -> ${toId}")
-    def side = { String id, Map apps, Map identity ->
-        [id: id, name: identity.name, apps: (apps.apps instanceof List) ? apps.apps.collect { [id: it?.id, name: it?.name] } : null]
-    }
-    def result = [success: true, swapped: [from: fromId, to: toId],
-                  fromDevice: side(fromId, review.original, review.replacement),
-                  toDevice: side(toId, review.replacement, review.original)]
-    def missing = (review.original.features ?: []) - (review.replacement.features ?: [])
-    if (missing) result.missingFeatures = missing
-    result.note = ("The apps listed under fromDevice now run on '${review.replacement.name}'; those under toDevice now run on '${review.original.name}': re-point any automations there before removing that hardware." +
-        (missing ? " The replacement lacks missingFeatures: check the fromDevice apps that use them." : "") +
-        " Running the swap again reverses it.").toString()
-    return result
+    return [success: true, swapped: [from: fromId, to: toId],
+            fromDevice: side(fromId, review.original, review.replacement, fromMissing),
+            toDevice: side(toId, review.replacement, review.original, toMissing),
+            note: ("The apps listed under fromDevice now run on '${review.replacement.name}'; those under toDevice now run on '${review.original.name}': re-point any automations there before removing that hardware." +
+                missingNote + " Running the swap again reverses it.").toString()]
 }
 private Map _deviceSwapParse(raw, String fromId, String toId) {
     def parsed = null
@@ -14136,15 +14045,16 @@ PRE-FLIGHT: 1) Backup <24h 2) hub_get_device to verify 3) Warn user 4) Z-Wave/Zi
             name: "hub_call_device_swap",
             description: """⚠️ DESTRUCTIVE: Swap a device — apps and rules using fromDeviceId run on toDeviceId's hardware afterwards. Running it again swaps them back.[[FLAT_TRIM]] The hub exchanges the two devices' identities (name, label, network id, driver, room, current state; event history stays): app references stay on both ids, so fromDeviceId's apps run on the replacement and toDeviceId's apps on the old device.[[/FLAT_TRIM]]
 
-Pre-flight (mandatory): 1) hub backup <24h (hub_create_backup); 2) hub_get_device(mode='details', sections=['relationships']) on both ids — fromDeviceId's apps move to the new hardware, toDeviceId's to the old; 3) confirm with the user.""",
+Pre-flight (mandatory): 1) hub backup <24h (hub_create_backup); 2) review=true on the same ids — fromDeviceId's apps move to the new hardware, toDeviceId's to the old; 3) confirm with the user.""",
             inputSchema: [
                 type: "object",
                 properties: [
                     fromDeviceId: [type: "string", description: "Device the apps use today (from hub_list_devices).[[FLAT_TRIM]] Its id keeps every app reference and takes on the replacement's identity.[[/FLAT_TRIM]]"],
                     toDeviceId: [type: "string", description: "Replacement device ID. Must share a function with fromDeviceId — on mismatch the error lists the compatible candidates."],
-                    confirm: [type: "boolean", description: "REQUIRED: Must be true. Confirms a hub backup exists (<24h) and the user approved the swap."]
+                    review: [type: "boolean", description: "Read-only: list each device's apps and the functions the hardware they would move to lacks, without swapping (no confirm)."],
+                    confirm: [type: "boolean", description: "REQUIRED to apply (omit for review): confirms a hub backup exists (<24h) and the user approved the swap."]
                 ],
-                required: ["fromDeviceId", "toDeviceId", "confirm"]
+                required: ["fromDeviceId", "toDeviceId"]
             ]
         ],
         [
@@ -28004,7 +27914,7 @@ String _clientToolDenial(String toolName, args = null) {
         return "${ext} cannot target the MCP Rule Server app itself from ${who}."
     }
     if (_alwaysGrantedToolNames().contains(toolName)) return null
-    boolean isRead = getReadOnlyToolNames().contains(toolName) || _isDeviceReplaceOptionsOnlyCall(toolName, a) || _isRuleReadCall(toolName, a)
+    boolean isRead = getReadOnlyToolNames().contains(toolName) || _isDeviceReplaceOptionsOnlyCall(toolName, a) || _isDeviceSwapReviewCall(toolName, a) || _isRuleReadCall(toolName, a)
     if (isRead && !_clientAllows(id, "clientRead")) return "Read tools are disabled for ${who}, so ${ext} cannot run."
     if (!isRead && !_clientAllows(id, "clientWrite")) return "Write tools are disabled for ${who}, so ${ext} cannot run."
     return null
@@ -29858,7 +29768,7 @@ private boolean _isActualWriteCall(outerToolName, leafToolName, args) {
     if (leaf == "hub_get_metrics") return safeArgs.recordSnapshot == true
     if (leaf == "hub_update_firmware" && safeArgs.statusOnly == true) return false
     if (getReadOnlyToolNames().contains(leaf)) return false
-    if (_isDeviceReplaceOptionsOnlyCall(leaf, safeArgs) || _isRuleReadCall(leaf, safeArgs)) return false
+    if (_isDeviceReplaceOptionsOnlyCall(leaf, safeArgs) || _isDeviceSwapReviewCall(leaf, safeArgs) || _isRuleReadCall(leaf, safeArgs)) return false
     if (leaf == 'hub_set_native_app' && _isNativeAppSchemaOnlyCall(safeArgs)) return false
     if (leaf == "hub_update_package" && safeArgs.dryRun == true) return false
     return true
@@ -31457,7 +31367,7 @@ def _responseTooLargeSuggestion(String toolName) {
         case "hub_list_files":
             return "Pagination here is OPT-IN: with no cursor the tool returns the WHOLE listing, so a large File Manager has no natural page break. Re-issue with cursor='' to page through it, or narrow with filter='<substring of the name>'."
         case "hub_get_device_health":
-            return "Set includeHealthy=false (the default), narrow staleHours, pass cursor to page through staleDevices, or pass troubleshootingCursor='' to page through the Troubleshooting Center findings."
+            return "Pass troubleshootingCursor='' to page through the Troubleshooting Center findings, or run fewer probes per call."
         case "hub_get_memory_history":
             return "Pass a smaller limit (e.g. 100). limit=0 returns the entire hub ring buffer which can be thousands of entries."
         case "hub_get_logs":
@@ -31732,7 +31642,7 @@ def getGatewayConfig() {
                     hub_get_metrics: "Get hub metrics (memory, temp, DB) with CSV trend history + the hub's own health alerts (radio offline, backup failures, low memory, DB bloat, safeMode). Read-only by default; recordSnapshot=true also persists a snapshot. Args: recordSnapshot, trendPoints",
                     hub_get_memory_history: "Get free OS memory and CPU load history. Returns most recent entries with summary stats. Args: limit (default 100, 0 for all). Requires Read master",
                     hub_call_gc: "Force JVM garbage collection to reclaim memory. Returns before/after free memory. Requires the Write master",
-                    hub_get_device_health: "Check device staleness; read the hub Troubleshooting Center findings; run network diagnostics: ICMP-ping arbitrary IPs (router, NAS, server), traceroute to one IPv4, WAN download speedtest; and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts (max 5 IPv4), pingCount (1-5), tracerouteHost (IPv4), speedtest (bool), identifyHub, includeTroubleshooting, resolvedSinceHours, troubleshootingCursor",
+                    hub_get_device_health: "Read the hub Troubleshooting Center findings (silent devices, low battery, weak signal); run network diagnostics: ICMP-ping arbitrary IPs (router, NAS, server), ping the default gateway, traceroute to one IPv4, WAN download speedtest; and/or blink the hub identify-LED. Stale devices: hub_list_devices(staleHours). Args: pingHosts (max 5 IPv4), pingCount (1-5), pingGateway (bool), tracerouteHost (IPv4), speedtest (bool), identifyHub, includeTroubleshooting, resolvedSinceHours, troubleshootingCursor",
                     hub_get_radio_details: "Z-Wave/Zigbee/Matter radio info + the read-only radio surface (topology, per-node state, status pollers, channel scan, SmartStart, firmware lists, Zigbee last-message times, Z-Wave backup jobs, Matter Wi-Fi). Args: radio (zwave|zigbee|matter, omit for Z-Wave+Zigbee), nodeId?, includeTopology/includeStatus/includeLogs/includeChannelScan/includeSmartStart/includeFirmware/includeDevices?, backupJobId?. Requires Read master",
                     hub_list_captured_states: "List saved device state snapshots",
                     hub_delete_captured_state: "Delete a captured state by stateId, or ALL captured states when stateId is omitted. Args: stateId (optional)"
@@ -31741,7 +31651,7 @@ def getGatewayConfig() {
                     hub_get_metrics: "temperature database size trending monitoring over time health alerts safe mode radio offline backup failed low memory",
                     hub_get_memory_history: "ram free used leak trending over time java heap nio",
                     hub_call_gc: "gc garbage collection free reclaim ram cleanup java heap memory",
-                    hub_get_device_health: "stale offline dead unresponsive battery not reporting ping icmp reachable network ip lan host router gateway traceroute route hops speedtest bandwidth wan download internet speed identify led blink locate physical hub troubleshooting center reliability check-in findings low battery radio unhealthy",
+                    hub_get_device_health: "silent offline dead unresponsive battery not reporting ping icmp reachable network ip lan host router default gateway traceroute route hops speedtest bandwidth wan download internet speed identify led blink locate physical hub troubleshooting center reliability check-in findings low battery radio unhealthy",
                     hub_get_radio_details: "zwave zigbee matter thread fabric mesh network frequency firmware 908mhz 700 800 series channel pan coordinator 2400mhz radio commissioned node topology smartstart status zwave js interview last message wifi backup job",
                     hub_list_captured_states: "saved snapshot bookmark remember device values",
                     hub_delete_captured_state: "remove delete clear saved snapshot bookmark all"
@@ -31784,13 +31694,13 @@ def getGatewayConfig() {
                 ]
             ],
             hub_read_diagnostics: [
-                description: "Read-only hub health, logs, and diagnostics: the Logs page (log history, runtime stats, cloud calls, location and hub events, jobs, hub actions), the MCP log, hub metrics, free-memory/CPU history, device health/staleness, Z-Wave/Zigbee radio details, and saved state snapshots. All operations are read-only; the matching writes (gc, Z-Wave repair, clear the MCP log, delete a scheduled job, set log level, delete snapshots) live in hub_manage_logs / hub_manage_diagnostics.",
+                description: "Read-only hub health, logs, and diagnostics: the Logs page (log history, runtime stats, cloud calls, location and hub events, jobs, hub actions), the MCP log, hub metrics, free-memory/CPU history, device health (Troubleshooting Center findings, network probes), Z-Wave/Zigbee radio details, and saved state snapshots. All operations are read-only; the matching writes (gc, Z-Wave repair, clear the MCP log, delete a scheduled job, set log level, delete snapshots) live in hub_manage_logs / hub_manage_diagnostics.",
                 tools: ["hub_get_logs", "hub_get_metrics", "hub_get_memory_history", "hub_get_device_health", "hub_get_radio_details", "hub_list_captured_states"],
                 summaries: [
                     hub_get_logs: "Read Logs page tabs or the MCP log. Args: mode (one tab or a list: past default, devices, apps, cloudCalls, locationEvents, hubEvents, scheduledJobs, runningJobs, hubActions, mcp, status), level, deviceId|appId, pattern/patterns, since/until, sortBy (devices/apps only), limit, cursor, pageSize (50 per tab when several are listed); each mode takes its own subset",
                     hub_get_metrics: "Get hub metrics (memory, temp, DB) with CSV trend history + the hub's own health alerts (radio offline, backup failures, low memory, DB bloat, safeMode). Read-only by default; pass recordSnapshot=true to also append a snapshot to the File Manager. Args: recordSnapshot?, trendPoints?",
                     hub_get_memory_history: "Get free OS memory and CPU load history with summary stats. Args: limit",
-                    hub_get_device_health: "Check device staleness; read the hub Troubleshooting Center findings; run network diagnostics (ICMP-ping arbitrary IPs, traceroute to one IPv4, WAN download speedtest); and/or blink the hub identify-LED. Args: staleHours, includeHealthy, pingHosts, pingCount, tracerouteHost, speedtest, identifyHub, includeTroubleshooting, resolvedSinceHours, troubleshootingCursor",
+                    hub_get_device_health: "Read the hub Troubleshooting Center findings (silent devices, low battery, weak signal); run network diagnostics (ICMP-ping arbitrary IPs or the default gateway, traceroute to one IPv4, WAN download speedtest); and/or blink the hub identify-LED. Stale devices: hub_list_devices(staleHours). Args: pingHosts, pingCount, pingGateway, tracerouteHost, speedtest, identifyHub, includeTroubleshooting, resolvedSinceHours, troubleshootingCursor",
                     hub_get_radio_details: "Z-Wave and/or Zigbee radio info (firmware, channel, PAN/home ID, device count), or Matter fabric/device details. Args: radio (zwave|zigbee|matter, omit for Z-Wave+Zigbee)",
                     hub_list_captured_states: "List saved device state snapshots"
                 ],
@@ -31798,7 +31708,7 @@ def getGatewayConfig() {
                     hub_get_logs: "errors warnings messages trace syslog output recent latest device app scope regex pattern filter time window since until performance stats slow cpu busy hog state size cloud calls location events mode hsm hub events reboot low memory scheduled jobs cron timer recurring running next hub actions",
                     hub_get_metrics: "temperature database size trending monitoring memory over time snapshot history health alerts safe mode radio offline backup failed weak mesh",
                     hub_get_memory_history: "ram free used leak trending over time java heap nio",
-                    hub_get_device_health: "stale offline dead unresponsive battery not reporting ping icmp reachable network ip lan host router traceroute route hops speedtest bandwidth wan download internet speed identify led blink locate troubleshooting center reliability check-in findings low battery radio unhealthy",
+                    hub_get_device_health: "silent offline dead unresponsive battery not reporting ping icmp reachable network ip lan host router default gateway traceroute route hops speedtest bandwidth wan download internet speed identify led blink locate troubleshooting center reliability check-in findings low battery radio unhealthy",
                     hub_get_radio_details: "zwave zigbee matter thread fabric mesh network frequency firmware channel pan coordinator radio commissioned node",
                     hub_list_captured_states: "saved snapshot bookmark remember device values"
                 ]
@@ -31920,7 +31830,7 @@ def getGatewayConfig() {
                 tools: ["hub_call_device_command", "hub_call_device_swap", "hub_call_device_replace", "hub_update_device", "hub_create_device", "hub_list_devices", "hub_get_device", "hub_list_device_events", "hub_get_hub_mesh", "hub_update_hub_mesh"],
                 summaries: [
                     hub_call_device_command: "Send one device command, or batch up to 20 mixed commands in one call (commands cannot be combined with waitFor). Args: deviceId, command, parameters?, waitFor? | commands: [{deviceId, command, parameters?}]",
-                    hub_call_device_swap: "Swap a device: apps/rules using fromDeviceId run on toDeviceId's hardware afterwards (the hub exchanges the two identities). Args: fromDeviceId, toDeviceId, confirm",
+                    hub_call_device_swap: "Swap a device: apps/rules using fromDeviceId run on toDeviceId's hardware afterwards (the hub exchanges the two identities); review=true previews it. Args: fromDeviceId, toDeviceId, review?, confirm",
                     hub_call_device_replace: "Replace a dead device's hardware while KEEPING its id + all app/rule references (re-points to newDeviceId; listOptions=true reads compatible candidates). Args: oldDeviceId, newDeviceId?, listOptions?, confirm",
                     hub_update_device: "Change a device's Device Info fields, driver preferences, assistants or enabled state after hub_get_device(mode='configuration'). Args: deviceId, fields?, preferences?, confirm (for requiresConfirmation fields)",
                     hub_create_device: "Create a device from a driver-type id (hub_list_drivers include='all'); for LAN/integration/software drivers, NOT radio hardware (pair those). Args: deviceTypeId, label?, confirm",
@@ -31932,7 +31842,7 @@ def getGatewayConfig() {
                 ],
                 searchHints: [
                     hub_call_device_command: "send command control turn on off set level dim lock unlock device run batch multiple several devices mixed commands ad hoc one call",
-                    hub_call_device_swap: "swap replace device exchange identities move automations new hardware retire failing hardware",
+                    hub_call_device_swap: "swap replace device exchange identities move automations new hardware retire failing hardware review preview",
                     hub_call_device_replace: "replace device hardware failed dead broken re-point preserve keep id references rules dashboard compatible replacement candidates getReplacementOptions",
                     hub_update_device: "rename relabel move room device edit configuration preferences driver type zigbee history limits dashboard mesh retry homekit alexa google assistant tags",
                     hub_create_device: "create add device from driver type instantiate lan integration cloud software component install new deviceTypeId driverId",
@@ -32451,10 +32361,19 @@ def _rejectUnknownArgs(toolName, args) {
         !allowed.contains(it) && it != "bestPracticeKey" && !it.startsWith("__")
     }
     if (!unknown) return
-    throw new IllegalArgumentException("Unknown ${_externalToolName(toolName as String)} argument${unknown.size() == 1 ? '' : 's'}: ${unknown.sort().join(', ')}. Nothing was changed. ${allowed ? "Valid arguments: ${allowed.join(', ')}." : 'This tool takes no arguments.'}${toolName == 'hub_update_device' ? ' Note: device fields go in fields and driver preferences in preferences.' : ''}")
+    String hint = ''
+    if (toolName == 'hub_update_device') hint = ' Note: device fields go in fields and driver preferences in preferences.'
+    if (toolName == 'hub_get_device_health') {
+        if (unknown.intersect(['staleHours', 'includeHealthy'])) hint += " Note: for devices with no recent activity use hub_list_devices(staleHours=N); for the hub's own device findings pass includeTroubleshooting: true."
+        if (unknown.contains('cursor')) hint += " Note: to page the Troubleshooting Center findings pass troubleshootingCursor (with includeTroubleshooting: true)."
+    }
+    throw new IllegalArgumentException("Unknown ${_externalToolName(toolName as String)} argument${unknown.size() == 1 ? '' : 's'}: ${unknown.sort().join(', ')}. Nothing was changed. ${allowed ? "Valid arguments: ${allowed.join(', ')}." : 'This tool takes no arguments.'}${hint}")
 }
 def _isDeviceReplaceOptionsOnlyCall(toolName, args) {
     return toolName == 'hub_call_device_replace' && (args instanceof Map) && args.listOptions == true
+}
+def _isDeviceSwapReviewCall(toolName, args) {
+    return toolName == 'hub_call_device_swap' && (args instanceof Map) && args.review == true
 }
 def executeTool(toolName, args, boolean bpsChecked = false) {
     if (!loadLimiterRetryActive && !getGatewayConfig().containsKey(toolName)) {
@@ -32468,7 +32387,7 @@ def executeTool(toolName, args, boolean bpsChecked = false) {
         }
         def isGatewayName = getGatewayConfig().containsKey(toolName)
         if (!isGatewayName) {
-            boolean isReadShapedWrite = _isDeviceReplaceOptionsOnlyCall(toolName, args) || _isRuleReadCall(toolName, args)
+            boolean isReadShapedWrite = _isDeviceReplaceOptionsOnlyCall(toolName, args) || _isDeviceSwapReviewCall(toolName, args) || _isRuleReadCall(toolName, args)
             if (isReadShapedWrite) {
                 if (settings.enableRead == false) {
                     throw new IllegalArgumentException("Read tools are disabled. Enable 'Read Tools' in MCP Rule Server app settings to use ${toolName} for this read operation.")
@@ -32487,6 +32406,7 @@ def executeTool(toolName, args, boolean bpsChecked = false) {
                 && !getReadOnlyToolNames().contains(toolName)
                 && !(toolName in ['hub_get_tool_guide', 'hub_update_mcp_settings'])
                 && !_isDeviceReplaceOptionsOnlyCall(toolName, args ?: [:])
+                && !_isDeviceSwapReviewCall(toolName, args ?: [:])
                 && !_isRuleReadCall(toolName, args ?: [:])
                 && !(toolName == 'hub_set_native_app' && _isNativeAppSchemaOnlyCall(args))
                 && !(toolName == 'hub_update_package' && args instanceof Map && args.dryRun == true)
@@ -35986,9 +35906,9 @@ A malformed `waitFor` spec is rejected before the command fires, so the device i
 
 Runs the hub's own Swap Device: use it to move automations onto new hardware or swap out a failing device without editing each automation.
 
-The hub exchanges the two device records' identities -- name, label, network id, driver, room, notes and current state; event history stays with the id -- and leaves every app and rule reference on its id. Afterwards `fromDeviceId` (the id its apps use) is the replacement hardware, and `toDeviceId` holds the old device's identity, so any app that used `toDeviceId` now runs on the OLD hardware. Check `hub_get_device(mode='details', sections=['relationships'])` for BOTH ids before swapping.
+The hub exchanges the two device records' identities -- name, label, network id, driver, room, notes and current state; event history stays with the id -- and leaves every app and rule reference on its id. Afterwards `fromDeviceId` (the id its apps use) is the replacement hardware, and `toDeviceId` holds the old device's identity, so any app that used `toDeviceId` now runs on the OLD hardware. Before swapping, call it with `review: true` (no `confirm`): it swaps nothing and returns both sides as the hub reviews them, each with its current name, `apps` and any `missingFeatures`. Then call again with `confirm: true` to apply.
 
-The result gives `fromDevice` and `toDevice`, each with its id, its name after the swap and `apps`, the hub's own list of the apps that use that id. The list includes this MCP server and the hub's automatic dashboards (All Devices, Devices without room), so an entry does not always mean an automation. `missingFeatures` lists functions the replacement lacks.
+The swap result gives `fromDevice` and `toDevice`, each with its id, its name after the swap and `apps`, the hub's own list of the apps that use that id. The list includes this MCP server and the hub's automatic dashboards (All Devices, Devices without room), so an entry does not always mean an automation. A side's `missingFeatures` (present only when non-empty) lists the functions the hardware these apps would move to lacks, compared device to device (whether an app uses them is not checked): `fromDevice.missingFeatures` are the original's functions the replacement lacks, `toDevice.missingFeatures` the replacement's functions the original lacks. If the hub's review lacks either device's app or function list, nothing is swapped and `error` names the missing list.
 
 The two devices must share at least one function (Switch, SwitchLevel, ...). When the hub refuses a pair, `error` is the hub's own reason, usually with `notEligible` (ids the hub does not offer for swapping) or `compatibleOptions` (up to 30 devices that would work, among those MCP can access; `compatibleOptionCount` is the full count). A device owned by an app, including every virtual device made with `hub_manage_virtual_device`, is never eligible. Running the swap again reverses it, so never retry when the result has `outcomeUnknown: true` (the hub did not confirm it) -- compare both devices with `hub_get_device` first.
 
@@ -36527,7 +36447,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 **Cursor pagination.** List tools that take `cursor` return the whole list when it is omitted, subject to the guard. These always return one page: `hub_list_backups` (scope=source), with `hasMore: true` and `nextCursor` when more backups follow; `hub_list_drivers(include='all')`, whose full catalog is too large for one response; and `hub_list_devices` in `format='context'` when `limit` is unset. Pass `cursor: ""` for the first page, then pass each returned `nextCursor` until it is absent. A malformed or out-of-range cursor is rejected as a validation error. Page sizes:
 - 25: `hub_list_hpm_packages`.
 - 50: `hub_list_apps` (pages the filtered set), `hub_list_drivers`, `hub_list_libraries`, `hub_list_bundles`, `hub_list_dashboards`, `hub_list_rules`, `hub_get_custom_rule` (list mode), `hub_list_captured_states`, `hub_list_backups` (scope=source, newest first), `hub_list_devices` in `format='context'` when `limit` is unset (the other formats are unpaged until a `cursor` or a positive `limit` is given), and `hub_get_device_health` (Troubleshooting Center findings, via `troubleshootingCursor`).
-- 100: `hub_list_variables` (hubVariables; ruleVariables stay whole), `hub_list_files`, `hub_list_rooms`, `hub_get_device` (relationships.appsUsing, via `dependentsCursor`), `hub_get_logs` (50 per tab when several are listed), `hub_get_memory_history`, and `hub_get_device_health` (staleDevices).
+- 100: `hub_list_variables` (hubVariables; ruleVariables stay whole), `hub_list_files`, `hub_list_rooms`, `hub_get_device` (relationships.appsUsing, via `dependentsCursor`), `hub_get_logs` (50 per tab when several are listed), and `hub_get_memory_history`.
 - `hub_get_device` and `hub_get_tool_guide` page oversized responses automatically.
 
 ### hub_get_radio_details (read-only Z-Wave/Zigbee/Matter radio surface)
@@ -36546,21 +36466,22 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 - backupJobId: the stage, percent and report of a Z-Wave backup, import or restore job (`zwaveBackupJob`).
 - radio='matter' also returns `wifiCredentials`: the networks the hub sees, the selected and stored SSID, and whether a password is stored (never the password).
 
-### hub_get_device_health (device-staleness check + LAN/WAN network probes)
-- Stale checks cover selected devices plus MCP-owned children with bypass OFF, and all native hub devices with bypass ON. Use hub_list_devices(scope='owned') for an ownership-scoped child inventory.
-- Health reads activity from one read of the hub's Devices page (the same read hub_list_devices uses). A null activity is reported as never; an unparseable activity, or an allowed device missing from the page, is reported as unavailable with metadataUnavailable: true, and counted as unknown.
-- pingHosts/tracerouteHost/speedtest are independent read-only network probes, runnable in any combination; each param documents its own mechanics and result location.
+### hub_get_device_health (Troubleshooting Center findings + LAN/WAN network probes)
+- Stale devices: this tool does not list devices by last activity. Use hub_list_devices(staleHours=N) for devices with no activity in N hours, or includeTroubleshooting: true for the hub's own silent-device verdicts. A call with no option is refused with an error naming these; staleHours and includeHealthy are refused the same way, and cursor with a pointer to troubleshootingCursor.
+- pingHosts/pingGateway/tracerouteHost/speedtest are independent read-only network probes, runnable in any combination; each param documents its own mechanics and result location.
 - pingHosts: each entry is sent through hubitat.helper.NetworkUtils.ping() and reported under pingResults with reachable/rttAvg/packetLoss. Hostnames are not resolved -- pass IPs only.
+- pingGateway: the hub pings its own default gateway, as its Network Test page does; the plain-text ping log (capped at 8,000 characters) is under pingGateway.output, or pingGateway.error if the hub's request failed (30s timeout) or returned an empty log. The other sections are unaffected by a failure.
+- When every requested check fails (each probe has an `error`, the Troubleshooting Center read failed, identifyHubTriggered is false), the result is `success: false` with `error` naming the failed checks; the sections are still returned. A partial failure is still a success, with the error inside the failed section. A ping host that does not answer is a result, not a failure.
 - tracerouteHost: hostnames are rejected -- pass an IP (dotted-quad).
 - speedtest: fixed 10 MB Hubitat S3 blob, no caller input; a few seconds on a fast link, up to ~90s on slow ones.
-- Budgeted modern calls run the complete health check in a background read; continuations and terminal replay reuse its result without repeating probes or the LED blink. Traceroute keeps its 30s timeout and speedtest its 90s timeout. Long probes or combinations may exceed the eight-slice continuation window or the client's retry limit; `slow_read_timeout` is an explicit failure and does not cancel the worker. Do not automatically start another health check after a timeout.
-- **Cursor pagination (staleDevices):** page size 100. Omit the cursor to get all stale devices in one response (subject to the response-size guard). unknownDevices and healthyDevices are always returned in full alongside the page.
+- Budgeted modern calls run the complete health check in a background read; continuations and terminal replay reuse its result without repeating probes or the LED blink. Traceroute and the gateway ping keep their 30s timeouts and speedtest its 90s timeout. Long probes or combinations may exceed the eight-slice continuation window or the client's retry limit; `slow_read_timeout` is an explicit failure and does not cancel the worker. Do not automatically start another health check after a timeout.
 - **includeTroubleshooting=true** adds `troubleshootingCenter`: the hub's own Troubleshooting Center scan (hub firmware 2.5.3 or later) -- generatedAt, thresholdHours, monitoredDeviceCount, findings (device check-in findings), appFindings (rules with no trigger evidence or overdue schedules), generalFindings (the hub's own radio, cloud, load and device-signal verdicts), settings (thresholds, ignored and on-demand devices, snoozes), backgroundScanIntervalHours and lastBackgroundScanAt. Every finding has findingType, severity and recommendations. Device findings (findingType silentDevice) carry deviceId, deviceName, deviceType, protocol, hoursSilent, lastCommunicationAt and affectedApps, and no id or title; app findings carry appId, appName, appType, title, explanation and metrics; general findings carry id, title, subtitle, explanation, metrics, observedAt, affectedApps and, for a device verdict, deviceId. Snoozed findings are still listed; one snoozed now carries snoozedUntil (epoch ms), the same value as settings.snoozedUntil, which is keyed by a general finding's id, or device:<kind>:<deviceId> / app:<kind>:<appId>. A finding the hub's history lists also carries firstSeenAt (when this occurrence began, epoch ms); a reopened finding is dated by its open entry. The hub runs a fresh scan on each read, which takes a few seconds on a large hub. The raw first/last-seen history is omitted.
 - **resolvedSinceHours** (needs includeTroubleshooting=true; above 0, at most 168) adds `troubleshootingCenter.recentlyResolved`: history entries resolved in the last N hours, newest first, each with findingId, findingType, title, firstSeenAt and resolvedAt (epoch ms). The hub keeps at most 100 history entries, so a long window may be incomplete.
-- **Paging the findings:** without a cursor every list comes back whole, which can be large on a hub with many rules. `troubleshootingCursor: ""` pages findings, appFindings, generalFindings and recentlyResolved as one sequence in that order, 50 entries in all per page, and adds `troubleshootingCenter.total` and `troubleshootingCenter.nextCursor`; pass nextCursor back, with the same resolvedSinceHours, until it is absent. A list whose turn has not come, or is done, is an empty array on that page. Each page is a fresh hub scan, so findings that change between pages can shift. `cursor` pages only staleDevices.
+- **Paging the findings:** without a cursor every list comes back whole, which can be large on a hub with many rules. `troubleshootingCursor: ""` pages findings, appFindings, generalFindings and recentlyResolved as one sequence in that order, 50 entries in all per page, and adds `troubleshootingCenter.total` and `troubleshootingCenter.nextCursor`; pass nextCursor back, with the same resolvedSinceHours, until it is absent. A list whose turn has not come, or is done, is an empty array on that page. Each page is a fresh hub scan, so findings that change between pages can shift.
 - With allowlist bypass OFF, findings for devices outside the selected devices and MCP-owned children are removed, with the device ids and snoozes in settings; recentlyResolved entries keyed to such a device (`device:` keys) or to a removed finding are removed too. `findingsWithheld` (on every successful read; 0 when nothing was removed) counts every removed finding and entry. App and hub-wide findings are kept. With allowlist bypass ON every monitored device's findings are returned.
 - On older firmware, or if the hub's reply is unreadable, `troubleshootingCenter` holds `error` and `note` and the rest of the result is unchanged.
-- Snooze, ignore, settings and device tests stay in the hub's Troubleshooting Center page. Each read also updates the last-seen time of the open entries in that page's history, as opening the page does.
+- Radio health: hub_get_radio_details returns the hub's own radio details, including its `healthy` flag (zwaveData/zigbeeData), so this tool does not repeat it.
+- MCP does not offer the Troubleshooting Center's writes (snooze, ignore, settings, device tests): make those changes in the hub's Troubleshooting Center page. Each read also updates the last-seen time of the open entries in that page's history, as opening the page does.
 
 ### hub_get_metrics (hub metrics + the hub's own health alerts)
 - `current` snapshot fields: timestamp, timestampEpoch, freeMemoryKB, internalTempC, databaseSizeMB (the hub reports its database size in MB), uptimeSeconds, uptimeFormatted; the readings are numbers (a reading the hub did not answer with a number stays as its text). `current` also carries locally-derived warning notes when thresholds are crossed: memoryWarning (<50 MB free), temperatureWarning (>70 °C), databaseWarning (>500 MB) — with softer memoryNote/temperatureNote variants below those thresholds.
