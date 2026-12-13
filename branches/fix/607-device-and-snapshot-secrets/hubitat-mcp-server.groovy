@@ -31485,7 +31485,7 @@ private def _redactAccessTokens(value) {
         String text = value.toString()
         boolean clientTokens = text.contains("clientTokens")
         if (!clientTokens && !text.toLowerCase().contains("access")) return value
-        String masked = text.replaceAll(/(?i)(access_?token=)(?!\*\*\*redacted|\$)[^&\s"'<>#]+/, '$1' + marker)
+        String masked = text.replaceAll(/(?i)(access_?token=)(?!\*\*\*redacted \(access token\)\*\*\*(?:[&\s"'<>#]|$)|\$)(?:\*\*\*redacted \((?:access token|password)\)\*\*\*|[^&\s"'<>#])++/, '$1' + marker)
                             .replaceAll(/(?i)("access_?token"\s*:\s*")[^"]*(")/, '$1' + marker + '$2')
         return clientTokens ? masked.replaceAll(/("token"\s*:\s*")[^"]*(")/, '$1' + marker + '$2') : masked
     }
