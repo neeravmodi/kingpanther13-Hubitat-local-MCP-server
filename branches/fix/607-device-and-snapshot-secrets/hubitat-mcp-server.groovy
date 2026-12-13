@@ -35025,6 +35025,7 @@ private Object _ruleSecretsMasked(Object value, Map lock) {
     boolean credentials = _redactsCredentials() && lock.textsOnly != true
     if (!credentials && !lock.texts) return value
     String marker = _appConfigRedactedMarker()
+    String tokenMarker = _accessTokenRedactedMarker()
     List texts = (lock.texts ?: [:]).entrySet().sort { -it.key.toString().length() }
     Closure walk
     walk = { node, String key ->
@@ -35043,12 +35044,21 @@ private Object _ruleSecretsMasked(Object value, Map lock) {
             int pos = 0
             while (pos < text.length() && pair.find(pos)) {
                 String name = pair.group(2)
-                boolean secret = !(name ==~ /(?i)access_?token/) && (name ==~ /(?i)(?:[\w.\-]*[_.\-])?(?:api_?key|key|token|secret|pass|passwd|password|pwd|auth|sig|signature|pin)/ || _appConfigSecretName(name))
+                boolean token = name ==~ /(?i)access_?token/
+                boolean secret = token ? _redactsAccessTokens() : (name ==~ /(?i)(?:[\w.\-]*[_.\-])?(?:api_?key|key|token|secret|pass|passwd|password|pwd|auth|sig|signature|pin)/ || _appConfigSecretName(name))
+                String hide = token ? tokenMarker : marker
                 int from = pair.start(3)
-                boolean masked = secret && text.startsWith('***redacted', from)
-                int end = (!secret || masked) ? pair.end() : (stop.find(from) ? stop.start() : text.length())
-                if (secret && !masked && end > from) out.append(text.substring(pos, from)).append(marker)
-                else { end = pair.end(); out.append(text.substring(pos, end)) }
+                String already = secret ? [marker, tokenMarker].find { m -> text.startsWith(m, from) && (from + m.length() == text.length() || "&\t\n\r \"'<>#".indexOf((int) text.charAt(from + m.length())) >= 0) } : null
+                int end = !secret ? pair.end() : already ? from + already.length() : text.length()
+                int at = from
+                while (secret && !already && stop.find(at)) {
+                    int st = stop.start()
+                    String inner = st - 11 >= from ? [marker, tokenMarker].find { m -> text.startsWith(m, st - 11) } : null
+                    if (inner == null) { end = st; break }
+                    at = st - 11 + inner.length()
+                }
+                if (secret && !already && end > from) out.append(text.substring(pos, from)).append(hide)
+                else { if (!secret) end = pair.end(); out.append(text.substring(pos, end)) }
                 pos = end
             }
             text = out.append(text.substring(pos)).toString().replace(held, marker)
