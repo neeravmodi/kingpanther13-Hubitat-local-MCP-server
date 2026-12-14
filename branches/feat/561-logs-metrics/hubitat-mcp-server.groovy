@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * with a built-in custom rule engine for creating automations via Claude.
  *
- * Version: 5.4.1 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 5.4.2 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -5536,7 +5536,7 @@ def toolGetDebugLogs(args) {
     if (ruleId) {
         logs = logs.findAll { it.ruleId == ruleId }
     }
-    if (patterns.single != null || patterns.list) {
+    if (patterns.list) {
         List fields = _logsSearchFields("mcp")
         logs = logs.findAll { _logsRowMatches(it as Map, fields, patterns) }
     }
@@ -6800,14 +6800,13 @@ private Map _logsPatterns(Map args) {
             throw new IllegalArgumentException("Invalid regex ${label} '${p}': ${e.message}")
         }
     }
-    List list = []
+    List list = args.pattern != null ? [compile("pattern", args.pattern)] : []
     (args.patterns ?: []).eachWithIndex { p, int i -> list << compile("patterns[${i}]", p) }
-    return [single: args.pattern != null ? compile("pattern", args.pattern) : null, list: list, all: patternMode == "all"]
+    return [list: list, all: patternMode == "all"]
 }
 private boolean _logsRowMatches(Map row, List fields, Map patterns) {
     List texts = fields.collect { row[it] == null ? "" : row[it].toString() }
     def hit = { java.util.regex.Pattern p -> texts.any { p.matcher(it).find() } }
-    if (patterns.single != null && !hit(patterns.single)) return false
     if (!patterns.list) return true
     return patterns.all ? patterns.list.every(hit) : patterns.list.any(hit)
 }
@@ -6823,10 +6822,10 @@ private Date _logsTimeArg(String name, value) {
         throw new IllegalArgumentException("${name} must be a string or epoch milliseconds")
     }
     String s = value.toString().trim()
-    String formats = "use a relative age like '30m', '2h' or '1d', a time like '2026-06-23 10:00:00' (hub time) or '2026-06-23T16:00:00Z', or epoch milliseconds"
-    def rel = s =~ /^(\d+)([mhd])$/
+    String formats = "use a relative age like '90s', '30m', '2h' or '1d', a time like '2026-06-23 10:00:00' (hub time) or '2026-06-23T16:00:00Z', or epoch milliseconds"
+    def rel = s =~ /^-?(\d+)([smhd])$/
     if (rel.matches()) {
-        long unitMs = [m: 60000L, h: 3600000L, d: 86400000L][rel.group(2)] as Long
+        long unitMs = [s: 1000L, m: 60000L, h: 3600000L, d: 86400000L][rel.group(2)] as Long
         if (rel.group(1).length() > 9 || rel.group(1).toLong() > (30L * 86400000L).intdiv(unitMs)) {
             throw new IllegalArgumentException("${name} exceeds the 30d cap (got '${s}'); use an ISO-8601 time for older bounds")
         }
@@ -7191,7 +7190,7 @@ private Map _pastLogs(Map args, Map query) {
         entries << entry
     }
     Map out = [mode: "past"] + (args.summary == true ? [matched: entries.size()] + _logsSummary(entries, "name") :
-        _logsPage("past", entries, query + [patterns: [single: null, list: []], since: null, until: null, deviceId: null, appId: null]))
+        _logsPage("past", entries, query + [patterns: [list: []], since: null, until: null, deviceId: null, appId: null]))
     out.total = rows.size()
     if (unparseable > 0) out.timeFilterUnparseable = unparseable
     if (fetchedAt != null) out.snapshot = [fetchedAt: fetchedAt, ageMs: Math.max(0L, now() - (fetchedAt as Long))]
@@ -7304,7 +7303,7 @@ private Map _deleteOwnerJobs(Map args, String idKey) {
     String prefix = (type == "app" ? "app" : "dev") + id
     Map out = [success: false, mode: "scheduledJobs", (idKey): id]
     String check = "hub_get_logs(mode='scheduledJobs', ${idKey}='${id}')"
-    Map window = [__reqT0: now()]
+    Map window = [__reqT0: now(), fresh: true]
     Map before = _logsJsonOwnerJobIds(prefix, window)
     if (before.state == "pending") {
         return out + [error: "Nothing was deleted: the Logs page read is still in progress.",
@@ -8948,9 +8947,9 @@ def _getAllToolDefinitions_partDiagnostics() {
                     deviceId: [type: "string", description: "Numeric device id to scope past logs, stats or jobs to."],
                     appId: [type: "string", description: "Numeric app id, the same way."],
                     pattern: [type: "string", maxLength: 100, description: "Case-insensitive regex over the row's name, and its message, methodName, descriptionText or value where it has one; mcp: component and message. No backreferences."],
-                    patterns: [type: "array", items: [type: "string", maxLength: 100], description: "More regexes, combined by patternMode."],
+                    patterns: [type: "array", items: [type: "string", maxLength: 100], description: "More regexes. pattern counts as one more entry: a row is returned when any of them matches, or every one with patternMode all."],
                     patternMode: [type: "string", enum: ["any", "all"], description: "Default any."],
-                    since: [type: ["string", "integer"], description: "past and events: rows after this time, so a returned time never repeats. '30m', '2h', '7d', a time as rows show it (no zone = hub time), ISO-8601 with a zone, or epoch ms."],
+                    since: [type: ["string", "integer"], description: "past and events: rows after this time, so a returned time never repeats. '90s', '30m', '2h', '7d', a time as rows show it (no zone = hub time), ISO-8601 with a zone, or epoch ms."],
                     until: [type: ["string", "integer"], description: "Rows at or before this time."],
                     sortBy: [type: "string", enum: ["pct", "count", "total", "stateSize", "name"], description: "devices and apps only: row order, default pct (% busy)."],
                     limit: [type: "integer", description: "Max rows; 0 = all."],
@@ -8963,7 +8962,7 @@ def _getAllToolDefinitions_partDiagnostics() {
         ],
         [
             name: "hub_delete_logs",
-            description: """Clear the MCP app's own log (mcp), delete the hub's past logs (past), delete one scheduled job (jobId) or every job of one app or device (appId, deviceId) (scheduledJobs), or reset app or device runtime statistics (appRuntimeStats, deviceRuntimeStats). Every mode but mcp needs confirm=true and cannot be undone. After past the hub writes no new past-log rows until it reboots[[FLAT_TRIM]]; hub_reboot(confirm=true, purgeLogs=true) clears them and keeps logging. A scheduled-job delete removes only the timers; their app or device schedules them again only if its own code does. Deleting an app's or device's jobs reads the jobs list before and after and returns deletedJobIds and remainingJobIds; an owner with no listed jobs is refused before any request. The app runtime-statistics reset zeroes every app's App Stats busy time -- the hub's per-app load limiter compares this app's busy time plus that of the app or device it calls (its own a second time when it calls itself) against uptime x its threshold, refusing an app's calls with "generates excessive hub load" once over -- and returns this app's row before and after. See hub_get_tool_guide(section='performance_diagnostics')[[/FLAT_TRIM]].""",
+            description: """Clear the MCP app's own log (mcp), delete the hub's past logs (past), delete one scheduled job (jobId) or every job of one app or device (appId, deviceId) (scheduledJobs), or reset app or device runtime statistics (appRuntimeStats, deviceRuntimeStats). Every mode but mcp needs confirm=true and cannot be undone. After past the hub writes no new past-log rows until it reboots[[FLAT_TRIM]]; hub_reboot(confirm=true, purgeLogs=true) clears them and keeps logging. A scheduled-job delete removes only the timers; their app or device schedules them again only if its own code does. Deleting an app's or device's jobs reads the jobs list before (at most ~5 s old) and after and returns deletedJobIds and remainingJobIds; an owner with no listed jobs is refused before any request. The app runtime-statistics reset zeroes every app's App Stats busy time -- the hub's per-app load limiter compares this app's busy time plus that of the app or device it calls (its own a second time when it calls itself) against uptime x its threshold, refusing an app's calls with "generates excessive hub load" once over -- and returns this app's row before and after. See hub_get_tool_guide(section='performance_diagnostics')[[/FLAT_TRIM]].""",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -35704,7 +35703,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "5.4.1"
+    return "5.4.2"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
@@ -36152,6 +36151,10 @@ Read-only diagnostics tool. Beyond the default payload (model, firmware, uptime,
 **Hardware identity (part of the default payload):**
 - `model` — the hub HARDWARE model string (e.g. "C-7", "C-8 Pro"), read from /hub/details/json (hardwareVersion). Null if that read fails or hardwareVersion is missing or blank — never a placeholder.
 - `platformHardwareId` — the raw internal platform id (e.g. "000D"). It is the same on different hub models, so it is NOT the model.
+
+**After a reboot, and the self-deploy record:**
+- Right after a reboot the hub can take a few minutes to answer its internal reads: `model` may be null, readings such as `freeMemoryKB` missing or "unavailable", and the first call may fail. When `uptimeSeconds` is under about 300, wait and read again.
+- `lastSelfDeploy` (once one has run) — the last attempt to update this server's own code through its own tools (hub_update_package, hub_update_app on this app, hub_restore_backup), with `at` and `ageMs`. Check `success`/`error`; `status: "saving"` means the compile is still running, and `assumed: true` that the hub's answer was lost, so `success` is inferred until `confirmedVersion` appears or the source is read back. The previous record stays until the new attempt is recorded, so note `at` before an update and wait for a later one (hub_update_package: match its `requestId`). An update through Hubitat Package Manager or the hub UI is not recorded, so the record can be older than the running code; `mcpServerVersion` is the running version.
 
 **Always returned (regardless of the flags below):**
 - `platformUpdate` — the pending hub FIRMWARE/platform update (see the hub_update_firmware entry above, which installs it). On firmware 2.5.2.129 and later, which dropped the pending-update flag, `available` comes from the hub's PLATFORM_UPDATE_AVAILABLE alert, or from the platform's latest-version check when that alert is absent or dismissed (true only when that version is newer than the running one); it is null when the hub data is unreadable or neither answers.
@@ -36721,7 +36724,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 - Every mode but `mcp` needs `confirm: true`; none can be undone. `jobId`, `appId` and `deviceId` apply to `scheduledJobs` only.
 - `past` empties the hub's past log, and the hub then writes no new past-log rows until it reboots (hub_reboot(confirm=true)). To clear the past log and keep logging, use hub_reboot(confirm=true, purgeLogs=true) instead.
-- `scheduledJobs` takes exactly one of `jobId` (one job, like the Logs page's Delete button; system jobs cannot be deleted), `appId` or `deviceId` (every job of that app or device, a positive whole number as a string or an integer). The owner is guarded like the owner itself: a device outside this server's device access, a protected app, and for a per-client token the MCP app itself are refused. An owner with no listed jobs returns `success: false` and nothing is sent. Otherwise the jobs list is read before and after the delete, and the result carries `deletedJobIds` and `remainingJobIds` (`success: false` while any remain). The app or device schedules jobs again only if its own code does, for example when its settings are saved. When the first read of the jobs list is still in progress nothing is sent: repeat the identical call promptly (within a few seconds). When the delete was sent but the list could not be read back, the result says so without `deletedJobIds`: do not repeat the delete; read hub_get_logs(mode='scheduledJobs') for that app or device a few seconds later, where an empty list confirms it.
+- `scheduledJobs` takes exactly one of `jobId` (one job, like the Logs page's Delete button; system jobs cannot be deleted), `appId` or `deviceId` (every job of that app or device, a positive whole number as a string or an integer). The owner is guarded like the owner itself: a device outside this server's device access, a protected app, and for a per-client token the MCP app itself are refused. An owner with no listed jobs returns `success: false` and nothing is sent. Otherwise the jobs list is read before the delete (a read at most about 5 s old) and after it, and the result carries `deletedJobIds` and `remainingJobIds` (`success: false` while any remain). The app or device schedules jobs again only if its own code does, for example when its settings are saved. When the first read of the jobs list is still in progress nothing is sent: repeat the identical call promptly (within a few seconds). When the delete was sent but the list could not be read back, the result says so without `deletedJobIds`: do not repeat the delete; read hub_get_logs(mode='scheduledJobs') for that app or device a few seconds later, where an empty list confirms it.
 - `appRuntimeStats` zeroes every app's App Stats busy time and returns this app's row before and after; section slow_ops explains the per-app load limiter it clears. `deviceRuntimeStats` zeroes every Device Stats row's total and count; the rows stay listed.
 
 ### hub_report_issue
