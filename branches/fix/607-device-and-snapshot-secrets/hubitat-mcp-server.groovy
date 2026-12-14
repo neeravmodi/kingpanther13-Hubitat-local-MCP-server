@@ -11241,8 +11241,8 @@ private boolean _deviceShownMasked(shown, raw) {
 private _deviceFieldPublicValue(value, key) {
     key in ['name', 'label'] ? value : _deviceConfigurationPublicValue(value, key)
 }
-private String _deviceShownJson(value, key) {
-    def shown = _deviceFieldPublicValue(value, key)
+private String _deviceShownJson(value, key, boolean deviceField = true) {
+    def shown = deviceField ? _deviceFieldPublicValue(value, key) : _deviceConfigurationPublicValue(value, key)
     String text = groovy.json.JsonOutput.toJson(shown)
     _deviceShownMasked(shown, value) ? "${text} (${_deviceMaskedNote()})".toString() : text
 }
@@ -11564,7 +11564,7 @@ private List _deviceDetailFieldNames(String section, value) {
 }
 private _deviceDetailSelectedFields(String section, value, List fields) {
     if (value instanceof Map) {
-        def selected = _deviceConfigurationProjection(value, fields)
+        def selected = _deviceConfigurationProjection(value, fields, section == 'identity' ? ['name', 'label', 'displayName'] : [])
         if (section == 'attributes') {
             if (value.currentStates instanceof Map && !fields.contains('currentStates')) {
                 def states = _deviceConfigurationProjection(value.currentStates, fields)
@@ -13054,7 +13054,7 @@ private Map _applyDeviceEdit(deviceId, Map fj, Map fields, Map send, Map prefere
                         changes << change
                     }
                 }
-                else errors << [property: "dataValue.${item.key}", error: "Saved, but the data value reads back as ${_deviceShownJson(actual.get(item.key), item.key)}; inspect device data before retrying."]
+                else errors << [property: "dataValue.${item.key}", error: "Saved, but the data value reads back as ${_deviceShownJson(actual.get(item.key), item.key, false)}; inspect device data before retrying."]
             }
             continue
         }
