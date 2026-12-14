@@ -27285,9 +27285,6 @@ private void _nfForget(Long id) {
     String key = _nfCallerKey()
     if (NATIVE_FORM_CONTEXTS[key]?.appId == id) NATIVE_FORM_CONTEXTS.remove(key)
 }
-private void _nfDropAppContexts(Long id) {
-    NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.appId?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
-}
 Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
     String idKey = toolName == 'hub_set_rule' ? 'ruleId' : 'appId'
     def rawId = args.get(idKey)
@@ -35152,6 +35149,9 @@ private List _rmDisabledRowIds(Map compiled, String key, List checkErrors) {
 }
 private String _rmLabelName(label) {
     (label?.toString() ?: '').replaceAll(/(?:\s*<span\b[^>]*>\s*(?:\*BROKEN\*|\((?:Not Installed|Stopped|Paused|Required Expression false|Repeating)\))\s*<\/span>)+\s*$/, '')
+}
+private void _nfDropAppContexts(Long id) {
+    NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.appId?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
 }
 Map _rmCheckRuleHealth(Integer appId, Map marked = null) {
     def issues = []
