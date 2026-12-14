@@ -9036,7 +9036,7 @@ def _getAllToolDefinitions_partDiagnostics() {
                     nodeId: [type: "string", description: "Per-node status for this id (Z-Wave, or Matter commissioning with radio='matter').[[FLAT_TRIM]] On Z-Wave JS it adds the interview details and link-test status.[[/FLAT_TRIM]]"],
                     includeStatus: [type: "boolean", description: "Attach lifecycle status pollers under result.status.[[FLAT_TRIM]] Repair, join, exclude, antenna test, node replace, Zigbee, Z-Wave JS readiness, Z-Wave local backup, batch firmware.[[/FLAT_TRIM]]"],
                     includeLogs: [type: "boolean", description: "Matter chip-tool logs under result.matterLogs."],
-                    includeChannelScan: [type: "boolean", description: "Run a fresh Zigbee channel energy scan (about 20 seconds) into result.channelScan. Zigbee or omitted radio only. Send one at a time: an overlapping scan returns partial results.[[FLAT_TRIM]] On MCP 2026-07-28 over a time-budgeted transport the call returns a requestState to continue with; over the cloud that waits about 40 seconds, then ends in slow_read_timeout and the scan's rows are lost. Other clients wait for the whole scan in one response over the LAN; over the cloud relay their call is refused before any scan starts. A failed scan returns channelScan.error and channelScan.note.[[/FLAT_TRIM]]"],
+                    includeChannelScan: [type: "boolean", description: "Run a fresh Zigbee channel energy scan (about 20 seconds).[[FLAT_TRIM]] Rows land in result.channelScan.[[/FLAT_TRIM]] Zigbee or omitted radio only. Send one at a time: an overlapping scan returns partial results.[[FLAT_TRIM]] On MCP 2026-07-28 over a time-budgeted transport the call returns a requestState to continue with; over the cloud that waits about 40 seconds, then ends in slow_read_timeout and the scan's rows are lost. Other clients wait for the whole scan in one response over the LAN; over the cloud relay their call is refused before any scan starts. A failed scan returns channelScan.error and channelScan.note.[[/FLAT_TRIM]]"],
                     includeSmartStart: [type: "boolean", description: "Z-Wave SmartStart list under result.smartStart.[[FLAT_TRIM]][[/FLAT_TRIM]]"],
                     includeFirmware: [type: "boolean", description: "Attach firmware-eligible Z-Wave devices + files under result.firmware.[[FLAT_TRIM]] With nodeId also that node's targets, offered updates (updateId), progress, and batch candidates.[[/FLAT_TRIM]]"],
                     includeDevices: [type: "boolean", description: "[[FLAT_TRIM]]Attach Zigbee devices with their last-message time under result.zigbeeDevices.[[/FLAT_TRIM]]"],
@@ -9077,7 +9077,7 @@ def _getAllToolDefinitions_partDiagnostics() {
                     powerLevel: [description: "Zigbee transmit power level (hub-dependent dBm scale). Set together with channel."],
                     rebuildOnReboot: [type: "boolean", description: "Radio setting: rebuild the Zigbee network on each hub reboot."],
                     pingInactive: [type: "boolean", description: "Radio setting: keep-alive ping inactive Zigbee devices."],
-                    pingDevice: [type: "object", description: "Toggle keep-alive ping for one authorized device: {deviceId: numeric Hubitat device ID, enabled}.[[FLAT_TRIM]] Allowlist bypass permits unselected devices.[[/FLAT_TRIM]]"],
+                    pingDevice: [type: "object", description: "Keep-alive ping for one authorized device: {deviceId, enabled}.[[FLAT_TRIM]] deviceId is the numeric Hubitat device ID. Allowlist bypass permits unselected devices.[[/FLAT_TRIM]]"],
                     confirm: [type: "boolean", description: "Required true to DISABLE the radio (backup <24h also enforced)."]
                 ]
             ]
@@ -9141,7 +9141,7 @@ def _getAllToolDefinitions_partDiagnostics() {
                     action: [type: "string", enum: ["enable", "disable", "set_channel", "network_create", "network_join", "network_detach", "log_snapshot", "discover_border_routers", "stop_discovery"], description: "The Thread operation.[[FLAT_TRIM]] network_join imports the network of another border router; network_detach leaves the current network.[[/FLAT_TRIM]]"],
                     channel: [type: "integer", description: "Thread channel 11 to 26 (set_channel, network_create)."],
                     ipAddress: [type: "string", description: "network_join only: a border router's IP address.[[FLAT_TRIM]] Take it from action='discover_border_routers'.[[/FLAT_TRIM]]"],
-                    confirm: [type: "boolean", description: "Required true for disable and network_detach (backup <24h also enforced)."]
+                    confirm: [type: "boolean", description: "Required true for disable and network_detach, which cut Thread devices off this hub: check its state and tell the user first (backup <24h also enforced)."]
                 ],
                 required: ["action"]
             ]
@@ -29569,10 +29569,29 @@ def handleToolsCall(msg) {
                 if (_deviceSnapshotRead(leafName, _mrtrLeafArguments(toolName?.toString(), leafName, args as Map))) {
                     readSnapshotId = java.util.UUID.randomUUID().toString()
                 }
-                def readResult = _executeWithDeviceReadContext(toolName, readArgs,
-                    readSnapshotId ? [id: readSnapshotId, fresh: true] : null)
+                Map scanReservation = null
+                if (readSnapshotId && leafName == "hub_get_radio_details") {
+                    scanReservation = _mrtrReserve(toolName, reactiveToolName, binding, readSnapshotId)
+                    if (scanReservation.accepted != true) {
+                        return _renderToolResult(msg.id, toolName, reactiveToolName, args,
+                            (scanReservation.refusal as Map) + [note: "All ${scanReservation.refusal.limit} retained read requestState records are active, so no channel scan was started. Let an existing read finish or expire, then call again.".toString()], true)
+                    }
+                }
+                def readResult
+                try {
+                    readResult = _executeWithDeviceReadContext(toolName, readArgs,
+                        readSnapshotId ? [id: readSnapshotId, fresh: true] : null)
+                } catch (Exception e) {
+                    if (scanReservation) _mrtrDiscardReserved(scanReservation.stateId?.toString())
+                    throw e
+                }
                 if (!(readResult instanceof Map && readResult.status == "in_progress")) {
+                    if (scanReservation) _mrtrDiscardReserved(scanReservation.stateId?.toString())
                     return _renderToolResult(msg.id, toolName, reactiveToolName, args, readResult, false)
+                }
+                if (scanReservation) {
+                    return jsonRpcResult(msg.id, _mrtrPendingResult(scanReservation.stateId?.toString(), false, reactiveToolName,
+                        "the read is still fetching in the background"))
                 }
             }
             def reservation = readSnapshotId ? _mrtrReserve(toolName, reactiveToolName, binding, readSnapshotId) :
@@ -30612,7 +30631,7 @@ def _mrtrReserve(outerTool, leafTool, Map binding, String readSnapshotId = null)
                     success: false, isError: true, status: "request_state_capacity",
                     limit: limit,
                     note: readLeaf ?
-                        "All ${limit} retained read requestState records are active. This read was started in the background, but its result cannot be handed back. Let an existing read finish or expire, then call again; after a channel scan, wait a minute first." :
+                        "All ${limit} retained read requestState records are active. This read was started in the background, but its result cannot be handed back. Let an existing read finish or expire, then call again." :
                         "All ${limit} retained write requestState records are active. Nothing was run; finish or let an existing operation expire before starting another."
                 ]]
             } else {
@@ -30634,6 +30653,17 @@ def _mrtrReserve(outerTool, leafTool, Map binding, String readSnapshotId = null)
     }
     cleanup.each { _mrtrCleanupRecord(it as Map) }
     return outcome
+}
+private void _mrtrDiscardReserved(String stateId) {
+    if (!stateId) return
+    synchronized (WRITE_RESERVATION_LOCK) {
+        def stored = _writeStateMapLocked("mrtrRequests")
+        if (!stored.containsKey(stateId)) return
+        def kept = [:]
+        kept.putAll(stored)
+        kept.remove(stateId)
+        _mrtrSetLocked(kept)
+    }
 }
 def _mrtrClaim(String stateId, outerTool, leafTool, Map binding) {
     if (!(stateId ==~ /^mrtr-[A-Za-z0-9-]{20,80}$/)) {
@@ -36031,7 +36061,7 @@ Dashboards or automations that reference the room may need updating.
 
 - Idempotent config, one operation per call; read current values first with hub_get_radio_details(radio='zigbee'). Disabling the radio strands every Zigbee device and is confirm-gated (confirm=true + backup <24h).
 - **Channel changes** can drop devices that do not follow the new channel (they may need re-pairing); a channel/power update returns a `warning` describing the disruption.
-- **pingDevice** `{deviceId, enabled}` toggles keep-alive ping for one authorized device; with the allowlist bypass on, an unselected device is accepted too.
+- **pingDevice** `{deviceId, enabled}` toggles keep-alive ping for one authorized device (deviceId is the numeric Hubitat device ID); with the allowlist bypass on, an unselected device is accepted too.
 - **Radio settings** (rebuildOnReboot / pingInactive) MERGE over current values -- an unspecified flag is preserved, so pass only the flag you intend to change.
 - **Sibling tools:** for reboot / rebuild-network use hub_call_zigbee, for a channel scan hub_get_radio_details(includeChannelScan=true); for radio reset or firmware flash use hub_call_destructive_ops.
 
@@ -36064,7 +36094,7 @@ The radio firmware-flash `action` values (the bullet above summarizes these as "
 - Read the Thread state first with hub_get_radio_details(radio='thread'). A hub without a Thread radio reads `threadRcpDetected: false`.
 - The hub checks each request itself and refuses with its own reason, returned as `success:false` with the hub's text and reply under `response`: for example "Thread is disabled" (enable Thread first) or "Thread channel must be between 11 and 26". A reply that is not JSON (none, plain text, a page) is also `success:false`.
 - A success means the hub accepted the request, not that it is done: confirm the result in hub_get_radio_details(radio='thread'). A call that fails with no answer has an unknown outcome; read the Thread state before repeating it.
-- `enable` / `disable` (disable needs confirm=true plus a hub backup <24h): the tool reads the Thread state back and returns `enabled` and `status`. If the hub accepted the request but the state did not change, the result is `success:false`.
+- `enable` / `disable` (disable needs confirm=true plus a hub backup <24h): the tool reads the Thread state back and returns `enabled` and `status`. If the hub accepted the request but the state did not change, the result is `success:false`. If the hub accepted it but the state could not be read back, the result is `success:true` with a note and without `enabled` or `status`: read hub_get_radio_details(radio='thread') before relying on it.
 - `set_channel` (channel 11 to 26): the network moves after a delay. `threadChannelChangeDelayMs` is returned only when the hub reports it; follow `threadChannelChangeInProgress` and `threadChannelChangeRemainingMs` in the Thread details.
 - `network_create` (optional channel) forms a new network with this hub as border router. `network_join` (ipAddress) imports the network of another border router: get its `ipAddress` from `discover_border_routers`. Both return `otbrAttached`; while it is false the border router is still attaching, so poll hub_get_radio_details(radio='thread').
 - `network_detach` (confirm=true plus a backup <24h) makes the hub leave its Thread network; Thread devices on it can no longer reach this hub. To erase the network instead use hub_call_destructive_ops(target='thread', action='reset').
@@ -36718,7 +36748,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 - includeChannelScan: each read runs a fresh Zigbee energy scan into result.channelScan, only for radio='zigbee' or an omitted radio (radio='zwave', 'matter' or 'thread' runs none). A scan takes about 20 seconds (the hub's own page says about a minute). Send one at a time: an overlapping scan returns partial results. A client on MCP 2026-07-28 over a time-budgeted transport (the cloud relay by default; the LAN only when a LAN budget is set) receives a requestState and continues with it; over the cloud that path waits about 40 seconds, after which the read ends in `slow_read_timeout` and the scan's rows are lost. Other clients wait for the whole scan in one response over the LAN; over the cloud relay their call is refused before any scan starts (call the hub's LAN address, or use an MCP 2026-07-28 client with the cloud time budget on). Each row is one neighbouring Zigbee network the hub heard (channel, panId, lastHopRssi, lastHopLqi); a channel where none was heard is one row with panId null. The scan lists networks only, not Wi-Fi or other noise. A failed scan returns `channelScan.error` and `channelScan.note`; the rest of the read still returns.
 - includeSmartStart: each entry's nodeDSK feeds hub_call_zwave action='smartstart_delete'.
 - includeFirmware: shape {devices:[{nodeId,label}], files}; feeds hub_call_destructive_ops firmware actions. With nodeId it adds `firmware.node`: `details` (the device's firmware targets), `available` (updates the hub's firmware service offers, each with an updateId), `progress`, and `batchCandidates` (other nodes a batch run can include, Z-Wave JS).
-- includeStatus also carries `zwaveJs` (Z-Wave JS readiness, version and interview progress), `zwaveLocalBackup` ({available, entitled, firmwareVersion, zwaveJSVersion}) and `zwaveFirmwareBatch` (a batch firmware run; "requires Z-Wave JS" on the legacy stack). On the legacy Z-Wave stack it also carries `failedNodes` (the nodes the last hub_call_zwave failed_node_check found) and `backgroundRssi` (background noise per channel, e.g. {"Channel1":"-109"}; absent while the hub answers `No Report`, before it has a reading; any other reply, or an `error` for a failed read, is returned as-is).
+- includeStatus also carries `zwaveJs` (Z-Wave JS readiness, version and interview progress), `zwaveLocalBackup` ({available, entitled, firmwareVersion, zwaveJSVersion}) and `zwaveFirmwareBatch` (a batch firmware run; "requires Z-Wave JS" on the legacy stack). On the legacy Z-Wave stack a read that includes the Z-Wave details (radio='zwave' or an omitted radio; radio='zigbee' does not read them) also carries `failedNodes` (the nodes the last hub_call_zwave failed_node_check found; `[]` when it found none; the key is absent when this read was skipped) and `backgroundRssi` (background noise per channel, e.g. {"Channel1":"-109"}; absent while the hub answers `No Report`, before it has a reading; any other reply, or an `error` for a failed read, is returned as-is).
 - nodeId on a Z-Wave JS hub also returns `nodeDetails` (interview state and the node's command classes with their methods, which feed hub_call_zwave cc_command) and `linkReliability` (the link test status).
 - includeDevices (Zigbee): every Zigbee device with `lastMessage` (the last radio message the hub received) and `minutesSinceLastMessage`; silent devices sort first. Use it to find Zigbee devices that have dropped off the mesh.
 - backupJobId: the stage, percent and report of a Z-Wave backup, import or restore job (`zwaveBackupJob`).
