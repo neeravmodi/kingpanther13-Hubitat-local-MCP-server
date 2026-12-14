@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * with a built-in custom rule engine for creating automations via Claude.
  *
- * Version: 5.4.0 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 5.4.2 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -5539,7 +5539,7 @@ def toolGetDebugLogs(args) {
     if (ruleId) {
         logs = logs.findAll { it.ruleId == ruleId }
     }
-    if (patterns.single != null || patterns.list) {
+    if (patterns.list) {
         List fields = _logsSearchFields("mcp")
         logs = logs.findAll { _logsRowMatches(it as Map, fields, patterns) }
     }
@@ -6798,14 +6798,13 @@ private Map _logsPatterns(Map args) {
             throw new IllegalArgumentException("Invalid regex ${label} '${p}': ${e.message}")
         }
     }
-    List list = []
+    List list = args.pattern != null ? [compile("pattern", args.pattern)] : []
     (args.patterns ?: []).eachWithIndex { p, int i -> list << compile("patterns[${i}]", p) }
-    return [single: args.pattern != null ? compile("pattern", args.pattern) : null, list: list, all: patternMode == "all"]
+    return [list: list, all: patternMode == "all"]
 }
 private boolean _logsRowMatches(Map row, List fields, Map patterns) {
     List texts = fields.collect { row[it] == null ? "" : row[it].toString() }
     def hit = { java.util.regex.Pattern p -> texts.any { p.matcher(it).find() } }
-    if (patterns.single != null && !hit(patterns.single)) return false
     if (!patterns.list) return true
     return patterns.all ? patterns.list.every(hit) : patterns.list.any(hit)
 }
@@ -6821,10 +6820,10 @@ private Date _logsTimeArg(String name, value) {
         throw new IllegalArgumentException("${name} must be a string or epoch milliseconds")
     }
     String s = value.toString().trim()
-    String formats = "use a relative age like '30m', '2h' or '1d', a time like '2026-06-23 10:00:00' (hub time) or '2026-06-23T16:00:00Z', or epoch milliseconds"
-    def rel = s =~ /^(\d+)([mhd])$/
+    String formats = "use a relative age like '90s', '30m', '2h' or '1d', a time like '2026-06-23 10:00:00' (hub time) or '2026-06-23T16:00:00Z', or epoch milliseconds"
+    def rel = s =~ /^-?(\d+)([smhd])$/
     if (rel.matches()) {
-        long unitMs = [m: 60000L, h: 3600000L, d: 86400000L][rel.group(2)] as Long
+        long unitMs = [s: 1000L, m: 60000L, h: 3600000L, d: 86400000L][rel.group(2)] as Long
         if (rel.group(1).length() > 9 || rel.group(1).toLong() > (30L * 86400000L).intdiv(unitMs)) {
             throw new IllegalArgumentException("${name} exceeds the 30d cap (got '${s}'); use an ISO-8601 time for older bounds")
         }
@@ -7150,7 +7149,7 @@ private Map _pastLogs(Map args, Map query) {
         }
         entries << entry
     }
-    Map out = [mode: "past"] + _logsPage("past", entries, query + [patterns: [single: null, list: []], since: null, until: null, deviceId: null, appId: null])
+    Map out = [mode: "past"] + _logsPage("past", entries, query + [patterns: [list: []], since: null, until: null, deviceId: null, appId: null])
     out.total = rows.size()
     if (unparseable > 0) out.timeFilterUnparseable = unparseable
     if (fetchedAt != null) out.snapshot = [fetchedAt: fetchedAt, ageMs: Math.max(0L, now() - (fetchedAt as Long))]
@@ -8756,9 +8755,9 @@ def _getAllToolDefinitions_partDiagnostics() {
                     deviceId: [type: "string", description: "Numeric device id to scope past logs, stats or jobs to."],
                     appId: [type: "string", description: "Numeric app id, the same way."],
                     pattern: [type: "string", maxLength: 100, description: "Case-insensitive regex over the row's name, and its message, methodName, descriptionText or value where it has one; mcp: component and message. No backreferences."],
-                    patterns: [type: "array", items: [type: "string", maxLength: 100], description: "More regexes, combined by patternMode."],
+                    patterns: [type: "array", items: [type: "string", maxLength: 100], description: "More regexes. pattern counts as one more entry: a row is returned when any of them matches, or every one with patternMode all."],
                     patternMode: [type: "string", enum: ["any", "all"], description: "Default any."],
-                    since: [type: ["string", "integer"], description: "past and events: rows after this time, so a returned time never repeats. '30m', '2h', '7d', a time as rows show it (no zone = hub time), ISO-8601 with a zone, or epoch ms."],
+                    since: [type: ["string", "integer"], description: "past and events: rows after this time, so a returned time never repeats. '90s', '30m', '2h', '7d', a time as rows show it (no zone = hub time), ISO-8601 with a zone, or epoch ms."],
                     until: [type: ["string", "integer"], description: "Rows at or before this time."],
                     sortBy: [type: "string", enum: ["pct", "count", "total", "stateSize", "name"], description: "devices and apps only: row order, default pct (% busy)."],
                     limit: [type: "integer", description: "Max rows; 0 = all."],
@@ -24771,8 +24770,8 @@ private Map _naUpdate(Long id, Map args) {
     Map fields = args.get('fields')
     String page = args.page
     String guide = " See hub_get_tool_guide(section='set_native_app_reference')."
-    def redacted = fields instanceof Map ? fields.find { k, v -> _isRedactionMarker(v) } : null
-    if (redacted) throw new IllegalArgumentException("${redacted.key} contains a redaction marker, not its real value; send the real value, or omit the field to keep the stored one")
+    def marked = fields instanceof Map ? fields.find { k, v -> _isRedactionMarker(v) } : null
+    if (marked) throw new IllegalArgumentException("${marked.key} contains a redaction marker, not its real value; send the real value, or omit the field to keep the stored one")
     _requireUnprotectedAppMutation(id, 'edit')
     def nativeApp = getAppByAppId(id)
     if (nativeApp?.id?.toString() != id.toString()) throw new IllegalArgumentException('appId must identify an installed app')
@@ -24785,11 +24784,6 @@ private Map _naUpdate(Long id, Map args) {
     List posted = []
     List notPosted = []
     try {
-        if (_rmIsEditableRuleType(nativeApp.appType?.namespace, nativeApp.appType?.name)) {
-            Map marked = [:]
-            Map refusal = _rmHealthRefusal(id, _rmCheckRuleHealth(id.toInteger(), marked), marked, 'hub_set_native_app')
-            if (refusal) return refusal
-        }
         backup = _nfBackup(id, nativeApp, page, 'pre-native-update')
         Map context
         String root = null
@@ -24908,7 +24902,7 @@ A button_rule takes args:{appType:"button_rule",controllerId,buttonNumber,event}
 
 operation:"update" with args:{fields:{input name:value},page?} opens the page (the default page, or page), sets the fields and presses that page's Done. hub_get_app_config shows a page's inputs, their values and, under page.hrefs, the pages it links to. A sub-page's Done returns to the root page, whose Done then commits the app and re-initializes it, as the browser's Done does; learning the root page's name renders the app's default page first, so a stateful wizard whose default page resets its progress is driven with operation:'form' and open.from instead. The read-back renders the page that was written. A page that names both a next and a done page has that Done pressed, which the hub answers by saving and rendering the page again (committed:false). A submitOnChange input posts the page first, as the browser does, and the Done is pressed on the page that post renders; if that page asks for a required input it revealed, the call stops before the Done, reports partial and says what was saved. Inputs not given keep their stored values; unset inputs with a page default save that default (defaultsPosted). Device inputs take device IDs (a list for a multiple input) or the {id:label} map hub_get_app_config returns; a multi-select enum takes a list; a mode input takes mode IDs as the page's options list them. A field the page does not render, a button, a disabled input, a bad value or device ID, or a required input left empty is refused before anything is written. An input that appears only after another choice needs that choice saved by an earlier update, or a form workflow. The result reports fieldsApplied and fieldsNotLanded (with success:false) from one read-back after the Done, and committed:false when the app's own Done did not run: with a note when the page renders none, and with success:false and the reason as error when the hub rendered the page again instead of accepting the Done (fieldsApplied still lists what it stored). A written input that the page no longer renders after the save, and that the app did not store, is listed under fieldsConsumed without failing the call: the app's own code used the value (a table editor adding a row, for one), so read the page to see the effect.
 
-An update of a Rule Machine rule or Button Rule first reads its health and, before any backup or write, refuses one that is already broken, or whose broken flag, compiled state or marked rows cannot be read: broken and checkErrors say why, plus brokenRows for a broken rule. Repair a broken rule with operation:"form" or in the Hubitat UI; read an unreadable one again with hub_get_rule. Each update then takes a recovery point, before it renders any page: an exact export for a Rule Machine rule, otherwise a File Manager baseline of the app, reused for one hour unless every-write backups are on, and none while pre-edit backups are off. backup.backupKey restores it with hub_restore_backup.
+Each update first takes a recovery point, before it renders any page: an exact export for a Rule Machine rule, otherwise a File Manager baseline of the app, reused for one hour unless every-write backups are on, and none while pre-edit backups are off. backup.backupKey restores it with hub_restore_backup.
 
 ### form
 
@@ -26500,8 +26494,22 @@ Map toolUpdateRuleDocument(Map args) {
         _nrHandle(id)
         if (getAppByAppId(id)?.disabled == true) throw new IllegalArgumentException('Enable the native rule before editing its document')
         Map marked = [:]
-        Map refusal = _rmHealthRefusal(id, _rmCheckRuleHealth(id as Integer, marked), marked, 'hub_set_rule')
-        if (refusal) return refusal
+        Map beforeHealth = _rmCheckRuleHealth(id as Integer, marked)
+        if (beforeHealth.broken == true) {
+            String rows = beforeHealth.brokenRows ? ': ' + beforeHealth.brokenRows.collect { "${it.kind} ${it.id}" + (it.text ? " ('${it.text}')" : '') }.unique().join('; ') : ''
+            return [success: false, partial: false, ruleId: id, broken: true, brokenRows: beforeHealth.brokenRows, checkErrors: beforeHealth.checkErrors,
+                error: "Rule ${id} is already broken${rows}; no change was written.".toString(),
+                note: "Repair the broken rows first: open the rule with hub_set_rule(operation:'form') or in the Hubitat UI and replace or remove what refers to the missing device or variable, then retry. hub_get_rule lists the broken rows; see hub_get_tool_guide(section='set_rule_reference').".toString()]
+        }
+        boolean unread = beforeHealth.broken == null || beforeHealth.disabledActions == null || beforeHealth.brokenRows == null || !marked.containsKey('rows')
+        if (unread) {
+            String why = beforeHealth.broken == null ? "broken flag could not be read before the write, so whether it is already broken is unknown" :
+                beforeHealth.disabledActions == null ? "compiled state could not be read before the write, so it is not known to be intact" :
+                "marked rows could not be read before the write, so a newly marked row would go unnoticed"
+            return [success: false, partial: false, ruleId: id, broken: beforeHealth.broken, checkErrors: beforeHealth.checkErrors,
+                error: "Rule ${id}'s ${why}; no change was written.".toString(),
+                note: "checkErrors says why. Check that the hub answers with hub_get_info, then read the rule with hub_get_rule: send the update once its health reads broken:false and lists disabledActions and brokenRows. If it stays unreadable, check the rule in the Hubitat UI or with hub_set_rule(operation:'form') before editing it. See hub_get_tool_guide(section='set_rule_reference')."]
+        }
         try { _ndPreflight(id, changes, marked) }
         catch (Exception failure) { return [success: false, partial: false, ruleId: id, error: failure.message?.toString()] }
         Map backup
@@ -28761,7 +28769,9 @@ def _handleMcpRequestBody() {
         jsonResponse = groovy.json.JsonOutput.toJson(response)
     }
     boolean cloudResponse = _isCloudRequest()
-    def maxResponseSize = cloudResponse ? 99500 : hubResponseCapBytes() - 7072
+    boolean toolsListResponse = requestBody instanceof Map && requestBody.method == "tools/list"
+    int hubGuardBytes = hubResponseCapBytes() - 7072
+    def maxResponseSize = (cloudResponse && !toolsListResponse) ? 99500 : hubGuardBytes
     def responseBytes = jsonResponse.length() > (maxResponseSize - 8000) ? jsonResponse.getBytes("UTF-8").length : jsonResponse.length()
     if (cloudResponse && responseBytes <= maxResponseSize && responseBytes * 2 > _relayMessageLimitBytes()) {
         int relayBytes = groovy.json.JsonOutput.toJson(jsonResponse).getBytes("UTF-8").length
@@ -28776,7 +28786,7 @@ def _handleMcpRequestBody() {
         def errResp = jsonRpcError(
             echoId,
             -32603,
-            "Response too large (${responseBytes} bytes exceeds the ${maxResponseSize}-byte limit ${_isCloudRequest() ? 'of the cloud relay' : 'under the hub\'s 128 KiB cap'}). Try requesting less data or use a more specific query."
+            "Response too large (${responseBytes} bytes exceeds the ${maxResponseSize}-byte limit ${maxResponseSize != hubGuardBytes ? 'of the cloud relay' : 'under the hub\'s 128 KiB cap'}). Try requesting less data or use a more specific query."
         )
         jsonResponse = groovy.json.JsonOutput.toJson(errResp)
         httpStatus = null
@@ -35243,7 +35253,7 @@ Map _rmCheckRuleHealth(Integer appId, Map marked = null) {
     if (labelHint) issues << "label contains *BROKEN* marker, a hint that the rule has a malformed trigger or action; no broken verdict could be read to confirm it".toString()
     boolean rmBroken = result.ruleFormat == "rm" && result.broken == true
     if (rmBroken) issues << "Rule Machine marks this rule broken: a trigger, condition or action refers to something that is gone; brokenRows lists the rows its page marks."
-    else if (result.brokenRows) issues << "Rule Machine marks ${result.brokenRows.size()} row(s) on the rule's page (brokenRows) but does not call the rule broken; the rule can still be updated.".toString()
+    else if (result.brokenRows) issues << "Rule Machine marks ${result.brokenRows.size()} row(s) on the rule's page (brokenRows) but does not call the rule broken; an update that marks no new row is allowed.".toString()
     if (compiled != null) {
         result.disabledActions = _rmDisabledRowIds(compiled, "disabledActions", checkErrors)
         result.disabledTriggers = _rmDisabledRowIds(compiled, "disabledTriggers", checkErrors)
@@ -35277,25 +35287,6 @@ Map _rmCheckRuleHealth(Integer appId, Map marked = null) {
     result.unreadable = !read
     result.ok = read && issues.isEmpty() && checkErrors.isEmpty() && result.broken != true && result.validationErrors.isEmpty()
     return result
-}
-Map _rmHealthRefusal(Long id, Map beforeHealth, Map marked, String tool) {
-    if (!(tool in ['hub_set_rule', 'hub_set_native_app'])) throw new IllegalStateException("No rule health refusal is defined for ${tool}".toString())
-    boolean document = tool == 'hub_set_rule'
-    String section = document ? 'set_rule_reference' : 'set_native_app_reference'
-    if (beforeHealth.broken == true) {
-        String rows = beforeHealth.brokenRows ? ': ' + beforeHealth.brokenRows.collect { "${it.kind} ${it.id}" + (it.text ? " ('${it.text}')" : '') }.unique().join('; ') : ''
-        return [success: false, partial: false, (document ? 'ruleId' : 'appId'): id, broken: true, brokenRows: beforeHealth.brokenRows, checkErrors: beforeHealth.checkErrors,
-            error: "Rule ${id} is already broken${rows}; no change was written.".toString(),
-            note: "Repair the broken rows first: open the rule with ${tool}(operation:'form') or in the Hubitat UI and replace or remove what refers to the missing device or variable, then retry. hub_get_rule lists the broken rows; see hub_get_tool_guide(section='${section}').".toString()]
-    }
-    boolean unread = beforeHealth.broken == null || beforeHealth.disabledActions == null || beforeHealth.brokenRows == null || !marked.containsKey('rows')
-    if (!unread) return null
-    String why = beforeHealth.broken == null ? "broken flag could not be read before the write, so whether it is already broken is unknown" :
-        beforeHealth.disabledActions == null ? "compiled state could not be read before the write, so it is not known to be intact" :
-        "marked rows could not be read before the write, so the rule's health is not known"
-    [success: false, partial: false, (document ? 'ruleId' : 'appId'): id, broken: beforeHealth.broken, checkErrors: beforeHealth.checkErrors,
-        error: "Rule ${id}'s ${why}; no change was written.".toString(),
-        note: "checkErrors says why. Check that the hub answers with hub_get_info, then read the rule with hub_get_rule: send the update once its health reads broken:false and lists disabledActions and brokenRows. If it stays unreadable, check the rule in the Hubitat UI or with ${tool}(operation:'form') before editing it. See hub_get_tool_guide(section='${section}').".toString()]
 }
 private Map _rmCollectInputSchema(Map configPage) {
     def schema = [:]
@@ -35515,7 +35506,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "5.4.0"
+    return "5.4.2"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
@@ -35962,6 +35953,10 @@ Read-only diagnostics tool. Beyond the default payload (model, firmware, uptime,
 **Hardware identity (part of the default payload):**
 - `model` — the hub HARDWARE model string (e.g. "C-7", "C-8 Pro"), read from /hub/details/json (hardwareVersion). Null if that read fails or hardwareVersion is missing or blank — never a placeholder.
 - `platformHardwareId` — the raw internal platform id (e.g. "000D"). It is the same on different hub models, so it is NOT the model.
+
+**After a reboot, and the self-deploy record:**
+- Right after a reboot the hub can take a few minutes to answer its internal reads: `model` may be null, readings such as `freeMemoryKB` missing or "unavailable", and the first call may fail. When `uptimeSeconds` is under about 300, wait and read again.
+- `lastSelfDeploy` (once one has run) — the last attempt to update this server's own code through its own tools (hub_update_package, hub_update_app on this app, hub_restore_backup), with `at` and `ageMs`. Check `success`/`error`; `status: "saving"` means the compile is still running, and `assumed: true` that the hub's answer was lost, so `success` is inferred until `confirmedVersion` appears or the source is read back. The previous record stays until the new attempt is recorded, so note `at` before an update and wait for a later one (hub_update_package: match its `requestId`). An update through Hubitat Package Manager or the hub UI is not recorded, so the record can be older than the running code; `mcpServerVersion` is the running version.
 
 **Always returned (regardless of the flags below):**
 - `platformUpdate` — the pending hub FIRMWARE/platform update (see the hub_update_firmware entry above, which installs it). On firmware 2.5.2.129 and later, which dropped the pending-update flag, `available` comes from the hub's PLATFORM_UPDATE_AVAILABLE alert, or from the platform's latest-version check when that alert is absent or dismissed (true only when that version is newer than the running one); it is null when the hub data is unreadable or neither answers.
@@ -36725,7 +36720,7 @@ Every action on a Rule Machine rule clicks the rule's own page button (`runActio
 - `eventSubscriptionCount` and `scheduledJobCount` count the app's live subscriptions and scheduled jobs from the same read; the lists themselves come from hub_get_app_config(includeStatus=true).
 - A value the hub does not return reads null.
 
-`ok:true` means everything was read and nothing is wrong. `ok:false` with `unreadable:false` means `issues` names a problem or `checkErrors` names a read that failed, leaving part of the rule unchecked; `unreadable:true` means nothing could be read, which is not evidence of breakage. A `checkErrors` entry is not evidence about the rule either. A Rule Machine rule whose `broken` could not be read always has a `checkErrors` entry, so `broken:null` never reads `ok:true`; hub_set_rule(operation='update') and hub_set_native_app(operation='update') refuse a rule with `broken:null`, whose compiled state went unread (`disabledActions:null`), or whose marked rows went unread (`brokenRows:null`), before any backup or write. A structural issue is expected while a block is built across several calls; finish it with a hub_set_rule(operation='update') terminator change, and compare with hub_get_rule(sections=['actions']) before considering a restore. hub_set_rule(operation='update') and hub_set_native_app(operation='update') refuse a rule that is already broken, before any backup or write; one with marked rows that is not broken can be updated (see set_rule_reference).
+`ok:true` means everything was read and nothing is wrong. `ok:false` with `unreadable:false` means `issues` names a problem or `checkErrors` names a read that failed, leaving part of the rule unchecked; `unreadable:true` means nothing could be read, which is not evidence of breakage. A `checkErrors` entry is not evidence about the rule either. A Rule Machine rule whose `broken` could not be read always has a `checkErrors` entry, so `broken:null` never reads `ok:true`; hub_set_rule(operation='update') refuses a rule with `broken:null`, whose compiled state went unread (`disabledActions:null`), or whose marked rows went unread (`brokenRows:null`), before any backup or write. A structural issue is expected while a block is built across several calls; finish it with a hub_set_rule(operation='update') terminator change, and compare with hub_get_rule(sections=['actions']) before considering a restore. hub_set_rule(operation='update') refuses a rule that is already broken, before any backup or write; one with marked rows that is not broken can be updated (see set_rule_reference).
 
 ### hub_delete_native_app
 
