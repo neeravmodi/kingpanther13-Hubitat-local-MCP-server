@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * with a built-in custom rule engine for creating automations via Claude.
  *
- * Version: 5.4.3 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 5.4.5 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -18984,7 +18984,7 @@ A transport drop can lose the response while the hub still commits this write; v
                     appId: [type: "string", description: "Installed-app ID (decimal). From hub_list_apps (scope='instances'), hub_list_rules, or the numeric id in the Hubitat UI URL (/installedapp/configure/<id>)."],
                     pageName: [type: "string", description: "The page to read instead of the default page: a page.hrefs[].page name from a page of this app already read."],
                     includeSettings: [type: "boolean", description: "Include the raw app-internal settings key-value map (default false). Set true only for power-user inspection.", default: false],
-                    includeStatus: [type: "boolean", description: "Also return the app's App Status lists: appState (the app's stored state as [{name, value}], credential-named values redacted), eventSubscriptions and scheduledJobs, whose map data is masked by key name and string data shown as stored, a secret URL query value masked (default false). Works with summary=true. Lists too large for one response come back cut, with statusTruncated=true.", default: false],
+                    includeStatus: [type: "boolean", description: "Also return the app's App Status lists: appState (the app's stored state as [{name, value}], credential-named values redacted), eventSubscriptions and scheduledJobs, whose map data is masked by key name and string data shown as stored, a credential-named URL query value masked (default false). Works with summary=true. Lists too large for one response come back cut, with statusTruncated=true.", default: false],
                     summary: [type: "boolean", description: "Fast identity-only read: returns the thin app record (id, name, type, disabled, user) and the type's namespace, no config page; pageName/includeSettings ignored.", default: false]
                 ],
                 required: ["appId"]
@@ -19593,28 +19593,10 @@ def toolUpdateMcpSettings(args) {
     if (!args.settings || !(args.settings instanceof Map) || args.settings.isEmpty()) {
         throw new IllegalArgumentException("settings must be a non-empty map of {settingName: newValue}, or pass clientToken instead")
     }
-    def allowedSettings = [
-        "mcpLogLevel":            "enum",
-        "debugLogging":           "bool",
-        "maxCapturedStates":      "number",
-        "loopGuardMax":           "number",
-        "loopGuardWindowSec":     "number",
-        "enableRead":             "bool",
-        "enableCustomRuleEngine": "bool",
-        "useGateways":            "bool",
-        "enableMandatoryBPS":     "bool",
-        "bypassDeviceAllowlist":  "bool",
-        "maxConcurrentWrites":    "number",
-        "backupBeforeRuleEdits":  "bool",
-        "backupEveryRuleWrite":   "bool",
-        "backupBudgetMb":         "number",
-        "enableLocalAccess":      "bool",
-        "enableCloudAccess":      "bool",
-        "redactAccessTokens":     "bool",
-        "redactCredentials":      "bool"
-    ]
-    def allowedKeyNames = ((allowedSettings.keySet() + ["selectedDevices"]) as List).sort()
+    Set blocked = _mcpSettingsBlocked()
+    Map inputs = null
     def updates = [:]
+    def types = [:]
     def previous = [:]
     boolean hasDeviceScope = false
     def deviceScopeRaw = null
@@ -19625,31 +19607,21 @@ def toolUpdateMcpSettings(args) {
             deviceScopeRaw = value
             return
         }
-        if (!allowedSettings.containsKey(keyStr)) {
-            throw new IllegalArgumentException("Setting '${keyStr}' is not allowed for self-modification via hub_update_mcp_settings. Allowed: ${allowedKeyNames.join(', ')}")
+        if (blocked.contains(keyStr)) {
+            throw new IllegalArgumentException("Setting '${keyStr}' can only be changed on the MCP Rule Server app page in the hub UI. Blocked here: ${(blocked as List).sort().join(', ')}.")
         }
-        def coerced = coerceSettingValue(keyStr, value, allowedSettings.get(keyStr))
-        if (keyStr == "mcpLogLevel" && !getLogLevels().contains(coerced)) {
-            throw new IllegalArgumentException("Setting 'mcpLogLevel' must be one of ${getLogLevels()}, got: ${coerced}")
+        if (inputs == null) inputs = _mcpSettingInputs()
+        Map input = inputs.get(keyStr) instanceof Map ? inputs.get(keyStr) as Map : null
+        if (input == null || input.type == "button") {
+            def known = (inputs.findAll { k, v -> v?.type != "button" && !blocked.contains(k) }.keySet() as List).sort()
+            throw new IllegalArgumentException("'${keyStr}' is not a setting on the MCP Rule Server app's pages. A setting the page shows only while another is on appears once that one is set. Settings: ${known.join(', ')}.")
         }
-        if (keyStr == "maxConcurrentWrites") {
-            BigDecimal numeric = coerced as BigDecimal
-            if (numeric < 0 || numeric > 100 || numeric.remainder(BigDecimal.ONE) != BigDecimal.ZERO) {
-                throw new IllegalArgumentException("Setting 'maxConcurrentWrites' must be an integer between 0 and 100 (0 disables the cap), got: ${coerced}")
-            }
-            coerced = numeric.intValue()
-        }
-        if (keyStr == "backupBudgetMb") {
-            BigDecimal numeric = coerced as BigDecimal
-            if (numeric < 1 || numeric > ITEM_BACKUP_MAX_BUDGET_MB || numeric.remainder(BigDecimal.ONE) != BigDecimal.ZERO) {
-                throw new IllegalArgumentException("Setting 'backupBudgetMb' must be a whole number of MB from 1 to ${ITEM_BACKUP_MAX_BUDGET_MB}, got: ${coerced}")
-            }
-            coerced = numeric.intValue()
-        }
+        def coerced = coerceSettingValue(keyStr, value, input)
         String ownTransportKey = _isCloudRequest() ? "enableCloudAccess" : "enableLocalAccess"
         if (keyStr == ownTransportKey && coerced == false) {
             throw new IllegalArgumentException("Refusing to set '${keyStr}' to false over the connection it controls: this request arrived through it, so the change would lock this client out. Turn it off from the other connection or the MCP Rule Server app page on the hub.")
         }
+        types.put(keyStr, input.type.toString())
         previous.put(keyStr, settings?.get(keyStr))
         updates.put(keyStr, coerced)
     }
@@ -19669,20 +19641,21 @@ def toolUpdateMcpSettings(args) {
         if (key == "mcpLogLevel") {
             toolSetLogLevel([level: value.toString()])
         } else {
-            app.updateSetting(key, [type: allowedSettings.get(key), value: value])
+            app.updateSetting(key, [type: types.get(key), value: value])
         }
     }
+    if (updates.containsKey("retainReportErrors") && updates.retainReportErrors != true) atomicState.remove("reportErrors")
     mcpLog("warn", "developer-mode", "hub_update_mcp_settings: applied=${updates}")
     if (hasDeviceScope) {
         mcpLog("warn", "developer-mode", "hub_update_mcp_settings selectedDevices: applied mode=${deviceScopeResult.mode} authorizedCount=${deviceScopeResult.resultIds.size()}")
     }
     def updateCount = updates.size() + (hasDeviceScope ? 1 : 0)
     def settingWord = updateCount == 1 ? "setting" : "settings"
-    def schemaAffectingKeys = ["enableRead", "enableCustomRuleEngine", "useGateways"] as Set
+    def schemaAffectingKeys = ["enableRead", "enableCustomRuleEngine", "useGateways", "enableHubToolNumber", "hubToolNumber"] as Set
     def touchedSchemaKey = updates.keySet().any { schemaAffectingKeys.contains(it) }
     def message = "Updated ${updateCount} ${settingWord}."
     if (touchedSchemaKey) {
-        message += " MCP clients (Claude Code, etc.) may need to reconnect to refresh cached tool schemas if you toggled an enable* flag or useGateways."
+        message += " MCP clients (Claude Code, etc.) may need to reconnect to refresh cached tool schemas: this change reshapes the tool list."
     }
     def result = [
         success: true,
@@ -19832,10 +19805,25 @@ private Map _validateMcpDeviceScope(scopeValue) {
         message: "MCP device-access scope updated (mode=${mode}): ${resultIds.size()} ${dw(resultIds.size())} authorized, ${added.size()} ${dw(added.size())} added, ${removed.size()} ${dw(removed.size())} removed. Device visibility changed -- MCP clients may need to reconnect to refresh which devices are exposed."
     ]
 }
-private coerceSettingValue(String key, value, String type) {
+private Set _mcpSettingsBlocked() {
+    return ["enableWrite", "enableDeveloperMode", "disabled_tools", "disabled_gateways",
+            "protectedAppIds", "enforceOriginValidation", "additionalAllowedOrigins"] as Set
+}
+private Map _mcpSettingInputs() {
+    Map inputs = [:]
+    Integer appId = app.id as Integer
+    [null, "advancedOverridesPage"].each { String page ->
+        (_rmFetchConfigJson(appId, page)?.configPage?.sections ?: []).each { section ->
+            (section?.input ?: []).each { input -> if (input?.name) inputs.put(input.name.toString(), input) }
+        }
+    }
+    return inputs
+}
+private coerceSettingValue(String key, value, Map input) {
     if (value == null) {
         throw new IllegalArgumentException("Setting '${key}' value cannot be null")
     }
+    String type = input.type?.toString()
     switch (type) {
         case "bool":
             if (value instanceof Boolean) return value
@@ -19844,16 +19832,39 @@ private coerceSettingValue(String key, value, String type) {
             if (s == "false") return false
             throw new IllegalArgumentException("Setting '${key}' expects a boolean (true/false), got: ${_describeValueForError(value)}")
         case "number":
-            if (value instanceof Number) return value
+        case "decimal":
             def s = value.toString()
-            if (s.isInteger()) return s.toInteger()
-            if (s.isLong()) return s.toLong()
-            if (s.isBigDecimal()) return s.toBigDecimal()
-            throw new IllegalArgumentException("Setting '${key}' expects a number, got: ${_describeValueForError(value)}")
+            if (!(value instanceof Number) && !s.isBigDecimal()) {
+                throw new IllegalArgumentException("Setting '${key}' expects a number, got: ${_describeValueForError(value)}")
+            }
+            BigDecimal n = s.toBigDecimal()
+            if (type == "number" && n.remainder(BigDecimal.ONE) != BigDecimal.ZERO) {
+                throw new IllegalArgumentException("Setting '${key}' expects a whole number, got: ${s}")
+            }
+            def range = input.range?.toString()?.split(/\.\./)
+            if (range?.size() == 2 && range.every { it.isBigDecimal() } && (n < range[0].toBigDecimal() || n > range[1].toBigDecimal())) {
+                throw new IllegalArgumentException("Setting '${key}' must be from ${range[0]} to ${range[1]}, got: ${s}")
+            }
+            return type == "number" ? (n.abs() <= Integer.MAX_VALUE ? n.intValue() : n.longValue()) : n
         case "enum":
+            List allowed = (input.options ?: []).collect { it instanceof Map ? it.keySet() : [it] }.flatten()*.toString()
+            List chosen = input.multiple == true ? (value instanceof List ? value : [value])*.toString() : [value.toString()]
+            def bad = chosen.findAll { !allowed.contains(it) }
+            if (bad || (input.multiple != true && value instanceof List)) {
+                throw new IllegalArgumentException("Setting '${key}' must be ${input.multiple == true ? 'a list of' : 'one of'}: ${allowed.join(', ')}; got: ${_describeValueForError(value)}")
+            }
+            return input.multiple == true ? chosen : chosen[0]
+        case "text":
+        case "textarea":
+        case "string":
+        case "email":
+        case "phone":
+            if (value instanceof Map || value instanceof List) {
+                throw new IllegalArgumentException("Setting '${key}' expects text, got: ${_describeValueForError(value)}")
+            }
             return value.toString()
         default:
-            return value
+            throw new IllegalArgumentException("Setting '${key}' is a ${type} input, which this tool cannot write. Change it on the MCP Rule Server app page.")
     }
 }
 def getPackageSourceBase() {
@@ -20299,7 +20310,7 @@ def _getAllToolDefinitions_partSelfAdmin() {
             inputSchema: [
                 type: "object",
                 properties: [
-                    settings: [type: "object", description: "Map of setting key → new value[[FLAT_TRIM]] (e.g. {\"mcpLogLevel\":\"warn\",\"enableCustomRuleEngine\":true})[[/FLAT_TRIM]]. Unlisted keys are rejected. bypassDeviceAllowlist (bool, default OFF): DANGEROUS escape hatch — when ON native device reads, writes, commands, inventory, health, dependents, swaps and replacements reach ANY hub device by id, IGNORING selectedDevices. Allowlisted keys: mcpLogLevel, debugLogging, maxCapturedStates, loopGuardMax, loopGuardWindowSec, enableRead, enableCustomRuleEngine, useGateways, enableMandatoryBPS, bypassDeviceAllowlist, maxConcurrentWrites, backupBeforeRuleEdits, backupEveryRuleWrite, backupBudgetMb, enableLocalAccess, enableCloudAccess, redactAccessTokens, redactCredentials, selectedDevices.[[FLAT_TRIM]] enableLocalAccess / enableCloudAccess (bool): allow requests over the LAN / Hubitat cloud endpoint; a call cannot turn off the connection it arrived on.[[/FLAT_TRIM]] mcpLogLevel: debug|info|warn|error. maxConcurrentWrites: integer 0-100[[FLAT_TRIM]] (default 2; 0 disables the server-side all-write concurrency cap)[[/FLAT_TRIM]]. backupBeforeRuleEdits (bool, default ON): take one fresh snapshot per native rule edit batch or form workflow. backupEveryRuleWrite (bool, default OFF): take a fresh snapshot before every edit instead of reusing the app's snapshot from the last hour.[[FLAT_TRIM]] backupBudgetMb: whole number of MB from 1 to 1000000 (default 10): code and rule backups are evicted only when together they exceed it, oldest first across every item, and only the backup being taken and an active restore target are kept; see hub_get_tool_guide(section='backup').[[/FLAT_TRIM]][[FLAT_TRIM]] bypassDeviceAllowlist is independent of Developer Mode.[[/FLAT_TRIM]] selectedDevices = the device-access scope[[FLAT_TRIM]]: {mode:replace|add|remove, ids:[device id strings]}; a bare array is shorthand for a destructive replace[[/FLAT_TRIM]] — see hub_get_tool_guide(section='hub_admin_write_system') for per-mode semantics."],
+                    settings: [type: "object", description: "Map of setting key → new value[[FLAT_TRIM]] (e.g. {\"mcpLogLevel\":\"warn\",\"enableCustomRuleEngine\":true})[[/FLAT_TRIM]]. Any setting on the app's pages except enableWrite, enableDeveloperMode, disabled_tools, disabled_gateways, protectedAppIds, enforceOriginValidation and additionalAllowedOrigins; its type, range and options come from the page, and an unknown key is refused with the list of settings. bypassDeviceAllowlist (bool, default OFF): DANGEROUS escape hatch — when ON native device reads, writes, commands, inventory, health, dependents, swaps and replacements reach ANY hub device by id, IGNORING selectedDevices.[[FLAT_TRIM]] enableLocalAccess / enableCloudAccess (bool): allow requests over the LAN / Hubitat cloud endpoint; a call cannot turn off the connection it arrived on.[[/FLAT_TRIM]] mcpLogLevel: debug|info|warn|error. maxConcurrentWrites: integer 0-100[[FLAT_TRIM]] (default 2; 0 disables the server-side all-write concurrency cap)[[/FLAT_TRIM]]. backupBeforeRuleEdits (bool, default ON): take one fresh snapshot per native rule edit batch or form workflow. backupEveryRuleWrite (bool, default OFF): take a fresh snapshot before every edit instead of reusing the app's snapshot from the last hour.[[FLAT_TRIM]] backupBudgetMb: whole number of MB from 1 to 1000000 (default 10): code and rule backups are evicted only when together they exceed it, oldest first across every item, and only the backup being taken and an active restore target are kept; see hub_get_tool_guide(section='backup').[[/FLAT_TRIM]][[FLAT_TRIM]] bypassDeviceAllowlist is independent of Developer Mode.[[/FLAT_TRIM]] selectedDevices = the device-access scope[[FLAT_TRIM]]: {mode:replace|add|remove, ids:[device id strings]}; a bare array is shorthand for a destructive replace[[/FLAT_TRIM]] — see hub_get_tool_guide(section='hub_admin_write_system') for per-mode semantics."],
                     clientToken: [type: "object", description: "Per-client tokens, instead of settings: see hub_get_tool_guide(section='hub_admin_write_system').[[FLAT_TRIM]] {action: list|create|update|rotate|revoke, ...}. Shape: clientId (update/rotate/revoke), label (create), access? {tools: [names]|\"all\", read, write, local, cloud, toolNumber: main|none|0-9}. create and rotate return the new token; a new client starts with every grantable tool on and access narrows it.[[/FLAT_TRIM]]"],
                     confirm: [type: "boolean", description: "REQUIRED: must be true to confirm the operation"]
                 ],
@@ -26796,7 +26807,7 @@ Typed fields use exact native names containing # for the allocated ID, for examp
 
 Example changes: [{part:"action",value:{type:"messageActs",subtype:"getLogMsg",fields:[{name:"logmsg.#",type:"textarea",value:"Document action"}]}}]. Writes render the native trigger/action/main pages, check health, submit native Done, and read subscriptions plus a fresh document (without health: the write's own checks stand for it); a document too large to send with the result is left out (documentOmitted:true), so read it by section, and a receipt still too large keeps each change's part and success and counts the subscriptions and jobs (trimmed says so). These pages can mutate native state; a document read renders none of them.
 
-A read and a write's per-change results mask secrets as hub_get_rule does (a secret URL parameter, a lock code; no redacted flag on the sections; lockCodesNote and <section>Error as there). When a write's per-change results cannot be masked, each keeps only its part and success and resultsNote says why; the write's verdict and backup stand, so read the rule with hub_get_rule for its rows. A field or variable value that contains a marker from such a read, whole or inside a URL, is refused before anything is written: send the real value, or leave the field or variable out to keep the stored one.
+A read and a write's per-change results mask secrets as hub_get_rule does (a credential-named URL parameter, a lock code; no redacted flag on the sections; lockCodesNote and <section>Error as there). When a write's per-change results cannot be masked, each keeps only its part and success and resultsNote says why; the write's verdict and backup stand, so read the rule with hub_get_rule for its rows. A field or variable value that contains a marker from such a read, whole or inside a URL, is refused before anything is written: send the real value, or leave the field or variable out to keep the stored one.
 
 ## Native Rule Forms
 
@@ -26950,7 +26961,12 @@ private void _nfHtml(String html, Map controls, List unsupported) {
 private void _nfControl(Map controls, Map control) {
     String key = [control.name, control.value ?: '', control.stateAttribute ?: ''].collect { _nfEncode(it) }.join('|')
     control.controlId = key
-    if (controls.containsKey(key) && controls[key] != control) throw new IllegalStateException('Native form contains ambiguous controls')
+    Map known = controls[key]
+    if (known != null && control.kind == 'button' && known.kind == 'button' && known.findAll { it.key != 'title' } == control.findAll { it.key != 'title' }) {
+        if (control.title && !" / ${known.title} / ".contains(" / ${control.title} / ")) known.title = [known.title, control.title].findAll().join(' / ')
+        return
+    }
+    if (known != null && known != control) throw new IllegalStateException('Native form contains ambiguous controls')
     controls.put(key, control)
 }
 private Object _nfAppValue(Map model, boolean mode) {
@@ -27045,6 +27061,7 @@ private boolean _nfRuleMachine(Map model) {
     [type.name, model?.app?.name].any { _rmIsRuleAppType(type.namespace, it) }
 }
 private Map _nfContext(Long id, Map model, String from = null) {
+    Closure body = { wrapped ->
     if (model.app?.id?.toString() != id.toString() || !(model.configPage instanceof Map)) throw new IllegalStateException('Native response does not identify the requested app and classic form')
     Map page = model.configPage
     Map fields = [:], controls = [:]
@@ -27073,6 +27090,8 @@ private Map _nfContext(Long id, Map model, String from = null) {
     Map context = [appId: id, page: [name: page.name ?: '', title: _nfText(page.title)], fields: fields, controls: controls, messages: messages.unique(),
                    unsupported: unsupported.unique(), envelope: envelope, expires: now() + 300000L, ruleMachine: _nfRuleMachine(model)]
     context
+    }
+    body.call(null)
 }
 private String _nfReloadPath(Long id, Map context) {
     def crumbs = new groovy.json.JsonSlurper().parseText(java.net.URLDecoder.decode(context.envelope.pageBreadcrumbs.toString(), 'UTF-8'))
@@ -27214,7 +27233,7 @@ void _nfLocalSecrets(Long id, Map hidden) {
 private Map _nfPageMask(Long id, def nativeApp, Map lock, Map context, Map stored = null) {
     Map hidden = [:]
     String unread = null
-    boolean rm = _rmIsRuleAppType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)
+    boolean rm = context?.containsKey('ruleMachine') ? context.ruleMachine == true : _rmIsRuleAppType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)
     if (_rmIsEditableRuleType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)) {
         try { _nfLocalSecrets(id, hidden) }
         catch (Exception failure) {
@@ -28395,8 +28414,8 @@ def advancedOverridesPage() {
         section("Backup storage") {
             paragraph "Automatic code and rule backups live in File Manager. File Manager files use hub storage and count toward a full local backup's 100 MiB file limit; database backups leave them out. Backups are removed only when they exceed this budget together, oldest first across every item. Only the backup just taken and a restore in progress are never removed; an item's only backup goes when it is the oldest. When those alone exceed the budget nothing is removed, and the backups stay over it until a later backup's removal reaches them, oldest first."
             input "backupBudgetMb", "number", title: "Backup storage budget (MB)",
-                  description: "Total size of the automatic code and rule backups (default: 10; range 1 to 1000000, values outside it use the nearest end).",
-                  defaultValue: 10, required: false
+                  description: "Total size of the automatic code and rule backups (default: 10; 1 to 1000000).",
+                  defaultValue: 10, range: "1..${ITEM_BACKUP_MAX_BUDGET_MB}", required: false
         }
         section("Bug report error retention") {
             paragraph "Every MCP server error is already written to the hub's own Past Logs, which hub_report_issue reads. This option additionally keeps the ten newest errors in app state, so a bug report still includes them after they have rolled out of Past Logs. It costs an app-state write on every error, so it is off by default."
@@ -29118,13 +29137,14 @@ def _handleMcpRequestBody() {
     return render(renderArgs)
 }
 def _requestHeader(String name) {
+    boolean inRequest = requestStartedAt != null
     try {
         def headers = request?.headers
         if (!(headers instanceof Map)) {
-            _noteHeadersReadable(false)
+            if (inRequest) _noteHeadersReadable(false)
             return null
         }
-        _noteHeadersReadable(true)
+        if (inRequest) _noteHeadersReadable(true)
         String wanted = name?.toLowerCase()
         def hit = headers.find { k, v -> k?.toString()?.toLowerCase() == wanted }
         if (hit == null) return null
@@ -29132,7 +29152,7 @@ def _requestHeader(String name) {
         if (value instanceof List) value = value.isEmpty() ? null : value[0]
         return value == null ? null : value.toString().trim()
     } catch (Exception ignored) {
-        _noteHeadersReadable(false)
+        if (inRequest) _noteHeadersReadable(false)
         return null
     }
 }
@@ -35180,7 +35200,7 @@ private Object _appStateMasked(String name, Object value, String type = null, St
     value
 }
 private Map _appStatusLists(Object subscriptions, Object jobs) {
-    Map lists = _ruleSecretsMasked([eventSubscriptions: _appStateMasked('eventSubscriptions', subscriptions ?: []), scheduledJobs: _appStateMasked('scheduledJobs', jobs ?: [])], [names: [], codes: []])
+    Map lists = _ruleSecretsMasked([eventSubscriptions: _appStateMasked('eventSubscriptions', subscriptions ?: [], null, null, true), scheduledJobs: _appStateMasked('scheduledJobs', jobs ?: [], null, null, true)], [names: [], codes: []])
     _redactsAccessTokens() ? _redactAccessTokens(lists) : lists
 }
 private Map _ruleLockParams(Map settings) {
@@ -35841,7 +35861,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "5.4.3"
+    return "5.4.5"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
@@ -36406,14 +36426,17 @@ If the hub's Devices page cannot be read while validating a `replace` or `add`, 
 
 **`clientToken`** (instead of `settings`) -- manage per-client access tokens, the same operations as Advanced > Per-client access tokens on the app page. `{action: "list"}` returns every client with its `clientId`, `label`, `token` and `access`. `{action: "create", label, access?}` issues a token (firmware 2.5.2+; the label is 1-40 characters, no comma, unused) that starts with every grantable tool on, applies `access` if given, and returns the token plus its `localUrl` / `cloudUrl` (those carry the token in the query string, which proxies and client logs can record; where the client supports it, send the token as an `Authorization: Bearer` header instead, which both endpoints accept). `{action: "update", clientId, access}` changes a client's access, `{action: "rotate", clientId}` issues it a new token (the old one is refused at once) and `{action: "revoke", clientId}` removes it. `list` also reports `untrackedTokens`, tokens the hub accepts that belong to no client (left by two token changes racing); they are refused, and `{action: "revokeUntracked"}` revokes them. With `redactAccessTokens` on, every token this returns is masked. `access` takes any of `tools` (a list of tool names, or `"all"`; the main-token-only tools cannot be granted, and `hub_get_tool_guide` / `hub_search_tools` are always included), `read`, `write`, `local`, `cloud` (booleans; they can only narrow the main-page settings) and `toolNumber` (`main`, `none` or a digit). A bad `access` map is refused before anything changes. Only the main token reaches this tool, so the tokens it returns give nothing the caller lacks; treat them as secrets all the same.
 
-**Deliberately NOT allowlisted:**
+**Which settings.** Every setting on the app's main and Advanced pages can be written, with the type, range and options the page gives it, except these, which stay UI-only:
 - `enableWrite` -- would disable this tool's own write path mid-session.
 - `enableDeveloperMode` -- lockout protection; must stay UI-only to disable.
 - `disabled_tools` / `disabled_gateways` -- could self-disable this tool.
+- `protectedAppIds`, `enforceOriginValidation`, `additionalAllowedOrigins` -- protections an agent must not weaken.
 
-**Schema refresh / reconnect.** Changing an `enable*` toggle or `useGateways` reshapes `tools/list`; changing `selectedDevices` changes which devices are visible. So MCP clients may need to reconnect to refresh cached schemas / device visibility.
+A setting the page shows only while another is on (`hubToolNumber` under `enableHubToolNumber`) is accepted once that one is on.
 
-**Gating.** Requires Developer Mode, which is the "Enable Developer Mode Tools" toggle (default OFF, can only be turned off in the Hubitat UI). It also requires the Write master, `confirm=true` and a backup <24h. Each successful write is logged at WARN for audit. On "Developer Mode tools are disabled", direct the user to that toggle in the MCP app settings. The accepted keys are listed in the `settings` parameter description; any other key is rejected.
+**Schema refresh / reconnect.** Changing `enableRead`, `enableCustomRuleEngine`, `useGateways` or the tool-name digit reshapes `tools/list`; changing `selectedDevices` changes which devices are visible. So MCP clients may need to reconnect to refresh cached schemas / device visibility.
+
+**Gating.** Requires Developer Mode, which is the "Enable Developer Mode Tools" toggle (default OFF, can only be turned off in the Hubitat UI). It also requires the Write master, `confirm=true` and a backup <24h. Each successful write is logged at WARN for audit. On "Developer Mode tools are disabled", direct the user to that toggle in the MCP app settings. A key that is not a setting on those pages is refused with the list of settings.
 
 ### hub_get_hub_mesh
 
@@ -36476,7 +36499,7 @@ Deploys every declared library bundle + app from the manifest at `ref`, saving t
 
 **selectedDevices** is the MCP device-access scope. Pass {"mode":"replace"|"add"|"remove", "ids":[<device id strings>], "allowEmpty":<bool>} -- or a bare array as shorthand for replace ({"selectedDevices":["42","108"]} == {mode:"replace", ids:["42","108"]}). 'replace' sets the authorized set to exactly ids; 'add' unions ids with the current set (safest for "grant one device" -- no need to re-enumerate the whole list); 'remove' subtracts ids. For replace/add every id is validated against the full hub device list (discover ids via hub_list_devices(scope='all'), each carries an mcpAuthorized flag) -- one unknown id rejects the whole batch and nothing is written; 'remove' does not validate (removing an absent/since-deleted id is a no-op). Refuses to empty the scope unless allowEmpty:true.
 
-**Deliberately NOT allowlisted** by hub_update_mcp_settings: enableWrite (would disable this tool's own write path mid-session), enableDeveloperMode (lockout protection -- must stay UI-only to disable), disabled_tools/disabled_gateways (could self-disable this tool).
+**UI-only settings** (hub_update_mcp_settings refuses them): enableWrite (would disable this tool's own write path mid-session), enableDeveloperMode (lockout protection -- must stay UI-only to disable), disabled_tools/disabled_gateways (could self-disable this tool), protectedAppIds, enforceOriginValidation and additionalAllowedOrigins (protections an agent must not weaken).
 ''',
         virtual_devices: '''## Virtual Device Types
 
