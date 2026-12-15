@@ -7378,11 +7378,10 @@ private Map _deleteOwnerJobs(Map args, String idKey) {
         long readBackAt = after.at as long
         Map split = (before.keys as List).groupBy { String k ->
             if (afterKeys.contains(k)) return "left"
+            if (out.requestError != null) return (after.ids as List).contains(k.substring(0, k.lastIndexOf("|"))) ? "left" : "unsure"
             int bar = k.lastIndexOf("|")
             Long due = _parseSinceArg(k.substring(bar + 1))?.time
-            boolean mayHaveRun = due == null || due <= readBackAt
-            if ((after.ids as List).contains(k.substring(0, bar))) return mayHaveRun ? "left" : "gone"
-            return out.requestError != null && mayHaveRun && k.startsWith("${prefix}Once.") ? "unsure" : "gone"
+            return (after.ids as List).contains(k.substring(0, bar)) && (due == null || due <= readBackAt) ? "left" : "gone"
         }
         out.deletedJobIds = (split.gone ?: []).collect { it.substring(0, it.lastIndexOf("|")) }
         out.remainingJobIds = (split.left ?: []).collect { it.substring(0, it.lastIndexOf("|")) }
@@ -7392,7 +7391,7 @@ private Map _deleteOwnerJobs(Map args, String idKey) {
                 out.unconfirmedJobIds = split.unsure.collect { it.substring(0, it.lastIndexOf("|")) }
             }
             String left = out.remainingJobIds ? "The hub still lists ${out.remainingJobIds.size()} of this ${type}'s jobs." :
-                "The jobs list no longer shows the one-time jobs in unconfirmedJobIds, which may have run on their own."
+                "The jobs list no longer shows the jobs in unconfirmedJobIds, but that does not prove this call deleted them."
             out.error = out.requestError != null ? "The delete request failed: ${out.requestError}. ${left}".toString() : left
             out.note = "Read ${check} to see what is left. The ${type} schedules jobs again only if its own code does, for example when its settings are saved."
             return out
@@ -37154,7 +37153,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 - Every mode but `mcp` needs `confirm: true`; none can be undone. `jobId`, `appId` and `deviceId` apply to `scheduledJobs` only.
 - `past` empties the hub's past log, and the hub then writes no new past-log rows until it reboots (hub_reboot(confirm=true)). To clear the past log and keep logging, use hub_reboot(confirm=true, purgeLogs=true) instead.
-- `scheduledJobs` takes exactly one of `jobId` (one job, like the Logs page's Delete button; system jobs cannot be deleted), `appId` or `deviceId` (every job of that app or device, a positive whole number as a string or an integer). The owner is guarded like the owner itself: a device outside this server's device access, a protected app, and for a per-client token the MCP app itself are refused. An owner with no listed jobs returns `success: false` and nothing is sent. Otherwise the jobs list is read before the delete (a read at most about 5 s old) and after it, and the result carries `deletedJobIds` and `remainingJobIds` (`success: false` while any remain). After a failed delete request, one-time jobs that are gone but may have run on their own are in `unconfirmedJobIds`, also with `success: false`. The hub deletes and lists jobs in separate requests, so a job that runs on its own or is scheduled in the seconds between the first read and the delete can be miscounted in `deletedJobIds`. A job listed again counts as remaining, except one whose next run time changed while its old one is still ahead: the owner scheduled that one again, so it counts as deleted. The app or device schedules jobs again only if its own code does, for example when its settings are saved. When the first read of the jobs list is still in progress nothing is sent: repeat the identical call promptly (within a few seconds). When the delete was sent but the list could not be read back, the result says so without `deletedJobIds`, listing in `jobIdsBefore` the jobs the delete targeted: do not repeat the delete; read hub_get_logs(mode='scheduledJobs') for that app or device a few seconds later, where an empty list confirms it.
+- `scheduledJobs` takes exactly one of `jobId` (one job, like the Logs page's Delete button; system jobs cannot be deleted), `appId` or `deviceId` (every job of that app or device, a positive whole number as a string or an integer). The owner is guarded like the owner itself: a device outside this server's device access, a protected app, and for a per-client token the MCP app itself are refused. An owner with no listed jobs returns `success: false` and nothing is sent. Otherwise the jobs list is read before the delete (a read at most about 5 s old) and after it, and the result carries `deletedJobIds` and `remainingJobIds` (`success: false` while any remain). After a failed delete request `success` is always `false` and `deletedJobIds` is empty: jobs no longer listed are in `unconfirmedJobIds`, because they may have run, or their owner may have removed them. The hub deletes and lists jobs in separate requests, so a job that runs on its own or is scheduled in the seconds between the first read and the delete can be miscounted in `deletedJobIds`. A job listed again counts as remaining, except one whose next run time changed while its old one is still ahead: the owner scheduled that one again, so it counts as deleted. The app or device schedules jobs again only if its own code does, for example when its settings are saved. When the first read of the jobs list is still in progress nothing is sent: repeat the identical call promptly (within a few seconds). When the delete was sent but the list could not be read back, the result says so without `deletedJobIds`, listing in `jobIdsBefore` the jobs the delete targeted: do not repeat the delete; read hub_get_logs(mode='scheduledJobs') for that app or device a few seconds later, where an empty list confirms it.
 - `appRuntimeStats` zeroes every app's App Stats busy time and returns this app's row before and after; section slow_ops explains the per-app load limiter it clears. `deviceRuntimeStats` zeroes every Device Stats row's total and count; the rows stay listed.
 
 ### hub_report_issue
