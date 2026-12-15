@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * with a built-in custom rule engine for creating automations via Claude.
  *
- * Version: 5.4.0 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 5.4.6 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -5539,7 +5539,7 @@ def toolGetDebugLogs(args) {
     if (ruleId) {
         logs = logs.findAll { it.ruleId == ruleId }
     }
-    if (patterns.single != null || patterns.list) {
+    if (patterns.list) {
         List fields = _logsSearchFields("mcp")
         logs = logs.findAll { _logsRowMatches(it as Map, fields, patterns) }
     }
@@ -6619,7 +6619,7 @@ private Map _hubReadSnapshot(Map query, Map args, Map deviceRead) {
                 throw new IllegalArgumentException("Device access changed during this read; start a fresh call.")
             }
             if (!(current instanceof Map) && deviceRead.fresh != true) {
-                throw new IllegalArgumentException("Device read snapshot expired or was lost; start a fresh call.")
+                throw new IllegalArgumentException("Background read snapshot expired or was lost; start a fresh call.")
             }
         }
         if (!(NATIVE_LOG_SNAPSHOTS[key] instanceof Map) && NATIVE_LOG_SNAPSHOTS.size() >= 8) {
@@ -6718,8 +6718,7 @@ def _runNativeLogFetchBody(Map job = [:]) {
             int bytes = text.getBytes("UTF-8").length
             int limit = _responseSizeLimitBytes()
             boolean fits = bytes <= limit
-            if (!fits) text = groovy.json.JsonOutput.toJson(
-                _responseTooLargeEnvelope(work.tool.toString(), bytes, limit))
+            if (!fits) text = groovy.json.JsonOutput.toJson(_responseTooLargeEnvelope(work.tool.toString(), bytes, limit, payload))
             result = [text: text, scope: work.scope, keys: fits && payload instanceof Map ? payload.keySet().collect { it.toString() } : null]
         } else {
             result = [text: hubInternalGet("/logs/past/json", job.query as Map, 30)]
@@ -6798,14 +6797,13 @@ private Map _logsPatterns(Map args) {
             throw new IllegalArgumentException("Invalid regex ${label} '${p}': ${e.message}")
         }
     }
-    List list = []
+    List list = args.pattern != null ? [compile("pattern", args.pattern)] : []
     (args.patterns ?: []).eachWithIndex { p, int i -> list << compile("patterns[${i}]", p) }
-    return [single: args.pattern != null ? compile("pattern", args.pattern) : null, list: list, all: patternMode == "all"]
+    return [list: list, all: patternMode == "all"]
 }
 private boolean _logsRowMatches(Map row, List fields, Map patterns) {
     List texts = fields.collect { row[it] == null ? "" : row[it].toString() }
     def hit = { java.util.regex.Pattern p -> texts.any { p.matcher(it).find() } }
-    if (patterns.single != null && !hit(patterns.single)) return false
     if (!patterns.list) return true
     return patterns.all ? patterns.list.every(hit) : patterns.list.any(hit)
 }
@@ -6821,10 +6819,10 @@ private Date _logsTimeArg(String name, value) {
         throw new IllegalArgumentException("${name} must be a string or epoch milliseconds")
     }
     String s = value.toString().trim()
-    String formats = "use a relative age like '30m', '2h' or '1d', a time like '2026-06-23 10:00:00' (hub time) or '2026-06-23T16:00:00Z', or epoch milliseconds"
-    def rel = s =~ /^(\d+)([mhd])$/
+    String formats = "use a relative age like '90s', '30m', '2h' or '1d', a time like '2026-06-23 10:00:00' (hub time) or '2026-06-23T16:00:00Z', or epoch milliseconds"
+    def rel = s =~ /^-?(\d+)([smhd])$/
     if (rel.matches()) {
-        long unitMs = [m: 60000L, h: 3600000L, d: 86400000L][rel.group(2)] as Long
+        long unitMs = [s: 1000L, m: 60000L, h: 3600000L, d: 86400000L][rel.group(2)] as Long
         if (rel.group(1).length() > 9 || rel.group(1).toLong() > (30L * 86400000L).intdiv(unitMs)) {
             throw new IllegalArgumentException("${name} exceeds the 30d cap (got '${s}'); use an ISO-8601 time for older bounds")
         }
@@ -7150,7 +7148,7 @@ private Map _pastLogs(Map args, Map query) {
         }
         entries << entry
     }
-    Map out = [mode: "past"] + _logsPage("past", entries, query + [patterns: [single: null, list: []], since: null, until: null, deviceId: null, appId: null])
+    Map out = [mode: "past"] + _logsPage("past", entries, query + [patterns: [list: []], since: null, until: null, deviceId: null, appId: null])
     out.total = rows.size()
     if (unparseable > 0) out.timeFilterUnparseable = unparseable
     if (fetchedAt != null) out.snapshot = [fetchedAt: fetchedAt, ageMs: Math.max(0L, now() - (fetchedAt as Long))]
@@ -8756,9 +8754,9 @@ def _getAllToolDefinitions_partDiagnostics() {
                     deviceId: [type: "string", description: "Numeric device id to scope past logs, stats or jobs to."],
                     appId: [type: "string", description: "Numeric app id, the same way."],
                     pattern: [type: "string", maxLength: 100, description: "Case-insensitive regex over the row's name, and its message, methodName, descriptionText or value where it has one; mcp: component and message. No backreferences."],
-                    patterns: [type: "array", items: [type: "string", maxLength: 100], description: "More regexes, combined by patternMode."],
+                    patterns: [type: "array", items: [type: "string", maxLength: 100], description: "More regexes. pattern counts as one more entry: a row is returned when any of them matches, or every one with patternMode all."],
                     patternMode: [type: "string", enum: ["any", "all"], description: "Default any."],
-                    since: [type: ["string", "integer"], description: "past and events: rows after this time, so a returned time never repeats. '30m', '2h', '7d', a time as rows show it (no zone = hub time), ISO-8601 with a zone, or epoch ms."],
+                    since: [type: ["string", "integer"], description: "past and events: rows after this time, so a returned time never repeats. '90s', '30m', '2h', '7d', a time as rows show it (no zone = hub time), ISO-8601 with a zone, or epoch ms."],
                     until: [type: ["string", "integer"], description: "Rows at or before this time."],
                     sortBy: [type: "string", enum: ["pct", "count", "total", "stateSize", "name"], description: "devices and apps only: row order, default pct (% busy)."],
                     limit: [type: "integer", description: "Max rows; 0 = all."],
@@ -9010,6 +9008,31 @@ def _toolDisplayMeta_partDiagnostics() {
         hub_list_captured_states: [title: "List Captured States", summary: "List saved device state snapshots."],
         hub_delete_captured_state: [title: "Delete Captured State", summary: "Delete one or all captured device state snapshots."]
     ]
+}
+def _responseTooLargeEnvelope(String toolName, int actualBytes, int limitBytes, result, rpcId = 0) {
+    return { wrapped ->
+        Map envelope = [responseTooLarge: true, truncated: true, estimatedBytes: actualBytes, sizeLimitBytes: limitBytes, tool: _externalToolName(toolName)]
+        String suggestion = _responseTooLargeSuggestion(toolName)
+        if (!(result instanceof Map)) return envelope + [suggestion: suggestion]
+        Map cut = result as Map
+        ["success", "partial"].each { if (cut.get(it) instanceof Boolean) envelope.put(it, cut.get(it)) }
+        ["createdCount", "sentCount", "failedCount"].each { if (cut.get(it) instanceof Number) envelope.put(it, cut.get(it)) }
+        ["isError", "rejoined", "stoppedEarly", "outcomeUnknown"].each { if (cut.get(it) == true) envelope.put(it, true) }
+        Map reason = [:]
+        ["status", "error", "message", "note", "stateError"].each { if (cut.get(it) instanceof CharSequence) reason.put(it, cut.get(it).toString()) }
+        ["errors", "failedDeviceIds", "remainingCommands"].each { if (cut.get(it) instanceof List) reason.put(it, cut.get(it)) }
+        if (cut.waitFor instanceof Map) reason.waitFor = cut.waitFor.findAll { groovy.json.JsonOutput.toJson(it.value).length() <= 1000 }
+        while (reason && !_responseFitsSizeLimits(envelope + reason + [suggestion: suggestion], rpcId)) {
+            if (reason.remove("errors") != null) envelope.errorCount = (cut.errors as List).size()
+            else reason.remove(reason.max { it.value.toString().length() }.key)
+        }
+        return envelope + reason + [suggestion: suggestion]
+    }.call(null)
+}
+private boolean _responseFitsSizeLimits(Map content, rpcId) {
+    String wire = groovy.json.JsonOutput.toJson(jsonRpcResult(rpcId, [content: [[type: "text", text: groovy.json.JsonOutput.toJson(content)]], isError: true]))
+    return wire.getBytes("UTF-8").length <= _responseSizeLimitBytes() &&
+        groovy.json.JsonOutput.toJson(wire).getBytes("UTF-8").length <= _relayMessageLimitBytes()
 }
 def _getHub2HubData() {
     try {
@@ -9773,12 +9796,16 @@ def toolManageMode(args) {
             if (!name) throw new IllegalArgumentException("name (the new mode name) is required to rename a mode")
             if (modeId == null) throw new IllegalArgumentException("mode not found: '${args?.mode}'. Pass a mode id or current name (from hub_list_modes).")
             def body = args?.icon ? [id: modeId, name: name, icon: args.icon.toString()] : [id: modeId, name: name]
-            return _modeWriteResult("rename", _modePost("/modes/jsonUpdate", body))
+            def before = location.modes?.find { it?.id == modeId }?.name ?: modeId
+            try { return _modeWriteResult("rename", _modePost("/modes/jsonUpdate", body)) }
+            finally { _nfForgetAllApps(before.toString(), 'mode', modeId) }
         case "delete":
             def modeId = _resolveModeId(args?.mode)
             if (modeId == null) throw new IllegalArgumentException("mode not found: '${args?.mode}'. Pass a mode id or name (from hub_list_modes).")
             requireDestructiveConfirm(args.confirm)
-            return _modeDelete(modeId)
+            def before = location.modes?.find { it?.id == modeId }?.name ?: modeId
+            try { return _modeDelete(modeId) }
+            finally { _nfForgetAllApps(before.toString(), 'mode', modeId) }
         case "activate":
             return _modeActivate(args?.mode?.toString()?.trim())
         default:
@@ -10202,7 +10229,7 @@ def _getAllToolDefinitions_partSystem() {
         ],
         [
             name: "hub_manage_mode",
-            description: """⚠️ Create, rename, delete, or activate a hub location mode.""",
+            description: """⚠️ Create, rename, delete, or activate a hub location mode. A rename or delete sent to the hub (even one whose reply is lost) drops every kept hub_set_rule / hub_set_native_app form page, so reopen a form in progress afterwards.""",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -10492,9 +10519,9 @@ private Map _listDevicesOptions(Map args) {
         }
         stateFilter = [:]
         args.stateFilter.each { k, v -> stateFilter.put(k.toString(), v.toString()) }
-        List hidden = _redactsCredentials() ? stateFilter.keySet().findAll { _deviceConfigurationSecretKey(it) } as List : []
+        List hidden = stateFilter.keySet().findAll { _deviceAttributeHidden(it) } as List
         if (hidden) {
-            throw new IllegalArgumentException("stateFilter cannot match ${hidden.join(', ')}: credential-named attributes are hidden while 'Hide passwords and credentials' is on.")
+            throw new IllegalArgumentException("stateFilter cannot match ${hidden.join(', ')}: ${_hiddenAttributeReason()}")
         }
     }
     for (argName in ["attributeNames", "fields"]) {
@@ -10734,7 +10761,7 @@ private Map _listDeviceRecord(Map rec, Map opts, List attrNames, Map caps, Map b
     if (f.contains("mcpManaged") && childIds.contains(rec.id)) row.mcpManaged = true
     if (f.contains("linked") && rec.linked) row.linked = true
     if (f.contains("tags") && rec.tags) row.tags = rec.tags
-    if (f.contains("notes")) row.notes = rec.notes
+    if (f.contains("notes")) row.notes = _deviceConfigurationPublicValue(rec.notes)
     if (f.contains("source")) row.source = rec.source
     for (key in ["orphan", "user", "defaultCurrentState", "meshEnabled", "homekit", "showOnHome", "dashboardTypes", "defaultIcon", "remoteDeviceUrl"]) {
         if (f.contains(key)) row.put(key, rec.get(key))
@@ -10777,6 +10804,13 @@ private Map _listDeviceRecord(Map rec, Map opts, List attrNames, Map caps, Map b
 }
 private _listStateValue(String name, value, boolean redact) {
     return redact ? _devicePublicAttributeValue(name, value) : value
+}
+private boolean _deviceAttributeHidden(name) {
+    return (_redactsCredentials() && _deviceConfigurationSecretKey(name)) || (_redactsAccessTokens() && name?.toString() ==~ /(?i)access_?token/)
+}
+private String _hiddenAttributeReason() {
+    return callerClient != null ? "credential-named attributes and access tokens are always hidden from a per-client access token." :
+        "credential-named attributes are hidden while 'Hide passwords and credentials' is on, and access tokens while 'Hide access tokens' is on."
 }
 private Map _emptyDeviceList(String format, String message) {
     if (format == "ids") return [deviceIds: [], count: 0, total: 0, message: message]
@@ -11019,12 +11053,11 @@ private String _bypassDeviceLabel(Map fj, deviceId) {
     return fj?.device?.label ?: fj?.device?.name ?: "Device ${deviceId}".toString()
 }
 private Map _mapBypassEventRow(evt) {
-    boolean hidden = _redactsCredentials() && _deviceConfigurationSecretKey(evt.name)
     def row = [
         name: evt.name,
-        value: hidden && evt.value != null ? _appConfigRedactedMarker() : evt.value,
+        value: _devicePublicAttributeValue(evt.name, evt.value),
         unit: evt.unit,
-        description: hidden && evt.descriptionText != null ? _appConfigRedactedMarker() : evt.descriptionText,
+        description: _devicePublicAttributeValue(evt.name, evt.descriptionText),
         date: evt.date,
         isStateChange: evt.isStateChange
     ]
@@ -11223,7 +11256,22 @@ private _deviceConfigurationPublicValue(value, key = '') {
         return copy
     }
     if (value instanceof List) return value.collect { _deviceConfigurationPublicValue(it) }
+    if (value instanceof CharSequence) {
+        String text = value.toString()
+        return text.indexOf('=') < 0 && text.indexOf('@') < 0 ? value : _ruleSecretsMasked(text, [names: [], codes: [], nameTestOnly: true])
+    }
     return value
+}
+private String _deviceMaskedNote() { 'secret parts masked' }
+private _deviceRendered(shown) { _redactsAccessTokens() ? _redactAccessTokens(shown) : shown }
+private _deviceFieldPublicValue(value, key) {
+    key in ['name', 'label'] ? value : _deviceConfigurationPublicValue(value, key)
+}
+private String _deviceShownJson(value, key, boolean deviceField = true) {
+    def shown = _deviceRendered(deviceField ? _deviceFieldPublicValue(value, key) : _deviceConfigurationPublicValue(value, key))
+    String text = groovy.json.JsonOutput.toJson(shown)
+    if (text.length() > _deviceEditEchoLimit()) text = "a different value of ${_deviceEditLength(shown)} characters"
+    shown != value ? "${text} (${_deviceMaskedNote()})".toString() : text
 }
 private Map getZwaveManufacturers() {
     return [
@@ -11276,10 +11324,10 @@ private Map _publicDevicePreference(Map entry) {
     copy.writable = !(entry.valueStatus in ['unknown', 'invalid'])
     return copy
 }
-private Map _deviceConfigurationProjection(Map source, List keys) {
+private Map _deviceConfigurationProjection(Map source, List keys, Collection asStored = []) {
     def result = [:]
     keys.each { key ->
-        if (source?.containsKey(key)) result.put(key, _deviceConfigurationPublicValue(source.get(key), key))
+        if (source?.containsKey(key)) result.put(key, key in asStored ? source.get(key) : _deviceConfigurationPublicValue(source.get(key), key))
     }
     return result
 }
@@ -11295,7 +11343,7 @@ private List _deviceConfigurationEditableFields(Map fj) {
         String unavailable = d ? _deviceEditUnavailable(name, fj) : 'The native device details could not be read.'
         field.writable = unavailable == null
         if (unavailable) field.reason = unavailable
-        if (d) field.value = _deviceConfigurationPublicValue(_deviceEditCurrentValue(name, fj), name)
+        if (d) field.value = _deviceFieldPublicValue(_deviceEditCurrentValue(name, fj), name)
         if (name == 'room') field.optionsReference = [gateway: 'hub_read_rooms', tool: 'hub_list_rooms', args: [:]]
         if (name == 'deviceTypeId') field.optionsReference = [gateway: 'hub_read_apps_code', tool: 'hub_list_drivers', args: [include: 'all']]
         if (name == 'dashboardIds' && fj?.dashboards instanceof List) field.options = fj.dashboards.collect { [id: it.id, name: it.name] }
@@ -11411,7 +11459,8 @@ private _readBypassAttrValueFrom(Map fullJson, attribute) {
     return _nativeDeviceStateValue(entry)
 }
 private _devicePublicAttributeValue(name, value) {
-    return value != null && _redactsCredentials() && _deviceConfigurationSecretKey(name) ? _appConfigRedactedMarker() : value
+    if (value == null || !_redactsCredentials()) return value
+    return _deviceConfigurationSecretKey(name) ? _appConfigRedactedMarker() : _deviceConfigurationPublicValue(value)
 }
 private List _nativeReportedDeviceAttributes(Map d) {
     def attributes = []
@@ -11542,7 +11591,7 @@ private List _deviceDetailFieldNames(String section, value) {
 }
 private _deviceDetailSelectedFields(String section, value, List fields) {
     if (value instanceof Map) {
-        def selected = _deviceConfigurationProjection(value, fields)
+        def selected = _deviceConfigurationProjection(value, fields, section == 'identity' ? ['name', 'label', 'displayName'] : [])
         if (section == 'attributes') {
             if (value.currentStates instanceof Map && !fields.contains('currentStates')) {
                 def states = _deviceConfigurationProjection(value.currentStates, fields)
@@ -11683,7 +11732,7 @@ private Map _deviceExpandedResult(deviceId, Map identity, Map fj, String mode, s
                     'deviceNetworkId', 'zigbeeId', 'lanId', 'endpointId', 'network', 'controllerType',
                     'roomId', 'roomName', 'roomAssigned', 'hubId', 'hubName', 'locationId', 'locationName',
                     'groupId', 'groupName', 'virtual', 'isComponent', 'disabled', 'status', 'orphan',
-                    'createTime', 'updateTime', 'lastActivityTime', 'version'])
+                    'createTime', 'updateTime', 'lastActivityTime', 'version'], ['name', 'label', 'displayName'])
                 value.driver = _deviceConfigurationInfo(fj).driver
                 break
             case 'attributes':
@@ -12294,8 +12343,8 @@ def _evalAttrCondition(value, comparator, matchSet, numericThreshold, betweenLow
     return [matched, true]
 }
 private void _refuseCredentialPoll(attribute) {
-    if (attribute != null && _redactsCredentials() && _deviceConfigurationSecretKey(attribute)) {
-        throw new IllegalArgumentException("Cannot wait for a value of ${attribute}: credential-named attributes are hidden while 'Hide passwords and credentials' is on.")
+    if (attribute != null && _deviceAttributeHidden(attribute)) {
+        throw new IllegalArgumentException("Cannot wait for a value of ${attribute}: ${_hiddenAttributeReason()}")
     }
 }
 private void _refuseUnsettledWait(Map spec, reqT0) {
@@ -12432,7 +12481,7 @@ def _waitForCore(Map spec, List ids, boolean page, first, Long deadlineMs) {
     int nonNumeric = 0
     boolean transitioning = false
     List rows = (0..<n).collect { i ->
-        Map row = [deviceId: ids[i], finalValue: values[i], matched: matched[i]]
+        Map row = [deviceId: ids[i], finalValue: _devicePublicAttributeValue(attribute, values[i]), matched: matched[i]]
         if (readError[i]) row.readError = true
         if (timedOut) {
             if (!everNonNull[i]) row.neverReported = true
@@ -12550,8 +12599,8 @@ def toolGetDeviceHistory(args) {
             if (untilDate != null && evtDate != null && evtDate.after(untilDate)) continue
             appResults << [
                 name: evt.name,
-                value: evt.value,
-                description: evt.descriptionText,
+                value: _devicePublicAttributeValue(evt.name, evt.value),
+                description: _devicePublicAttributeValue(evt.name, evt.descriptionText),
                 date: evt.date
             ]
             if (appResults.size() >= limit) break
@@ -12614,9 +12663,9 @@ def toolGetDeviceHistory(args) {
                 if (untilDate != null && evtDate != null && evtDate.after(untilDate)) continue
                 locResults << [
                     name: evt.name,
-                    value: evt.value,
+                    value: _devicePublicAttributeValue(evt.name, evt.value),
                     unit: evt.unit,
-                    description: evt.descriptionText,
+                    description: _devicePublicAttributeValue(evt.name, evt.descriptionText),
                     date: evt.date,
                     type: evt.type,
                     isStateChange: evt.isStateChange,
@@ -12766,7 +12815,8 @@ private void _checkDeviceEditValue(String field, Map spec, value) {
     else if (field == 'tags' && (!(value instanceof List) || value.any { !(it instanceof String) || it.contains(',') })) bad = 'must be an array of strings without commas'
     else if (field == 'dashboardIds' && (!(value instanceof List) || value.any { !_deviceEditInteger(it, [:]) })) bad = 'must be an array of dashboard IDs'
     else if (field == 'dataValues' && (!(value instanceof Map) || !value || value.any { k, v -> !k?.toString()?.trim() || !(v instanceof String) })) bad = 'must be a non-empty object of string values keyed by data name'
-    else if (field == 'dataValues' && value.any { k, v -> _isRedactionMarker(v) }) bad = 'cannot take a value containing a redaction marker; send the real value, or omit the key to keep the stored one'
+    else if (field == 'dataValues' && value.any { k, v -> _isRedactionMarker(v) }) bad = 'cannot take a value containing a redaction marker: the stored value holds a secret that reads masked. Ask the user for the full text, or omit the key to keep the stored one'
+    else if (field != 'dataValues' && _isRedactionMarker(value)) bad = 'cannot take a value containing a redaction marker: the stored value holds a secret that reads masked. Ask the user for the full text, or omit the field to keep the stored one'
     else if (field in ['name', 'deviceNetworkId'] && !value.trim()) bad = 'cannot be empty'
     if (bad) throw new IllegalArgumentException("${field} ${bad}")
 }
@@ -12774,7 +12824,7 @@ private _normalizedDevicePreferenceValue(Map entry, value) {
     if (value == null || (value instanceof String && !value.trim()) || (value instanceof List && value.isEmpty())) {
         throw new IllegalArgumentException("Preference '${entry.name}' cannot use a blank value; omit it to preserve the setting or use {clear:true} to remove an optional setting")
     }
-    if (_isRedactionMarker(value)) throw new IllegalArgumentException("Preference '${entry.name}' contains a redaction marker, not its real value; send the real value, or omit it to keep the stored one")
+    if (_isRedactionMarker(value)) throw new IllegalArgumentException("Preference '${entry.name}' contains a redaction marker: the stored value holds a secret that reads masked. Ask the user for the full text, or omit it to keep the stored one")
     def type = entry.type?.toString()
     if (type in ["bool", "boolean"]) {
         if (value instanceof Boolean) return value
@@ -13025,9 +13075,9 @@ private Map _applyDeviceEdit(deviceId, Map fj, Map fields, Map send, Map prefere
             for (item in wanted) {
                 if (actual instanceof Map && actual.get(item.key)?.toString() == item.value) {
                     if (d.data instanceof Map && d.data.get(item.key)?.toString() == item.value) unchanged << "dataValue.${item.key}".toString()
-                    else changes << [property: "dataValue.${item.key}", newValue: _deviceConfigurationPublicValue(item.value, item.key)]
+                    else changes << _deviceEditValues([property: "dataValue.${item.key}"], [newValue: item.value], item.key, false)
                 }
-                else errors << [property: "dataValue.${item.key}", error: "Saved, but the data value reads back as ${groovy.json.JsonOutput.toJson(_deviceConfigurationPublicValue(actual.get(item.key), item.key))}; inspect device data before retrying."]
+                else errors << [property: "dataValue.${item.key}", error: "Saved, but the data value reads back as ${_deviceShownJson(actual.get(item.key), item.key, false)}; inspect device data before retrying."]
             }
             continue
         }
@@ -13038,13 +13088,13 @@ private Map _applyDeviceEdit(deviceId, Map fj, Map fields, Map send, Map prefere
         if (matches && (keepLink || _deviceEditReadable(name, fj) && _deviceEditValuesMatch(name, wanted, _deviceEditCurrentValue(name, fj)))) {
             unchanged << name
         } else if (matches) {
-            changes << [property: name, oldValue: _deviceConfigurationPublicValue(_deviceEditCurrentValue(name, fj), name),
-                        newValue: _deviceConfigurationPublicValue(name == 'room' ? (wanted ?: 'none') : wanted, name)]
+            changes << _deviceEditValues([property: name], [oldValue: _deviceEditCurrentValue(name, fj),
+                        newValue: name == 'room' ? (wanted ?: 'none') : wanted], name)
         } else {
             def assistantError = specs[name].save == 'assistants' ?
                 assistantResults?.get(name.replace('Enabled', ''))?.reason : null
             errors << [property: name, error: assistantError ? "Assistant update failed: ${assistantError}" :
-                "Saved, but ${name} reads back as ${groovy.json.JsonOutput.toJson(_deviceConfigurationPublicValue(actual, name))}; inspect the device before retrying."]
+                "Saved, but ${name} reads back as ${_deviceShownJson(actual, name)}; inspect the device before retrying."]
         }
     }
     if (preferences) {
@@ -13069,6 +13119,20 @@ private Map _applyDeviceEdit(deviceId, Map fj, Map fields, Map send, Map prefere
     }
     return result
 }
+private Map _deviceEditValues(Map entry, Map values, name, boolean deviceField = true) {
+    boolean masked = false
+    values.each { key, value ->
+        def shown = _deviceRendered(deviceField ? _deviceFieldPublicValue(value, name) : _deviceConfigurationPublicValue(value, name))
+        masked = masked || shown != value
+        if (groovy.json.JsonOutput.toJson(shown).length() <= _deviceEditEchoLimit()) entry.put(key, shown)
+        else if (shown instanceof Map && shown.containsKey("value")) entry.put(key, shown.findAll { it.key != "value" } + [valueLength: _deviceEditLength(shown.value)])
+        else entry.put("${key}Length".toString(), _deviceEditLength(shown))
+    }
+    if (masked) entry.note = _deviceMaskedNote()
+    return entry
+}
+private int _deviceEditLength(value) { value instanceof CharSequence ? value.length() : groovy.json.JsonOutput.toJson(value).length() }
+private int _deviceEditEchoLimit() { 1000 }
 private boolean _deviceEditReadable(String name, Map fj) {
     Map d = fj.device
     switch (name) {
@@ -13165,36 +13229,42 @@ private boolean _devicePreferenceUnchanged(Map model, String name, Map setting) 
     return entry.multiple != true || setting.clear == true || entry.rawValue == groovy.json.JsonOutput.toJson(setting.value)
 }
 private void _verifyDevicePreferenceWrite(String name, Map setting, List changes, List errors, Map model) {
-    def entry = model == null ? null : _lookupDevicePreference(model, name)
-    if (model?.writeSafe != true || entry == null || entry.valueStatus in ["unknown", "invalid"]) {
-        errors << [property: "preference.${name}", stage: "verify", status: entry?.valueStatus == "invalid" ? "invalid" : "unavailable", error: "Saved, but the preference could not be read back to confirm it."]
-        return
-    }
-    if (_devicePreferenceMatches(model, name, setting)) {
-        changes << [property: "preference.${name}", newValue: _devicePreferenceIsSecret(entry) ? [type: entry.type, value: _appConfigRedactedMarker()] : setting]
-    } else {
-        errors << [property: "preference.${name}", stage: "verify", status: "mismatch", error: "Saved, but the preference reads back as a different value. Inspect the device configuration before retrying."]
-    }
+    ({ wrapped ->
+        def entry = model == null ? null : _lookupDevicePreference(model, name)
+        if (model?.writeSafe != true || entry == null || entry.valueStatus in ["unknown", "invalid"]) {
+            errors << [property: "preference.${name}", stage: "verify", status: entry?.valueStatus == "invalid" ? "invalid" : "unavailable", error: "Saved, but the preference could not be read back to confirm it."]
+            return
+        }
+        if (_devicePreferenceMatches(model, name, setting)) {
+            def change = _devicePreferenceIsSecret(entry) ? [property: "preference.${name}", newValue: [type: entry.type, value: _appConfigRedactedMarker()], note: _deviceMaskedNote()] :
+                _deviceEditValues([property: "preference.${name}"], [newValue: setting], '', false)
+            changes << change
+        } else {
+            errors << [property: "preference.${name}", stage: "verify", status: "mismatch", error: "Saved, but the preference reads back as a different value. Inspect the device configuration before retrying."]
+        }
+    }).call(null)
 }
 private void _applyNativeDeviceDataValues(deviceId, Map values, List changes, List errors, boolean verify = true) {
-    for (item in values) {
-        try {
-            def payload = [id: _prefSaveDeviceId(deviceId), method: 'updateDataValue',
-                           args: [[type: 'STRING', value: item.key], [type: 'STRING', value: item.value]]]
-            def result = hubInternalPostJson('/device/runmethod', groovy.json.JsonOutput.toJson(payload))
-            if (!(result instanceof Map) || result.success != true) {
-                errors << [property: "dataValue.${item.key}", error: 'Native data-value update was not accepted; inspect device data before retrying.']
+    ({ wrapped ->
+        for (item in values) {
+            try {
+                def payload = [id: _prefSaveDeviceId(deviceId), method: 'updateDataValue',
+                               args: [[type: 'STRING', value: item.key], [type: 'STRING', value: item.value]]]
+                def result = hubInternalPostJson('/device/runmethod', groovy.json.JsonOutput.toJson(payload))
+                if (!(result instanceof Map) || result.success != true) {
+                    errors << [property: "dataValue.${item.key}", error: 'Native data-value update was not accepted; inspect device data before retrying.']
+                }
+            } catch (Exception ignored) {
+                errors << [property: "dataValue.${item.key}", error: 'Native data-value update failed; inspect device data before retrying.']
             }
-        } catch (Exception ignored) {
-            errors << [property: "dataValue.${item.key}", error: 'Native data-value update failed; inspect device data before retrying.']
         }
-    }
-    if (!verify || errors) return
-    def data = _fetchDeviceFullJson(deviceId)?.device?.data
-    for (item in values) {
-        if (data instanceof Map && data.get(item.key)?.toString() == item.value) changes << [property: "dataValue.${item.key}", newValue: item.value]
-        else errors << [property: "dataValue.${item.key}", error: 'Native update accepted but the data value could not be confirmed; inspect device data before retrying.']
-    }
+        if (!verify || errors) return
+        def data = _fetchDeviceFullJson(deviceId)?.device?.data
+        for (item in values) {
+            if (data instanceof Map && data.get(item.key)?.toString() == item.value) changes << _deviceEditValues([property: "dataValue.${item.key}"], [newValue: item.value], item.key, false)
+            else errors << [property: "dataValue.${item.key}", error: 'Native update accepted but the data value could not be confirmed; inspect device data before retrying.']
+        }
+    }).call(null)
 }
 private void _requireCompleteDeviceFormSource(Map full, deviceId) {
     def d = full.device
@@ -14516,11 +14586,8 @@ private void _attachHubVarHistory(Map found, String name) {
 private int _hubVarHistoryBudgetBytes() { _responseSizeLimitBytes() - 4000 }
 private boolean _hubVarHistoryFit(Map found, Map history, String note) {
     List events = (history.events instanceof List) ? history.events : []
-    Closure bytes = { Map candidate ->
-        _resultFitBytes(groovy.json.JsonOutput.toJson(jsonRpcResult(0, [content: [[type: 'text', text: groovy.json.JsonOutput.toJson(candidate)]]])))
-    }
-    if (bytes(found + [history: history]) <= _hubVarHistoryBudgetBytes()) return false
-    Closure fits = { n -> bytes(found + [history: history + [events: events.take(n), count: n, truncated: true], historyNote: note]) <= _hubVarHistoryBudgetBytes() }
+    if (_toolResultEnvelopeBytes(found + [history: history]) <= _hubVarHistoryBudgetBytes()) return false
+    Closure fits = { n -> _toolResultEnvelopeBytes(found + [history: history + [events: events.take(n), count: n, truncated: true], historyNote: note]) <= _hubVarHistoryBudgetBytes() }
     int lo = 0, hi = events.size() - 1
     while (lo < hi) {
         int mid = (int) ((lo + hi + 1) / 2)
@@ -14855,55 +14922,61 @@ private Map _createLinkedMeshVariable(String meshHubId, String meshName) {
     ]
 }
 private Map _createVariablesBulk(variables) {
-    if (!(variables instanceof List) || variables.isEmpty()) {
-        throw new IllegalArgumentException("variables must be a non-empty array of {name, type, value} objects.")
-    }
-    def results = []
-    int createdCount = 0
-    int failedCount = 0
-    variables.eachWithIndex { item, idx ->
-        def itemName = (item instanceof Map) ? item.name?.toString()?.trim() : null
-        try {
-            if (!(item instanceof Map)) {
-                throw new IllegalArgumentException("variables[${idx}] must be an object with name, type, and value.")
-            }
-            def unknown = item.keySet().findAll { !(it in ["name", "type", "value"]) }
-            if (unknown) {
-                throw new IllegalArgumentException("variables[${idx}] has unknown key(s): ${unknown.join(', ')}. Each item takes name, type and value.")
-            }
-            _validateHubVarName(itemName)
-            def itemType = _validateHubVarType(item.type?.toString())
-            _validateInitialValue(itemName, itemType, item.value)
-            def existing = null
-            try { existing = getGlobalVar(itemName) } catch (Exception e) {
-                mcpLog("debug", "hub-vars", "hub_create_variable bulk: getGlobalVar('${itemName}') threw ${e.class.simpleName}: ${e.message}")
-            }
-            if (existing != null) {
-                throw new IllegalArgumentException(
-                    "Hub variable '${itemName}' already exists (type=${existing.type}). Use hub_set_variable to change the value, or pick a different name.")
-            }
-            def created = _createOneVariable(itemName, itemType, item.value)
-            results << [name: itemName, success: true, type: created.type, value: created.value]
-            createdCount++
-        } catch (Exception e) {
-            def rawName = (item instanceof Map) ? item.name : null
-            Map failed = [name: (itemName ?: rawName ?: "variables[${idx}]"), success: false, error: e.message ?: e.toString()]
-            mcpLog("warn", "hub-vars", "hub_create_variable bulk: '${failed.name}' failed: ${failed.error}")
-            if (!(e instanceof IllegalArgumentException)) {
-                failed.note = _hubVarsRefused(e) ? _hubVarsRefusedNote() : _hubVarsUnknownOutcomeNote()
-            }
-            results << failed
-            failedCount++
+    return { wrapped ->
+        if (!(variables instanceof List) || variables.isEmpty()) {
+            throw new IllegalArgumentException("variables must be a non-empty array of {name, type, value} objects.")
         }
-    }
-    Map result = [
-        success: failedCount == 0,
-        results: results,
-        createdCount: createdCount,
-        failedCount: failedCount
-    ]
-    if (failedCount) result.isError = true
-    return result
+        def results = []
+        int createdCount = 0
+        int failedCount = 0
+        variables.eachWithIndex { item, idx ->
+            def itemName = (item instanceof Map) ? item.name?.toString()?.trim() : null
+            try {
+                if (!(item instanceof Map)) {
+                    throw new IllegalArgumentException("variables[${idx}] must be an object with name, type, and value.")
+                }
+                def unknown = item.keySet().findAll { !(it in ["name", "type", "value"]) }
+                if (unknown) {
+                    throw new IllegalArgumentException("variables[${idx}] has unknown key(s): ${unknown.join(', ')}. Each item takes name, type and value.")
+                }
+                _validateHubVarName(itemName)
+                def itemType = _validateHubVarType(item.type?.toString())
+                _validateInitialValue(itemName, itemType, item.value)
+                def existing = null
+                try { existing = getGlobalVar(itemName) } catch (Exception e) {
+                    mcpLog("debug", "hub-vars", "hub_create_variable bulk: getGlobalVar('${itemName}') threw ${e.class.simpleName}: ${e.message}")
+                }
+                if (existing != null) {
+                    throw new IllegalArgumentException(
+                        "Hub variable '${itemName}' already exists (type=${existing.type}). Use hub_set_variable to change the value, or pick a different name.")
+                }
+                def created = _createOneVariable(itemName, itemType, item.value)
+                results << [name: itemName, success: true, type: created.type, value: created.value]
+                createdCount++
+            } catch (Exception e) {
+                def rawName = (item instanceof Map) ? item.name : null
+                Map failed = [name: (itemName ?: rawName ?: "variables[${idx}]"), success: false, error: e.message ?: e.toString()]
+                mcpLog("warn", "hub-vars", "hub_create_variable bulk: '${failed.name}' failed: ${failed.error}")
+                if (!(e instanceof IllegalArgumentException)) {
+                    failed.note = _hubVarsRefused(e) ? _hubVarsRefusedNote() : _hubVarsUnknownOutcomeNote()
+                }
+                results << failed
+                failedCount++
+            }
+        }
+        Map result = [
+            success: failedCount == 0,
+            results: results,
+            createdCount: createdCount,
+            failedCount: failedCount
+        ]
+        if (failedCount) {
+            result.isError = true
+            if (createdCount) result.partial = true
+            result.error = "${failedCount} of ${results.size()} variables failed: ${results.findAll { !it.success }*.name.join(', ')}. Check each with hub_get_variable before retrying it${createdCount ? '; do not resend the ones that were created' : ''}.".toString()
+        }
+        return result
+    }.call(null)
 }
 private void _validateInitialValue(String name, String type, value) {
     if (value == null) {
@@ -15203,6 +15276,7 @@ private Map _renameHubVariable(String name, newName, boolean force) {
     try { _hubVarsNativePost("rename", [name: name, newName: target]) }
     catch (Exception e) {
         if (_hubVarsRefused(e)) return _hubVarsPostFailure("hub_set_variable", e)
+        _nfForgetAllApps(name)
         List pending = users.rules.findAll { !it.stopped }.collect { [id: it.id, label: it.label] }
         String doneText = pending ? " Then open each rule in rulesPendingDone and press Done so it listens on '${target}'." : ""
         Map failure = _hubVarsFailureWithNote("hub_set_variable", e.message ?: e.class.simpleName,
@@ -15212,6 +15286,7 @@ private Map _renameHubVariable(String name, newName, boolean force) {
         return failure
     }
     mcpLog("info", "hub-vars", "Renamed hub variable '${name}' to '${target}'")
+    _nfForgetAllApps(name)
     List updated = [], notUpdated = []
     users.rules.findAll { !it.stopped }.each { rule ->
         String reason = _hubVarsRenameDone(rule, name, target)
@@ -15307,103 +15382,105 @@ private String _hubVarsRenameDone(Map rule, String oldName, String newName) {
     return null
 }
 def toolSetVariable(Map args) {
-    args = args ?: [:]
-    def name = args.name
-    if (name == null || name.toString().trim() == "") {
-        throw new IllegalArgumentException("name is required")
-    }
-    boolean hasValue = args.containsKey("value")
-    boolean hasMeshShared = args.containsKey("meshShared")
-    if (args.containsKey("force")) {
-        if (!args.containsKey("newName")) throw new IllegalArgumentException("force applies only to a rename (newName); drop it from this call.")
-        if (!(args.force instanceof Boolean)) throw new IllegalArgumentException("force must be a boolean (true or false), got: ${args.force}")
-    }
-    if (args.containsKey("newName")) {
-        if (hasValue || hasMeshShared || args.containsKey("increment")) {
-            throw new IllegalArgumentException("newName runs on its own; send value, increment or meshShared on a separate call.")
+    return { wrapped ->
+        args = args ?: [:]
+        def name = args.name
+        if (name == null || name.toString().trim() == "") {
+            throw new IllegalArgumentException("name is required")
         }
-        return _renameHubVariable(name.toString(), args.newName, args.force == true)
-    }
-    if (args.containsKey("increment")) {
-        if (hasValue || hasMeshShared) throw new IllegalArgumentException("increment runs on its own; send value or meshShared on a separate call.")
-        return _incrementHubVariable(name.toString(), args.increment)
-    }
-    if (!hasValue && !hasMeshShared) {
-        throw new IllegalArgumentException("Provide value, meshShared, or both (or increment or newName on its own).")
-    }
-    if (hasMeshShared && !(args.meshShared instanceof Boolean)) {
-        throw new IllegalArgumentException("meshShared must be a boolean (true or false), got: ${args.meshShared}")
-    }
-    if (hasMeshShared) {
-        def hv = null
-        boolean lookupThrew = false
-        String lookupErr = null
-        try { hv = getGlobalVar(name) } catch (Exception e) {
-            lookupThrew = true
-            lookupErr = e.message ?: e.toString()
-            mcpLog("debug", "hub-vars", "hub_set_variable: getGlobalVar('${name}') threw ${e.class.simpleName}: ${e.message}")
+        boolean hasValue = args.containsKey("value")
+        boolean hasMeshShared = args.containsKey("meshShared")
+        if (args.containsKey("force")) {
+            if (!args.containsKey("newName")) throw new IllegalArgumentException("force applies only to a rename (newName); drop it from this call.")
+            if (!(args.force instanceof Boolean)) throw new IllegalArgumentException("force must be a boolean (true or false), got: ${args.force}")
         }
-        if (lookupThrew) {
-            throw new IllegalArgumentException(
-                "Unable to verify whether '${name}' is a hub variable (getGlobalVar errored: ${lookupErr}). " +
-                "Retry, or drop meshShared.")
+        if (args.containsKey("newName")) {
+            if (hasValue || hasMeshShared || args.containsKey("increment")) {
+                throw new IllegalArgumentException("newName runs on its own; send value, increment or meshShared on a separate call.")
+            }
+            return _renameHubVariable(name.toString(), args.newName, args.force == true)
         }
-        if (hv == null) {
-            throw new IllegalArgumentException(
-                "meshShared applies only to hub variables; '${name}' is not a hub variable. " +
-                "Create it with hub_create_variable first, or drop meshShared.")
+        if (args.containsKey("increment")) {
+            if (hasValue || hasMeshShared) throw new IllegalArgumentException("increment runs on its own; send value or meshShared on a separate call.")
+            return _incrementHubVariable(name.toString(), args.increment)
         }
-    }
-    def result = hasValue ? _setVariableValueLeg(name, args.value) : [success: true, name: name, source: "hub"]
-    if (result.success != true) return result
-    if (hasMeshShared) {
-        boolean share = (args.meshShared == true)
-        String meshThrew = null
-        try {
-            hubInternalGet(share ? "/hub2/addVarToMesh/${name}" : "/hub2/removeVarFromMesh/${name}", null, 30)
-        } catch (Exception e) {
-            mcpLogError("variables", "hub_set_variable Hub Mesh ${share ? 'share' : 'unshare'} errored for '${name}'", e)
-            meshThrew = e.message ?: e.toString()
+        if (!hasValue && !hasMeshShared) {
+            throw new IllegalArgumentException("Provide value, meshShared, or both (or increment or newName on its own).")
         }
-        result.meshShared = share
-        def sharedNames = _meshSharedHubVarNames()
-        Boolean present = (sharedNames != null) ? sharedNames.contains(name.toString()) : null
-        String verb = share ? 'share' : 'unshare'
-        def valueLegNote = "The value leg${hasValue ? ' committed' : ' was not requested'}"
-        if (meshThrew != null) {
-            if (present != null && present == share) {
+        if (hasMeshShared && !(args.meshShared instanceof Boolean)) {
+            throw new IllegalArgumentException("meshShared must be a boolean (true or false), got: ${args.meshShared}")
+        }
+        if (hasMeshShared) {
+            def hv = null
+            boolean lookupThrew = false
+            String lookupErr = null
+            try { hv = getGlobalVar(name) } catch (Exception e) {
+                lookupThrew = true
+                lookupErr = e.message ?: e.toString()
+                mcpLog("debug", "hub-vars", "hub_set_variable: getGlobalVar('${name}') threw ${e.class.simpleName}: ${e.message}")
+            }
+            if (lookupThrew) {
+                throw new IllegalArgumentException(
+                    "Unable to verify whether '${name}' is a hub variable (getGlobalVar errored: ${lookupErr}). " +
+                    "Retry, or drop meshShared.")
+            }
+            if (hv == null) {
+                throw new IllegalArgumentException(
+                    "meshShared applies only to hub variables; '${name}' is not a hub variable. " +
+                    "Create it with hub_create_variable first, or drop meshShared.")
+            }
+        }
+        def result = hasValue ? _setVariableValueLeg(name, args.value) : [success: true, name: name, source: "hub"]
+        if (result.success != true) return result
+        if (hasMeshShared) {
+            boolean share = (args.meshShared == true)
+            String meshThrew = null
+            try {
+                hubInternalGet(share ? "/hub2/addVarToMesh/${name}" : "/hub2/removeVarFromMesh/${name}", null, 30)
+            } catch (Exception e) {
+                mcpLogError("variables", "hub_set_variable Hub Mesh ${share ? 'share' : 'unshare'} errored for '${name}'", e)
+                meshThrew = e.message ?: e.toString()
+            }
+            result.meshShared = share
+            def sharedNames = _meshSharedHubVarNames()
+            Boolean present = (sharedNames != null) ? sharedNames.contains(name.toString()) : null
+            String verb = share ? 'share' : 'unshare'
+            def valueLegNote = "The value leg${hasValue ? ' committed' : ' was not requested'}"
+            if (meshThrew != null) {
+                if (present != null && present == share) {
+                    result.meshShareConfirmed = true
+                    result.note = "The Hub Mesh ${verb} call errored (${meshThrew}) but the sharedHubVariables read-back confirms it applied."
+                } else if (present != null && present != share) {
+                    return [success: false, isError: true, name: name, meshShared: share, meshShareConfirmed: false,
+                            valueApplied: hasValue ? result.value : null,
+                            error: "Failed to ${verb} hub variable '${name}' over Hub Mesh: ${meshThrew}",
+                            note: "${valueLegNote}; the mesh ${verb} did not take (sharedHubVariables shows '${name}' is ${present ? 'still shared' : 'not shared'}). Retry, and verify Hub Mesh is enabled; read the state with hub_get_hub_mesh."]
+                } else {
+                    return [success: false, isError: true, name: name, meshShared: share, meshShareConfirmed: null,
+                            valueApplied: hasValue ? result.value : null,
+                            error: "The Hub Mesh ${verb} of hub variable '${name}' errored: ${meshThrew}",
+                            note: "${valueLegNote}. The mesh ${verb} MAY have applied (a read timeout can fire after the hub commits) -- verify with hub_get_hub_mesh rather than assuming it failed. This is usually transient: Hub Mesh takes time to re-establish a peer connection after a peer reboots or updates."]
+                }
+            } else if (present == null) {
+                result.meshShareConfirmed = null
+                result.note = "Hub Mesh ${verb} was sent, but the sharedHubVariables list was unreadable so it could not be confirmed. Re-check with hub_get_hub_mesh."
+            } else if (present == share) {
                 result.meshShareConfirmed = true
-                result.note = "The Hub Mesh ${verb} call errored (${meshThrew}) but the sharedHubVariables read-back confirms it applied."
-            } else if (present != null && present != share) {
+            } else {
                 return [success: false, isError: true, name: name, meshShared: share, meshShareConfirmed: false,
                         valueApplied: hasValue ? result.value : null,
-                        error: "Failed to ${verb} hub variable '${name}' over Hub Mesh: ${meshThrew}",
-                        note: "${valueLegNote}; the mesh ${verb} did not take (sharedHubVariables shows '${name}' is ${present ? 'still shared' : 'not shared'}). Retry, and verify Hub Mesh is enabled; read the state with hub_get_hub_mesh."]
-            } else {
-                return [success: false, isError: true, name: name, meshShared: share, meshShareConfirmed: null,
-                        valueApplied: hasValue ? result.value : null,
-                        error: "The Hub Mesh ${verb} of hub variable '${name}' errored: ${meshThrew}",
-                        note: "${valueLegNote}. The mesh ${verb} MAY have applied (a read timeout can fire after the hub commits) -- verify with hub_get_hub_mesh rather than assuming it failed. This is usually transient: Hub Mesh takes time to re-establish a peer connection after a peer reboots or updates."]
+                        error: "Hub Mesh ${verb} of '${name}' did not take: sharedHubVariables shows it is ${present ? 'still shared' : 'not shared'} after the request.",
+                        note: "This is this hub's own state, so the change did not apply. Retry, and verify Hub Mesh is enabled; read the state with hub_get_hub_mesh."]
             }
-        } else if (present == null) {
-            result.meshShareConfirmed = null
-            result.note = "Hub Mesh ${verb} was sent, but the sharedHubVariables list was unreadable so it could not be confirmed. Re-check with hub_get_hub_mesh."
-        } else if (present == share) {
-            result.meshShareConfirmed = true
-        } else {
-            return [success: false, isError: true, name: name, meshShared: share, meshShareConfirmed: false,
-                    valueApplied: hasValue ? result.value : null,
-                    error: "Hub Mesh ${verb} of '${name}' did not take: sharedHubVariables shows it is ${present ? 'still shared' : 'not shared'} after the request.",
-                    note: "This is this hub's own state, so the change did not apply. Retry, and verify Hub Mesh is enabled; read the state with hub_get_hub_mesh."]
+            if (!share) {
+                def caution = ("Unshared over Hub Mesh: this hub cannot see which peers linked '${name}', and any hub that linked it " +
+                    "keeps a STALE local copy (its last value, no orphan flag; a consuming app there keeps reading it). For a clean " +
+                    "teardown, unlink the copy on those hubs first (hub_delete_variable there), then unshare here.").toString()
+                result.note = result.note ? "${result.note} ${caution}".toString() : caution
+            }
         }
-        if (!share) {
-            def caution = ("Unshared over Hub Mesh: this hub cannot see which peers linked '${name}', and any hub that linked it " +
-                "keeps a STALE local copy (its last value, no orphan flag; a consuming app there keeps reading it). For a clean " +
-                "teardown, unlink the copy on those hubs first (hub_delete_variable there), then unshare here.").toString()
-            result.note = result.note ? "${result.note} ${caution}".toString() : caution
-        }
-    }
-    return result
+        return result
+    }.call(null)
 }
 private Map _setVariableValueLeg(name, value) {
     def hubVar = null
@@ -15605,11 +15682,18 @@ def toolDeleteHubVariable(args) {
         def previousType  = hubVar.type
         def hadConnector  = hubVar.deviceId != null
         try { _hubVarsNativePost("remove", [name: varName, acknowledgeUse: force || linkedMirrorRow != null]) }
-        catch (Exception e) { return _hubVarsPostFailure("hub_delete_variable", e) }
+        catch (Exception e) {
+            if (!_hubVarsRefused(e)) _nfForgetAllApps(varName)
+            return _hubVarsPostFailure("hub_delete_variable", e)
+        }
         def stillThere
         try { stillThere = getGlobalVar(varName) }
-        catch (Exception e) { return _hubVarsNativeFailure("hub_delete_variable", "could not verify whether '${varName}' was deleted: ${e.message}") }
+        catch (Exception e) {
+            _nfForgetAllApps(varName)
+            return _hubVarsNativeFailure("hub_delete_variable", "could not verify whether '${varName}' was deleted: ${e.message}")
+        }
         if (stillThere != null) return _hubVarsNativeFailure("hub_delete_variable", "the hub accepted the delete, but '${varName}' still exists in getGlobalVar.")
+        _nfForgetAllApps(varName)
         boolean ruleEngineCopyDeleted = false
         if (isRuleVar) {
             state.ruleVariables = state.ruleVariables.findAll { k, v -> k != varName }
@@ -15706,7 +15790,7 @@ def _getAllToolDefinitions_partVariables() {
                     name: [type: "string", description: "Variable name"],
                     value: [description: "New value: text, a number, or true/false; not a JSON object or array.[[FLAT_TRIM]] A DateTime takes text such as 2026-02-04T14:00 or a {date, time} map. Optional when meshShared is given.[[/FLAT_TRIM]]"],
                     increment: [type: "number", description: "[[FLAT_TRIM]]Add this amount to a Number/Decimal hub variable (instead of value; send alone). A Number takes a whole amount only.[[/FLAT_TRIM]]"],
-                    newName: [type: "string", description: "Rename this hub variable.[[FLAT_TRIM]] Send alone (force may go with it). The hub keeps the value and connector and repoints Rule Machine rules to the new name; the tool then presses Done on each running or paused rule that uses it so it listens on the new name. Refused when another kind of app uses it, unless force=true; always refused when it is the current name or an app using it is protected. Change events from before the rename stay under the old name.[[/FLAT_TRIM]]"],
+                    newName: [type: "string", description: "Rename this hub variable.[[FLAT_TRIM]] Send alone (force may go with it). The hub keeps the value and connector and repoints Rule Machine rules to the new name; the tool then presses Done on each running or paused rule that uses it so it listens on the new name. Refused when another kind of app uses it, unless force=true; always refused when it is the current name or an app using it is protected. Change events from before the rename stay under the old name. A rename that may have landed drops every kept hub_set_rule or hub_set_native_app form page, so reopen a form in progress once this call returns (see Native Rule Forms in hub_get_tool_guide section='set_rule_reference').[[/FLAT_TRIM]]"],
                     force: [type: "boolean", description: "With newName only: rename even when apps other than Rule Machine rules use the variable.[[FLAT_TRIM]] Their handling of a rename is not verified; they come back in appsNotUpdated. Does not override Protected apps.[[/FLAT_TRIM]]"],
                     meshShared: [type: "boolean", description: "Hub Mesh: share/unshare this hub variable.[[FLAT_TRIM]] true shares into the mesh, false unshares; hub variables only; may accompany value or stand alone.[[/FLAT_TRIM]]"]
                 ],
@@ -15740,7 +15824,7 @@ def _getAllToolDefinitions_partVariables() {
         ],
         [
             name: "hub_delete_variable",
-            description: "Permanently delete a variable (DESTRUCTIVE — no undo). Auto-detects whether the target is a hub variable (also deletes its connector device when one exists, and a rule_engine variable of the same name) or a rule_engine variable. Gated on the Write master + confirm=true + a recent backup.[[FLAT_TRIM]]\n\n**Reference safety:** for a hub variable the tool first reads the hub's own in-use registry (what Settings > Hub Variables shows in orange, covering Rule Machine and other registering apps) and refuses when it is in use or when the registry cannot be read. It also scans this server's child rules for the name, quoted or as a %name% substitution. Apps that never register use, such as webCoRE pistons, are not covered (see `coverageNote`). To proceed anyway, pass `force=true` after acknowledging the breakage; `brokenConsumers` then lists the affected child rules.\n\nIf the transport drops, verify whether the variable still exists before retrying.[[/FLAT_TRIM]]",
+            description: "Permanently delete a variable (DESTRUCTIVE — no undo). Auto-detects whether the target is a hub variable (also deletes its connector device when one exists, and a rule_engine variable of the same name) or a rule_engine variable. Gated on the Write master + confirm=true + a recent backup.[[FLAT_TRIM]]\n\n**Reference safety:** for a hub variable the tool first reads the hub's own in-use registry (what Settings > Hub Variables shows in orange, covering Rule Machine and other registering apps) and refuses when it is in use or when the registry cannot be read. It also scans this server's child rules for the name, quoted or as a %name% substitution. Apps that never register use, such as webCoRE pistons, are not covered (see `coverageNote`). To proceed anyway, pass `force=true` after acknowledging the breakage; `brokenConsumers` then lists the affected child rules.\n\nA hub variable delete that may have landed drops every kept hub_set_rule or hub_set_native_app form page, so reopen a form in progress once this call returns (see Native Rule Forms in hub_get_tool_guide section='set_rule_reference').\n\nIf the transport drops, verify whether the variable still exists before retrying.[[/FLAT_TRIM]]",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -17200,14 +17284,14 @@ private void _appConfigAttachStatus(Map result, Integer appId, Object fetched = 
 }
 private void _appConfigFitStatus(Map result) {
     int budget = _responseSizeLimitBytes() - 1024
-    if (_appConfigResultBytes(result) <= budget) return
+    if (_toolResultEnvelopeBytes(result) <= budget) return
     result.appState = result.appState.collect { row -> [name: row?.name] }
     result.statusTruncated = true
     List cut = []
     ['eventSubscriptions', 'scheduledJobs'].each { key ->
         List full = result.get(key)
         int keep = full.size()
-        while (keep > 0 && _appConfigResultBytes(result) > budget) {
+        while (keep > 0 && _toolResultEnvelopeBytes(result) > budget) {
             keep = keep.intdiv(2)
             result.put(key, full.take(keep))
         }
@@ -17217,7 +17301,7 @@ private void _appConfigFitStatus(Map result) {
         }
     }
     String stateText = "appState lists names only, its values omitted"
-    if (_appConfigResultBytes(result) > budget) {
+    if (_toolResultEnvelopeBytes(result) > budget) {
         result.appStateTotal = result.appState.size()
         result.remove('appState')
         stateText = "appState is omitted (${result.appStateTotal} entries)".toString()
@@ -17225,10 +17309,6 @@ private void _appConfigFitStatus(Map result) {
     result.statusTruncatedNote = ("The status lists were too large for one response, so ${stateText}" +
         (cut ? "; ${cut.join('; ')}" : "") + ". The app's App Status page in the Hubitat UI shows the values. " +
         "See hub_get_tool_guide(section='builtin_app_tools_apps').").toString()
-}
-private int _appConfigResultBytes(Map result) {
-    def envelope = jsonRpcResult(0, [content: [[type: 'text', text: groovy.json.JsonOutput.toJson(result)]]])
-    _resultFitBytes(groovy.json.JsonOutput.toJson(envelope))
 }
 private List _appConfigDisabledRows(Object html) {
     List disabled = []
@@ -19565,28 +19645,10 @@ def toolUpdateMcpSettings(args) {
     if (!args.settings || !(args.settings instanceof Map) || args.settings.isEmpty()) {
         throw new IllegalArgumentException("settings must be a non-empty map of {settingName: newValue}, or pass clientToken instead")
     }
-    def allowedSettings = [
-        "mcpLogLevel":            "enum",
-        "debugLogging":           "bool",
-        "maxCapturedStates":      "number",
-        "loopGuardMax":           "number",
-        "loopGuardWindowSec":     "number",
-        "enableRead":             "bool",
-        "enableCustomRuleEngine": "bool",
-        "useGateways":            "bool",
-        "enableMandatoryBPS":     "bool",
-        "bypassDeviceAllowlist":  "bool",
-        "maxConcurrentWrites":    "number",
-        "backupBeforeRuleEdits":  "bool",
-        "backupEveryRuleWrite":   "bool",
-        "backupBudgetMb":         "number",
-        "enableLocalAccess":      "bool",
-        "enableCloudAccess":      "bool",
-        "redactAccessTokens":     "bool",
-        "redactCredentials":      "bool"
-    ]
-    def allowedKeyNames = ((allowedSettings.keySet() + ["selectedDevices"]) as List).sort()
+    Set blocked = _mcpSettingsBlocked()
+    Map inputs = null
     def updates = [:]
+    def types = [:]
     def previous = [:]
     boolean hasDeviceScope = false
     def deviceScopeRaw = null
@@ -19597,31 +19659,21 @@ def toolUpdateMcpSettings(args) {
             deviceScopeRaw = value
             return
         }
-        if (!allowedSettings.containsKey(keyStr)) {
-            throw new IllegalArgumentException("Setting '${keyStr}' is not allowed for self-modification via hub_update_mcp_settings. Allowed: ${allowedKeyNames.join(', ')}")
+        if (blocked.contains(keyStr)) {
+            throw new IllegalArgumentException("Setting '${keyStr}' can only be changed on the MCP Rule Server app page in the hub UI. Blocked here: ${(blocked as List).sort().join(', ')}.")
         }
-        def coerced = coerceSettingValue(keyStr, value, allowedSettings.get(keyStr))
-        if (keyStr == "mcpLogLevel" && !getLogLevels().contains(coerced)) {
-            throw new IllegalArgumentException("Setting 'mcpLogLevel' must be one of ${getLogLevels()}, got: ${coerced}")
+        if (inputs == null) inputs = _mcpSettingInputs()
+        Map input = inputs.get(keyStr) instanceof Map ? inputs.get(keyStr) as Map : null
+        if (input == null || input.type == "button") {
+            def known = (inputs.findAll { k, v -> v?.type != "button" && !blocked.contains(k) }.keySet() as List).sort()
+            throw new IllegalArgumentException("'${keyStr}' is not a setting on the MCP Rule Server app's pages. A setting the page shows only while another is on appears once that one is set. Settings: ${known.join(', ')}.")
         }
-        if (keyStr == "maxConcurrentWrites") {
-            BigDecimal numeric = coerced as BigDecimal
-            if (numeric < 0 || numeric > 100 || numeric.remainder(BigDecimal.ONE) != BigDecimal.ZERO) {
-                throw new IllegalArgumentException("Setting 'maxConcurrentWrites' must be an integer between 0 and 100 (0 disables the cap), got: ${coerced}")
-            }
-            coerced = numeric.intValue()
-        }
-        if (keyStr == "backupBudgetMb") {
-            BigDecimal numeric = coerced as BigDecimal
-            if (numeric < 1 || numeric > ITEM_BACKUP_MAX_BUDGET_MB || numeric.remainder(BigDecimal.ONE) != BigDecimal.ZERO) {
-                throw new IllegalArgumentException("Setting 'backupBudgetMb' must be a whole number of MB from 1 to ${ITEM_BACKUP_MAX_BUDGET_MB}, got: ${coerced}")
-            }
-            coerced = numeric.intValue()
-        }
+        def coerced = coerceSettingValue(keyStr, value, input)
         String ownTransportKey = _isCloudRequest() ? "enableCloudAccess" : "enableLocalAccess"
         if (keyStr == ownTransportKey && coerced == false) {
             throw new IllegalArgumentException("Refusing to set '${keyStr}' to false over the connection it controls: this request arrived through it, so the change would lock this client out. Turn it off from the other connection or the MCP Rule Server app page on the hub.")
         }
+        types.put(keyStr, input.type.toString())
         previous.put(keyStr, settings?.get(keyStr))
         updates.put(keyStr, coerced)
     }
@@ -19641,20 +19693,21 @@ def toolUpdateMcpSettings(args) {
         if (key == "mcpLogLevel") {
             toolSetLogLevel([level: value.toString()])
         } else {
-            app.updateSetting(key, [type: allowedSettings.get(key), value: value])
+            app.updateSetting(key, [type: types.get(key), value: value])
         }
     }
+    if (updates.containsKey("retainReportErrors") && updates.retainReportErrors != true) atomicState.remove("reportErrors")
     mcpLog("warn", "developer-mode", "hub_update_mcp_settings: applied=${updates}")
     if (hasDeviceScope) {
         mcpLog("warn", "developer-mode", "hub_update_mcp_settings selectedDevices: applied mode=${deviceScopeResult.mode} authorizedCount=${deviceScopeResult.resultIds.size()}")
     }
     def updateCount = updates.size() + (hasDeviceScope ? 1 : 0)
     def settingWord = updateCount == 1 ? "setting" : "settings"
-    def schemaAffectingKeys = ["enableRead", "enableCustomRuleEngine", "useGateways"] as Set
+    def schemaAffectingKeys = ["enableRead", "enableCustomRuleEngine", "useGateways", "enableHubToolNumber", "hubToolNumber"] as Set
     def touchedSchemaKey = updates.keySet().any { schemaAffectingKeys.contains(it) }
     def message = "Updated ${updateCount} ${settingWord}."
     if (touchedSchemaKey) {
-        message += " MCP clients (Claude Code, etc.) may need to reconnect to refresh cached tool schemas if you toggled an enable* flag or useGateways."
+        message += " MCP clients (Claude Code, etc.) may need to reconnect to refresh cached tool schemas: this change reshapes the tool list."
     }
     def result = [
         success: true,
@@ -19804,10 +19857,25 @@ private Map _validateMcpDeviceScope(scopeValue) {
         message: "MCP device-access scope updated (mode=${mode}): ${resultIds.size()} ${dw(resultIds.size())} authorized, ${added.size()} ${dw(added.size())} added, ${removed.size()} ${dw(removed.size())} removed. Device visibility changed -- MCP clients may need to reconnect to refresh which devices are exposed."
     ]
 }
-private coerceSettingValue(String key, value, String type) {
+private Set _mcpSettingsBlocked() {
+    return ["enableWrite", "enableDeveloperMode", "disabled_tools", "disabled_gateways",
+            "protectedAppIds", "enforceOriginValidation", "additionalAllowedOrigins"] as Set
+}
+private Map _mcpSettingInputs() {
+    Map inputs = [:]
+    Integer appId = app.id as Integer
+    [null, "advancedOverridesPage"].each { String page ->
+        (_rmFetchConfigJson(appId, page)?.configPage?.sections ?: []).each { section ->
+            (section?.input ?: []).each { input -> if (input?.name) inputs.put(input.name.toString(), input) }
+        }
+    }
+    return inputs
+}
+private coerceSettingValue(String key, value, Map input) {
     if (value == null) {
         throw new IllegalArgumentException("Setting '${key}' value cannot be null")
     }
+    String type = input.type?.toString()
     switch (type) {
         case "bool":
             if (value instanceof Boolean) return value
@@ -19816,16 +19884,39 @@ private coerceSettingValue(String key, value, String type) {
             if (s == "false") return false
             throw new IllegalArgumentException("Setting '${key}' expects a boolean (true/false), got: ${_describeValueForError(value)}")
         case "number":
-            if (value instanceof Number) return value
+        case "decimal":
             def s = value.toString()
-            if (s.isInteger()) return s.toInteger()
-            if (s.isLong()) return s.toLong()
-            if (s.isBigDecimal()) return s.toBigDecimal()
-            throw new IllegalArgumentException("Setting '${key}' expects a number, got: ${_describeValueForError(value)}")
+            if (!(value instanceof Number) && !s.isBigDecimal()) {
+                throw new IllegalArgumentException("Setting '${key}' expects a number, got: ${_describeValueForError(value)}")
+            }
+            BigDecimal n = s.toBigDecimal()
+            if (type == "number" && n.remainder(BigDecimal.ONE) != BigDecimal.ZERO) {
+                throw new IllegalArgumentException("Setting '${key}' expects a whole number, got: ${s}")
+            }
+            def range = input.range?.toString()?.split(/\.\./)
+            if (range?.size() == 2 && range.every { it.isBigDecimal() } && (n < range[0].toBigDecimal() || n > range[1].toBigDecimal())) {
+                throw new IllegalArgumentException("Setting '${key}' must be from ${range[0]} to ${range[1]}, got: ${s}")
+            }
+            return type == "number" ? (n.abs() <= Integer.MAX_VALUE ? n.intValue() : n.longValue()) : n
         case "enum":
+            List allowed = (input.options ?: []).collect { it instanceof Map ? it.keySet() : [it] }.flatten()*.toString()
+            List chosen = input.multiple == true ? (value instanceof List ? value : [value])*.toString() : [value.toString()]
+            def bad = chosen.findAll { !allowed.contains(it) }
+            if (bad || (input.multiple != true && value instanceof List)) {
+                throw new IllegalArgumentException("Setting '${key}' must be ${input.multiple == true ? 'a list of' : 'one of'}: ${allowed.join(', ')}; got: ${_describeValueForError(value)}")
+            }
+            return input.multiple == true ? chosen : chosen[0]
+        case "text":
+        case "textarea":
+        case "string":
+        case "email":
+        case "phone":
+            if (value instanceof Map || value instanceof List) {
+                throw new IllegalArgumentException("Setting '${key}' expects text, got: ${_describeValueForError(value)}")
+            }
             return value.toString()
         default:
-            return value
+            throw new IllegalArgumentException("Setting '${key}' is a ${type} input, which this tool cannot write. Change it on the MCP Rule Server app page.")
     }
 }
 def getPackageSourceBase() {
@@ -20271,7 +20362,7 @@ def _getAllToolDefinitions_partSelfAdmin() {
             inputSchema: [
                 type: "object",
                 properties: [
-                    settings: [type: "object", description: "Map of setting key → new value[[FLAT_TRIM]] (e.g. {\"mcpLogLevel\":\"warn\",\"enableCustomRuleEngine\":true})[[/FLAT_TRIM]]. Unlisted keys are rejected. bypassDeviceAllowlist (bool, default OFF): DANGEROUS escape hatch — when ON native device reads, writes, commands, inventory, health, dependents, swaps and replacements reach ANY hub device by id, IGNORING selectedDevices. Allowlisted keys: mcpLogLevel, debugLogging, maxCapturedStates, loopGuardMax, loopGuardWindowSec, enableRead, enableCustomRuleEngine, useGateways, enableMandatoryBPS, bypassDeviceAllowlist, maxConcurrentWrites, backupBeforeRuleEdits, backupEveryRuleWrite, backupBudgetMb, enableLocalAccess, enableCloudAccess, redactAccessTokens, redactCredentials, selectedDevices.[[FLAT_TRIM]] enableLocalAccess / enableCloudAccess (bool): allow requests over the LAN / Hubitat cloud endpoint; a call cannot turn off the connection it arrived on.[[/FLAT_TRIM]] mcpLogLevel: debug|info|warn|error. maxConcurrentWrites: integer 0-100[[FLAT_TRIM]] (default 2; 0 disables the server-side all-write concurrency cap)[[/FLAT_TRIM]]. backupBeforeRuleEdits (bool, default ON): take one fresh snapshot per native rule edit batch or form workflow. backupEveryRuleWrite (bool, default OFF): take a fresh snapshot before every edit instead of reusing the app's snapshot from the last hour.[[FLAT_TRIM]] backupBudgetMb: whole number of MB from 1 to 1000000 (default 10): code and rule backups are evicted only when together they exceed it, oldest first across every item, and only the backup being taken and an active restore target are kept; see hub_get_tool_guide(section='backup').[[/FLAT_TRIM]][[FLAT_TRIM]] bypassDeviceAllowlist is independent of Developer Mode.[[/FLAT_TRIM]] selectedDevices = the device-access scope[[FLAT_TRIM]]: {mode:replace|add|remove, ids:[device id strings]}; a bare array is shorthand for a destructive replace[[/FLAT_TRIM]] — see hub_get_tool_guide(section='hub_admin_write_system') for per-mode semantics."],
+                    settings: [type: "object", description: "Map of setting key → new value[[FLAT_TRIM]] (e.g. {\"mcpLogLevel\":\"warn\",\"enableCustomRuleEngine\":true})[[/FLAT_TRIM]]. Any setting on the app's pages except enableWrite, enableDeveloperMode, disabled_tools, disabled_gateways, protectedAppIds, enforceOriginValidation and additionalAllowedOrigins; its type, range and options come from the page, and an unknown key is refused with the list of settings. bypassDeviceAllowlist (bool, default OFF): DANGEROUS escape hatch — when ON native device reads, writes, commands, inventory, health, dependents, swaps and replacements reach ANY hub device by id, IGNORING selectedDevices.[[FLAT_TRIM]] enableLocalAccess / enableCloudAccess (bool): allow requests over the LAN / Hubitat cloud endpoint; a call cannot turn off the connection it arrived on.[[/FLAT_TRIM]] mcpLogLevel: debug|info|warn|error. maxConcurrentWrites: integer 0-100[[FLAT_TRIM]] (default 2; 0 disables the server-side all-write concurrency cap)[[/FLAT_TRIM]]. backupBeforeRuleEdits (bool, default ON): take one fresh snapshot per native rule edit batch or form workflow. backupEveryRuleWrite (bool, default OFF): take a fresh snapshot before every edit instead of reusing the app's snapshot from the last hour.[[FLAT_TRIM]] backupBudgetMb: whole number of MB from 1 to 1000000 (default 10): code and rule backups are evicted only when together they exceed it, oldest first across every item, and only the backup being taken and an active restore target are kept; see hub_get_tool_guide(section='backup').[[/FLAT_TRIM]][[FLAT_TRIM]] bypassDeviceAllowlist is independent of Developer Mode.[[/FLAT_TRIM]] selectedDevices = the device-access scope[[FLAT_TRIM]]: {mode:replace|add|remove, ids:[device id strings]}; a bare array is shorthand for a destructive replace[[/FLAT_TRIM]] — see hub_get_tool_guide(section='hub_admin_write_system') for per-mode semantics."],
                     clientToken: [type: "object", description: "Per-client tokens, instead of settings: see hub_get_tool_guide(section='hub_admin_write_system').[[FLAT_TRIM]] {action: list|create|update|rotate|revoke, ...}. Shape: clientId (update/rotate/revoke), label (create), access? {tools: [names]|\"all\", read, write, local, cloud, toolNumber: main|none|0-9}. create and rotate return the new token; a new client starts with every grantable tool on and access narrows it.[[/FLAT_TRIM]]"],
                     confirm: [type: "boolean", description: "REQUIRED: must be true to confirm the operation"]
                 ],
@@ -21340,7 +21431,7 @@ private Map _rmRestoreNativeEdit(Map snapshot, String sourceBackupKey) {
     try {
         undo = _rmBackupRuleSnapshot(id.toString().toInteger(), 'pre-native-restore', true, sourceBackupKey)
         if (!(undo?.backupKey instanceof String) || !undo.backupKey) throw new IllegalStateException('Pre-restore recovery capture returned no handle')
-        NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.appId?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
+        _nfForgetApp(id, true)
         attempted = true
         if (_nrState(id).stopped != true) _nrHandle(id).appButtonHandler('stopRule')
         def wantedNames = plan.collect { it.name }
@@ -22386,7 +22477,7 @@ def _getAllToolDefinitions_partNativeRM() {
         ],
         [
             name: "hub_set_native_app",
-            description: "Create, update or drive the native forms of classic Hubitat apps: Room Lighting, Button Controllers and Button Rules, Basic Rules, Notifier, Groups and Scenes, Thermostat Scheduler and Controller, and user or community apps. Omit operation for help; select a write operation without confirm for its schema. create and update run the app's own pages and Done as the browser does. Writes require confirm=true and a recent backup; partial changes can remain. Rule Machine rules use hub_set_rule (create appType rule_machine makes only an empty rule); guide: set_native_app_reference.",
+            description: "Create, update or drive the native forms of classic Hubitat apps: Room Lighting, Button Controllers and Button Rules, Basic Rules, Notifier, Groups and Scenes, Thermostat Scheduler and Controller, and user or community apps. Omit operation for help; select a write operation without confirm for its schema. create and update run the app's own pages and Done as the browser does. Writes require confirm=true and a recent backup; partial changes can remain. A reply too long for the response limit gives its defaults reports as counts. Rule Machine rules use hub_set_rule (create appType rule_machine makes only an empty rule); guide: set_native_app_reference.",
             inputSchema: [type: "object", additionalProperties: false, properties: [operation: [type: "string", enum: ["create", "update", "form"]], appId: [type: "integer", minimum: 1], args: [type: "object"], confirm: [type: "boolean"], bestPracticeKey: [type: "string"]]]
         ],
         [
@@ -23554,22 +23645,43 @@ Map _rmBackupRuleSnapshot(Integer ruleId, String reason, boolean requireNativeEx
     def built = requireNativeExport ? _rmBuildNativeEditSnapshot(ruleId, reason, _rmCaptureRuleExport(ruleId)) : _rmBuildRuleSnapshot(ruleId, reason, activePage)
     return _withBackupLock("rule ${ruleId} snapshot (${reason})") { _rmWriteRuleSnapshotLocked(ruleId, reason, built.snapshot as Map, protectedKey) }
 }
-private Set _rmRedactSnapshotPasswords(Map config, Map status) {
+private Set _rmRedactSnapshotPasswords(Map config, Map status, Map hidden = [:]) {
     Set names = [] as Set
+    String marker = _appConfigRedactedMarker()
     if (status?.appSettings instanceof List) status.appSettings.each { row ->
-        if (row instanceof Map && row.name && (row.type?.toString() == 'password' || _appConfigIsSecretSetting(row.name, row.type, row.value))) { names << row.name.toString(); row.value = null }
+        if (row instanceof Map && row.name && (row.type?.toString() == 'password' || _appConfigIsSecretSetting(row.name, row.type, row.value))) {
+            names << row.name.toString()
+            _appConfigMaskedLeaves(row.value, marker, hidden, 1)
+            row.value = null
+        }
     }
     (config?.configPage?.sections ?: []).each { section ->
         (section instanceof Map && section.input instanceof List ? section.input : []).each { input ->
             if (input instanceof Map && input.name && (input.type?.toString() == 'password' || input.name.toString() in names ||
                     _appConfigIsSecretSetting(input.name, input.type, input.value != null ? input.value : input.defaultValue))) {
                 names << input.name.toString()
-                ['value', 'defaultValue'].each { key -> if (input.containsKey(key)) input.put(key, null) }
+                ['value', 'defaultValue'].each { key -> if (input.containsKey(key)) { _appConfigMaskedLeaves(input.get(key), marker, hidden, 1); input.put(key, null) } }
             }
         }
     }
-    if (config?.settings instanceof Map) names.each { config.settings.remove(it) }
+    if (config?.settings instanceof Map) names.each { _appConfigMaskedLeaves(config.settings.remove(it), marker, hidden, 1) }
     names
+}
+private void _rmMaskSnapshotText(Map config, Map status, Map hidden, boolean ruleState) {
+    if (!hidden) return
+    Map mask = [names: [], codes: [], texts: hidden, textsOnly: true]
+    Closure walk
+    walk = { node ->
+        if (node instanceof List) return node.collect { walk.call(it) }
+        if (!(node instanceof Map)) return node
+        node.collectEntries { k, v ->
+            [(k): v instanceof CharSequence ? (k in ['title', 'description', 'paragraph', 'text', 'url'] ? _ruleSecretsMasked(v, mask) : v) : (k == 'options' ? v : walk.call(v))]
+        }
+    }
+    if (config?.configPage != null) config.configPage = walk.call(config.configPage)
+    if (!ruleState && status != null) ['appState', 'eventSubscriptions', 'scheduledJobs'].each { key ->
+        if (status.get(key) != null) status.put(key, _ruleSecretsMasked(status.get(key), mask))
+    }
 }
 private String _rmRedactExportSecrets(String nativeExport, Set names) {
     def payload = new groovy.json.JsonSlurper().parseText(nativeExport)
@@ -23645,7 +23757,10 @@ private Map _rmBuildRuleSnapshot(Integer ruleId, String reason, String activePag
     if (config?.app?.appType instanceof Map) {
         ["oauthClientId", "oauthClientSecret", "encryptedPassword", "sourcePassword"].each { config.app.appType.remove(it) }
     }
-    Set redacted = _rmRedactSnapshotPasswords(config, status instanceof Map ? status : null)
+    Map hidden = [:]
+    Set redacted = _rmRedactSnapshotPasswords(config, status instanceof Map ? status : null, hidden)
+    _rmMaskSnapshotText(config, status instanceof Map ? status : null, hidden,
+        detectedAppType == "rule_machine" || _rmIsEditableRuleType(config?.app?.appType?.namespace, config?.app?.appType?.name))
     def snapshot = [
         schemaVersion: 1,
         ruleId: ruleId,
@@ -24491,11 +24606,15 @@ Map toolSetNativeApp(Map request) {
     if (operation == 'create') {
         _naValidateCreate(arguments)
         requireDestructiveConfirm(true)
-        return arguments.appType == 'button_rule' ? _naCreateButtonRule(arguments) : _naCreate(arguments)
+        return _naFit(arguments.appType == 'button_rule' ? _naCreateButtonRule(arguments) : _naCreate(arguments))
     }
     _naValidateUpdate(arguments)
     requireDestructiveConfirm(true)
-    return _naUpdate(request.appId.toString().toLong(), arguments)
+    return _naFit(_naUpdate(request.appId.toString().toLong(), arguments))
+}
+private Map _naFit(Map result) {
+    Map sent = _redactsAccessTokens() ? _redactAccessTokens(result) : result
+    _toolResultEnvelopeBytes(sent) <= _responseSizeLimitBytes() - 2048 ? sent : _nfCountDefaults(sent)
 }
 private void _naValidateCreate(Map args) {
     List buttonKeys = ['controllerId', 'buttonNumber', 'event']
@@ -24516,9 +24635,7 @@ private void _naValidateUpdate(Map args) {
     if (args.page != null && !(args.page ==~ /[A-Za-z_][A-Za-z0-9_.-]*/)) throw new IllegalArgumentException('page must be a native page name (letters, digits, underscore, dot or hyphen) from page.hrefs in hub_get_app_config.')
 }
 private String _naDone(Map context) { ['_action_update|Done|', '_action_previous|Done|', '_action_done|Done|'].find { context.controls.containsKey(it) } }
-private Map _naSave(Long id, Map context, Map supplied, String from, boolean existing) {
-    List posted = []
-    List rejected = []
+private Map _naSave(Long id, Map context, Map supplied, String from, boolean existing, List posted, List rejected) {
     Map label = [:]
     Map page = context
     Map pending = supplied
@@ -24526,11 +24643,9 @@ private Map _naSave(Long id, Map context, Map supplied, String from, boolean exi
     List revealing = supplied.keySet().findAll { context.get('fields').get(it)?.submitOnChange }.collect { it.toString() }
     if (_naDone(context) && revealing) {
         Map change = _nfPrepare(id, page, pending, null, 'hub_set_native_app')
-        Map answer = _nfExecute(id, change)
+        Map answer = _nfRun(id, change, posted, rejected)
         label = answer.findAll { k, v -> k in ['labelRestored', 'labelLost'] }
         changed = true
-        posted.addAll(change.defaults)
-        rejected.addAll(change.rejected)
         page = _nfContext(id, answer.model, from)
         pending = [:]
     }
@@ -24542,11 +24657,10 @@ private Map _naSave(Long id, Map context, Map supplied, String from, boolean exi
         if (!existing) throw new IllegalArgumentException("The first page accepted ${revealing.join(', ')}, but the page that save rendered needs more before its Done (${refused.message})".toString())
         throw new IllegalArgumentException("${supplied.keySet().join(', ')} saved, but the page that save rendered refused its Done (${refused.message}); its Done was not pressed. Set what it now asks for in another call.".toString())
     }
-    Map answer = (pending || done) ? _nfExecute(id, plan) : null
-    if (answer?.posted) { posted.addAll(plan.defaults); rejected.addAll(plan.rejected) }
+    Map answer = (pending || done) ? _nfRun(id, plan, posted, rejected) : null
     if (answer?.labelRestored || answer?.labelLost) label = answer.findAll { k, v -> k in ['labelRestored', 'labelLost'] }
     [answer: answer, done: done, page: page.page.name?.toString(), committed: done == '_action_update|Done|' && answer?.model?.location != null,
-     wrote: changed || answer?.posted == true, posted: posted, rejected: rejected] + label
+     wrote: changed || answer?.posted == true] + label
 }
 private void _naLabelResult(Map result, Map saved, List notes) {
     if (saved.labelRestored) {
@@ -24606,13 +24720,13 @@ private String _naRemoveUnfinished(Long id) {
     if (failure) mcpLog('warn', 'rm-native', "hub_set_native_app create: removing unfinished app ${id} failed: ${failure}")
     failure
 }
-private Map _naRefusedCreate(String type, Long childId, String message, String guide, String advice = null, String note = null) {
+private Map _naRefusedCreate(String type, Long childId, String message, String guide, String advice = null, String note = null, Map report = [:]) {
     String reason = message?.toString()?.replaceFirst(/\.?$/, '.')
     String cleanup = _naRemoveUnfinished(childId)
     if (cleanup == null) return [success: false, appType: type, error: "${reason} The new app was removed, so nothing was created${advice ? '; ' + advice : ''}.".toString(),
         note: "${note ?: 'Correct the arguments and create again.'}${guide}".toString()]
     [success: false, appType: type, appId: childId, error: "${reason} Removing the unfinished app then failed: ${cleanup}".toString(),
-     note: "Delete app ${childId} with hub_delete_native_app before creating again.${guide}".toString()]
+     note: "Delete app ${childId} with hub_delete_native_app before creating again.${guide}".toString()] + report
 }
 private Map _naBusy(IllegalStateException busy, Map target, String guide) {
     [success: false] + target + [error: busy.message, note: "Wait for the running form operation to finish, then retry.${guide}".toString()]
@@ -24629,6 +24743,7 @@ private Map _naCreate(Map args) {
     try { _nfAcquire(parentId) }
     catch (IllegalStateException busy) { return _naBusy(busy, [appType: type], guide) }
     Long childId = null
+    boolean createSent = false
     try {
         Map child = null
         Map supplied = new LinkedHashMap(args.get('fields') ?: [:])
@@ -24650,7 +24765,9 @@ private Map _naCreate(Map args) {
                 return [success: false, appType: type, error: "The ${reg.parentTypeName} page offers no control that creates ${reg.appName}; it offers ${offered ?: 'none'}. Nothing was created.".toString(),
                         note: "Open the ${reg.parentTypeName} app with operation:'form' to see what it offers.${guide}".toString()]
             }
-            Map made = _nfExecute(parentId, _nfPrepare(parentId, parent, [:], create.controlId, 'hub_set_native_app'))
+            Map plan = _nfPrepare(parentId, parent, [:], create.controlId, 'hub_set_native_app')
+            createSent = true
+            Map made = _nfExecute(parentId, plan)
             if (made.createdMismatch) {
                 mcpLog('warn', 'rm-native', "hub_set_native_app create of ${type}: ${made.createdMismatch}; left in place")
                 return [success: false, appType: type, appId: made.createdId, error: "${made.createdMismatch}; it was left in place.".toString(),
@@ -24677,15 +24794,16 @@ private Map _naCreate(Map args) {
                     note: (cleanup == null ? 'The unfinished app was removed; nothing was created.' : "Delete app ${childId} with hub_delete_native_app before creating again.").toString() + guide + unchecked]
         }
         Map saved
-        try { saved = _naSave(childId, child, supplied, null, false) }
+        List posted = [], rejected = []
+        try { saved = _naSave(childId, child, supplied, null, false, posted, rejected) }
         catch (IllegalArgumentException refused) {
             List revealing = supplied.keySet().findAll { child.get('fields').get(it)?.submitOnChange }.collect { it.toString() }
             return _naRefusedCreate(type, childId, refused.message, guide,
-                "create without ${revealing.join(', ')} and finish it with update or form".toString())
+                "create without ${revealing.join(', ')} and finish it with update or form".toString(), null, _nfDefaultsReport(posted, rejected))
         } catch (Exception failure) {
             Map masked = _nfFailureLogged(childId, "hub_set_native_app create: saving the first page of new app ${childId} failed".toString(), failure)
             return [success: false, partial: true, appType: type, appId: childId, error: masked.error,
-                    note: "App ${childId} exists and its page may already be saved. Open it with hub_set_native_app(operation:'form', appId:${childId}, args:{steps:[{kind:'open'}]}, confirm:true) to see its state, then finish or delete it; do not create it again.${guide}${masked.unchecked ? ' ' + masked.unchecked : ''}".toString()]
+                    note: "App ${childId} exists and its page may already be saved. Open it with hub_set_native_app(operation:'form', appId:${childId}, args:{steps:[{kind:'open'}]}, confirm:true) to see its state, then finish or delete it; do not create it again.${guide}${masked.unchecked ? ' ' + masked.unchecked : ''}".toString()] + _nfDefaultsReport(posted, rejected)
         }
         boolean refusedDone = saved.done && !saved.committed && saved.done != '_action_done|Done|'
         if (refusedDone) {
@@ -24698,10 +24816,10 @@ private Map _naCreate(Map args) {
             }
             return _naRefusedCreate(type, childId, "The hub rendered the first page again instead of accepting its Done, so the app was not installed" +
                 (asks ? "; the page asks for ${asks.join(', ')}" : ''), guide, null,
-                "Create it through the parent's form, which shows what its first page asks for: hub_set_native_app(operation:'form', appId:${parentId}, args:{steps:[{kind:'open'}]}, confirm:true), then activate its create control.".toString())
+                "Create it through the parent's form, which shows what its first page asks for: hub_set_native_app(operation:'form', appId:${parentId}, args:{steps:[{kind:'open'}]}, confirm:true), then activate its create control.".toString(), _nfDefaultsReport(posted, rejected))
         }
         Map written = saved.wrote ? supplied : [:]
-        Map report = _nfDefaultsReport(saved.posted, saved.rejected)
+        Map report = _nfDefaultsReport(posted, rejected)
         Map back
         try { back = _naReadBack(childId, child, written) }
         catch (Exception failure) {
@@ -24736,7 +24854,7 @@ private Map _naCreate(Map args) {
         }
         result.note = notes.join(' ') + guide
         return result
-    } finally { _nfForget(parentId); _nfRelease(parentId) }
+    } finally { _nfForgetApp(parentId, createSent); _nfRelease(parentId) }
 }
 private Map _naSetBut(Map context, String name) { context.controls.values().find { it.kind == 'button' && it.stateAttribute == 'setBut' && it.name == name } }
 private Map _naCreateButtonRule(Map args) {
@@ -24756,6 +24874,7 @@ private Map _naCreateButtonRule(Map args) {
     Map backup = null
     boolean attempted = false
     Long openedId = null
+    List posted = [], rejected = []
     try {
         backup = _nfBackup(controllerId, controller, null)
         Map context = _nfContext(controllerId, _nfPage(controllerId))
@@ -24766,12 +24885,12 @@ private Map _naCreateButtonRule(Map args) {
             Map add = context.controls.values().find { it.kind == 'button' && it.stateAttribute == 'addBut' }
             if (!add) throw new IllegalArgumentException("Button Controller ${controllerId} renders no Add Button control. Assign its button device first: hub_set_native_app(operation:'update', appId:${controllerId}, args:{fields:{buttonDev:['<device id>']}}, confirm:true).".toString())
             attempted = true
-            context = _nfContext(controllerId, _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], add.controlId, 'hub_set_native_app')).model)
+            context = _nfContext(controllerId, _nfRun(controllerId, _nfPrepare(controllerId, context, [:], add.controlId, 'hub_set_native_app'), posted, rejected).model)
             List offered = context.get('fields').newBut?.options*.value
             if (!(number.toString() in offered)) {
                 Map cancel = context.controls.values().find { it.kind == 'button' && it.name == 'cancelBtn' }
                 if (!cancel) throw new IllegalStateException("The Add Button picker does not offer button ${number} and the page renders no Cancel".toString())
-                _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], cancel.controlId, 'hub_set_native_app'))
+                _nfRun(controllerId, _nfPrepare(controllerId, context, [:], cancel.controlId, 'hub_set_native_app'), posted, rejected)
                 Map after = _nfContext(controllerId, _nfPage(controllerId))
                 String refusal = "The controller's Add Button picker offers buttons ${offered ?: 'none'}, not ${number}; a button already defined is not offered again."
                 if (after.get('fields').containsKey('newBut')) throw new IllegalStateException("${refusal} Its Cancel was pressed, but the controller still renders the Add Button picker".toString())
@@ -24779,16 +24898,16 @@ private Map _naCreateButtonRule(Map args) {
                     throw new IllegalStateException("${refusal} Its Cancel was pressed, but the controller no longer renders its Add Button".toString())
                 }
                 return [success: false, appType: 'button_rule', controllerId: controllerId, buttonNumber: number, event: event, backup: backup,
-                        error: "${refusal} The controller was left unchanged.".toString(),
-                        note: "Cancel was pressed; the controller renders as before. Choose a button number the picker offers.${guide}".toString()]
+                        error: "${refusal} The controller was left unchanged${posted ? ', apart from the page defaults in defaultsPosted' : ''}.".toString(),
+                        note: "Cancel was pressed; the controller renders as before. Choose a button number the picker offers.${guide}".toString()] + _nfDefaultsReport(posted, rejected)
             }
-            _nfExecute(controllerId, _nfPrepare(controllerId, context, [newBut: [number.toString()]], null, 'hub_set_native_app'))
+            _nfRun(controllerId, _nfPrepare(controllerId, context, [newBut: [number.toString()]], null, 'hub_set_native_app'), posted, rejected)
             context = _nfContext(controllerId, _nfPage(controllerId))
             setBut = _naSetBut(context, wanted)
             if (!setBut) throw new IllegalStateException("Button ${number} was added, but the controller offers no rule to create for ${event}".toString())
         }
         attempted = true
-        Map answer = _nfExecute(controllerId, _nfPrepare(controllerId, context, [:], setBut.controlId, 'hub_set_native_app'))
+        Map answer = _nfRun(controllerId, _nfPrepare(controllerId, context, [:], setBut.controlId, 'hub_set_native_app'), posted, rejected)
         Map opened = answer.navigation ?: _nfNavigation(controllerId, answer.model)
         Long ruleId = opened?.appId == controllerId ? null : opened?.appId
         openedId = ruleId
@@ -24797,7 +24916,7 @@ private Map _naCreateButtonRule(Map args) {
             throw new IllegalStateException('The controller did not open a new Button Rule')
         }
         return [success: true, appId: ruleId, appType: 'button_rule', label: rule.label?.toString(), controllerId: controllerId, buttonNumber: number, event: event, backup: backup,
-         note: "Created button rule ${ruleId}; the controller seeded its trigger (button ${number} ${event}). Author its actions with hub_set_rule(operation:'update', ruleId:${ruleId}, args:{changes:[...]}, confirm:true); it shows as not installed until it has one.${guide}".toString()]
+         note: "Created button rule ${ruleId}; the controller seeded its trigger (button ${number} ${event}). Author its actions with hub_set_rule(operation:'update', ruleId:${ruleId}, args:{changes:[...]}, confirm:true); it shows as not installed until it has one.${guide}".toString()] + _nfDefaultsReport(posted, rejected)
     } catch (Exception failure) {
         if (failure instanceof IllegalArgumentException && !attempted) throw failure
         mcpLogError('rm-native', "hub_set_native_app create: button rule under controller ${controllerId} failed", failure)
@@ -24807,8 +24926,8 @@ private Map _naCreateButtonRule(Map args) {
         partial.note = ("The controller may now hold button ${number} or a new rule" + (openedId != null ? " (it opened app ${openedId})" : '') +
             ". Open it with hub_set_native_app(operation:'form', appId:${controllerId}, args:{steps:[{kind:'open'}]}, confirm:true) before retrying" +
             (backup?.backupKey ? "; hub_restore_backup(backupKey:'${backup.backupKey}') returns it to its state before this call." : '.') + guide).toString()
-        return partial
-    } finally { _nfForget(controllerId); _nfRelease(controllerId) }
+        return partial + _nfDefaultsReport(posted, rejected)
+    } finally { _nfForgetApp(controllerId, attempted); _nfRelease(controllerId) }
 }
 private Map _naUpdate(Long id, Map args) {
     Map fields = args.get('fields')
@@ -24847,9 +24966,7 @@ private Map _naUpdate(Long id, Map args) {
         if (page && context.page.name != page) throw new IllegalArgumentException("App ${id} renders no page '${page}' (the hub rendered '${context.page.name}'); hub_get_app_config lists the pages a page links to under page.hrefs. Nothing was written.".toString())
         _nfPrepare(id, context, fields, _naDone(context), 'hub_set_native_app')
         attempted = true
-        Map saved = _naSave(id, context, fields, subPage ? root : null, true)
-        posted.addAll(saved.posted)
-        notPosted.addAll(saved.rejected)
+        Map saved = _naSave(id, context, fields, subPage ? root : null, true, posted, notPosted)
         boolean committed = saved.committed
         String uncommitted = null
         boolean refused = false
@@ -24857,8 +24974,7 @@ private Map _naUpdate(Long id, Map args) {
             Map parent = _nfContext(id, saved.answer.model)
             if (parent.controls.containsKey('_action_update|Done|')) {
                 Map commit = _nfPrepare(id, parent, [:], '_action_update|Done|', 'hub_set_native_app')
-                Map reply = _nfExecute(id, commit)
-                if (reply.posted) { posted.addAll(commit.defaults); notPosted.addAll(commit.rejected) }
+                Map reply = _nfRun(id, commit, posted, notPosted)
                 committed = reply.model?.location != null
                 refused = !committed
                 if (refused) uncommitted = "The hub rendered page '${parent.page.name}' again instead of accepting its Done, so the app's update did not run; open it with operation:'form' to see what it asks for."
@@ -24896,10 +25012,10 @@ private Map _naUpdate(Long id, Map args) {
         return result
     } catch (IllegalArgumentException refused) {
         if (!attempted) throw refused
-        return _naUpdateFailure(id, refused, backup, true, guide)
+        return _naUpdateFailure(id, refused, backup, true, guide) + _nfDefaultsReport(posted, notPosted)
     } catch (Exception failure) {
-        return _naUpdateFailure(id, failure, backup, attempted, guide)
-    } finally { _nfForget(id); _nfRelease(id) }
+        return _naUpdateFailure(id, failure, backup, attempted, guide) + _nfDefaultsReport(posted, notPosted)
+    } finally { _nfForgetApp(id, attempted); _nfRelease(id) }
 }
 private Map _naUpdateFailure(Long id, Exception failure, Map backup, boolean attempted, String guide) {
     Map masked = _nfFailureLogged(id, "hub_set_native_app update failed for app ${id}".toString(), failure)
@@ -24935,19 +25051,23 @@ hub_set_native_app works on classic Hubitat apps (dynamicPage apps), user and co
 
 ### create
 
-operation:"create" with args:{appType,name?,fields?} does what Apps does: it opens the type's parent app (installing it first when the hub lacks it), presses that page's Create control, fills the new app's first page with fields and presses its Done, which installs the app. name goes to the label input the first page renders (origLabel, name, or the hub's own label field); a type whose first page renders none of them (Button Controller, Basic Rule, Thermostat Scheduler and Controller) refuses name. appType button_controller requires fields.buttonDev and is refused without it before anything is installed. fields are checked against that page before anything is saved: an input it does not render, a button, a disabled input, a bad value or device ID, or a required input left empty for the Done is refused with success:false, and the new app is removed. Inputs that a choice reveals belong to update or form. The result reports appId, label, fieldsApplied, and fieldsNotLanded (with success:false) for any field the hub did not store as written. installed:false means the first page has no Done (Basic Rule: finish it with form). A Done the hub answers by rendering the first page again returns success:false with what that page asks for, and the new app is removed. appType rule_machine makes only an empty rule.
+operation:"create" with args:{appType,name?,fields?} does what Apps does: it opens the type's parent app (installing it first when the hub lacks it), presses that page's Create control, fills the new app's first page with fields and presses its Done, which installs the app. name goes to the label input the first page renders (origLabel, name, or the hub's own label field); a type whose first page renders none of them (Button Controller, Basic Rule, Thermostat Scheduler and Controller) refuses name. appType button_controller requires fields.buttonDev and is refused without it before anything is installed. fields are checked against that page before anything is saved: an input it does not render, a button, a disabled input, a bad value or device ID, or a required input left empty for the Done is refused with success:false, and the new app is removed; if removing it fails, the reply names it in appId with the defaults reports of its posts. Inputs that a choice reveals belong to update or form. The result reports appId, label, fieldsApplied, and fieldsNotLanded (with success:false) for any field the hub did not store as written, and, as update does, defaultsPosted and defaultsNotPosted (as counts when the reply is too long). installed:false means the first page has no Done (Basic Rule: finish it with form). A Done the hub answers by rendering the first page again returns success:false with what that page asks for, and the new app is removed. appType rule_machine makes only an empty rule. Only the appType values listed are created here; another built-in type that discovery lists (Mirror, for one) is added in the hub's Apps page first, then edited with update or form when it has a classic page.
 
-A button_rule takes args:{appType:"button_rule",controllerId,buttonNumber,event} and no name or fields. It runs the Button Controller's own Add Button, the button number, then that event's Create Button Rule control. The controller needs its button device assigned first. A button number the controller does not offer returns success:false after its page's Cancel, with the controller as before and the recovery point taken before the call rendered anything. The controller seeds the trigger; add the actions with hub_set_rule(operation:"update",ruleId:<returned appId>).
+A button_rule takes args:{appType:"button_rule",controllerId,buttonNumber,event} and no name or fields. It runs the Button Controller's own Add Button, the button number, then that event's Create Button Rule control. The controller needs its button device assigned first. A button number the controller does not offer returns success:false after its page's Cancel, with the controller as before and the recovery point taken before the call rendered anything. The controller seeds the trigger; add the actions with hub_set_rule(operation:"update",ruleId:<returned appId>). defaultsPosted and defaultsNotPosted report the defaults the controller's own page posts sent, on success and failure alike.
 
 ### update
 
-operation:"update" with args:{fields:{input name:value},page?} opens the page (the default page, or page), sets the fields and presses that page's Done. hub_get_app_config shows a page's inputs, their values and, under page.hrefs, the pages it links to. A sub-page's Done returns to the root page, whose Done then commits the app and re-initializes it, as the browser's Done does; learning the root page's name renders the app's default page first, so a stateful wizard whose default page resets its progress is driven with operation:'form' and open.from instead. The read-back renders the page that was written. A page that names both a next and a done page has that Done pressed, which the hub answers by saving and rendering the page again (committed:false). A submitOnChange input posts the page first, as the browser does, and the Done is pressed on the page that post renders; if that page asks for a required input it revealed, the call stops before the Done, reports partial and says what was saved. Inputs not given keep their stored values; unset inputs with a page default save that default (defaultsPosted). Device inputs take device IDs (a list for a multiple input) or the {id:label} map hub_get_app_config returns; a multi-select enum takes a list; a mode input takes mode IDs as the page's options list them. A field the page does not render, a button, a disabled input, a bad value or device ID, or a required input left empty is refused before anything is written. An input that appears only after another choice needs that choice saved by an earlier update, or a form workflow. The result reports fieldsApplied and fieldsNotLanded (with success:false) from one read-back after the Done, and committed:false when the app's own Done did not run: with a note when the page renders none, and with success:false and the reason as error when the hub rendered the page again instead of accepting the Done (fieldsApplied still lists what it stored). A written input that the page no longer renders after the save, and that the app did not store, is listed under fieldsConsumed without failing the call: the app's own code used the value (a table editor adding a row, for one), so read the page to see the effect.
+operation:"update" with args:{fields:{input name:value},page?} opens the page (the default page, or page), sets the fields and presses that page's Done. hub_get_app_config shows a page's inputs, their values and, under page.hrefs, the pages it links to. A sub-page's Done returns to the root page, whose Done then commits the app and re-initializes it, as the browser's Done does; learning the root page's name renders the app's default page first, so a stateful wizard whose default page resets its progress is driven with operation:'form' and open.from instead. The read-back renders the page that was written. A page that names both a next and a done page has that Done pressed, which the hub answers by saving and rendering the page again (committed:false). A submitOnChange input posts the page first, as the browser does, and the Done is pressed on the page that post renders; if that page asks for a required input it revealed, the call stops before the Done, reports partial and says what was saved. Inputs not given keep their stored values; unset inputs with a page default save that default (defaultsPosted; a default the page refuses is listed in defaultsNotPosted with its reason, once per distinct field and reason). A failure reply lists the defaults of each post that returned before it failed, and a reply too long for the response limit gives the defaults reports as counts (defaultsPostedCount, defaultsNotPostedCount). Device inputs take device IDs (a list for a multiple input) or the {id:label} map hub_get_app_config returns; a multi-select enum takes a list; a mode input takes mode IDs as the page's options list them. A field the page does not render, a button, a disabled input, a bad value or device ID, or a required input left empty is refused before anything is written. An input that appears only after another choice needs that choice saved by an earlier update, or a form workflow. The result reports fieldsApplied and fieldsNotLanded (with success:false) from one read-back after the Done, and committed:false when the app's own Done did not run: with a note when the page renders none, and with success:false and the reason as error when the hub rendered the page again instead of accepting the Done (fieldsApplied still lists what it stored). A written input that the page no longer renders after the save, and that the app did not store, is listed under fieldsConsumed without failing the call: the app's own code used the value (a table editor adding a row, for one), so read the page to see the effect.
 
 Each update first takes a recovery point, before it renders any page: an exact export for a Rule Machine rule, otherwise a File Manager baseline of the app, reused for one hour unless every-write backups are on, and none while pre-edit backups are off. backup.backupKey restores it with hub_restore_backup.
 
 ### form
 
-operation:"form" with args:{steps:[...],optionsFor?} runs the native form engine on any enabled classic app. Steps, control IDs, validation, limits and result keys are those of Native Rule Forms in set_rule_reference, with appId in place of ruleId. While pre-edit backups are on (the default), a workflow takes the same recovery point as update before its first render. Protected and disabled apps are refused. A create_child control works only for built-in child app types.'''
+operation:"form" with args:{steps:[...],optionsFor?,controlsFor?} runs the native form engine on any enabled classic app. Steps, control IDs, validation, limits and result keys are those of Native Rule Forms in set_rule_reference, with appId in place of ruleId. While pre-edit backups are on (the default), a workflow takes the same recovery point as update before its first render. Protected and disabled apps are refused. A create_child control works only for built-in child app types.
+
+### Room Lighting
+
+The devices are the mainPage input roomDevsL: a list of device IDs, or the {id:label} map hub_get_app_config returns for it. Lighting periods are set on onDevicesPage: schedTypeL picks No Periods, Hub Modes or Time Periods, and Hub Modes reveals modes (required, mode IDs). What each device does in each period is not a setting but buttons on onDevicesPage, kept in the app's state, so update cannot set them. A form open of onDevicesPage returns each of them as a control: its controlId, and a title naming the device and what the button sets, with the current state where the app shows it ("... Will Be Activated" or "... Will Not Be Activated"); the controlId names the device ID and the period, which under Hub Modes is the mode ID (sw%7E<device>%7E<mode>|| is the button that switches whether a device is activated in a mode). Each press flips the setting. When the reply shortens the titles or lists only controlIds, open the page again with the buttons you need, and its Done, named in controlsFor. Run them with form: open onDevicesPage with from:"mainPage", activate the controls, then _action_previous|Done| (expectPage onDevicesPage) and _action_update|Done| (expectPage mainPage), activating those exact controlIds. When that open's step has retained:false (and the reply notRetained), the page is not kept between calls (see Native Rule Forms), so send all of those steps in one call; a call holds at most 16 steps, so more than 13 presses go in several calls, each with its own open and both Dones. After an interrupted call, read the page again before pressing: a press that already landed would be undone by pressing it again.'''
 }
 private Long _nrCreatedAppId(Object response) {
     String location = response?.location?.toString()?.trim()?.replaceFirst(/(?i)^Location:\s*/, '')
@@ -25992,9 +26112,6 @@ private List _ndLocalVariables(Long id) {
     if (!(all instanceof Map)) throw new IllegalStateException("Rule ${id} returned its local variables in an unexpected shape")
     all.collect { name, row -> _rmPublicLocalVariable(name?.toString(), row instanceof Map ? [type: row.type?.toString(), value: row.value] : [value: row]) }.sort { it.name }
 }
-private int _ndEnvelopeBytes(Map document) {
-    _resultFitBytes(groovy.json.JsonOutput.toJson(jsonRpcResult(0, [content: [[type: 'text', text: groovy.json.JsonOutput.toJson(document)]]])))
-}
 Map toolGetRuleDocument(Map args, Object health = null, Map lock = null) {
     Long id = _ndId(args.ruleId)
     boolean withLocals = args.localVariables == true
@@ -26042,7 +26159,7 @@ Map toolGetRuleDocument(Map args, Object health = null, Map lock = null) {
         _ndMaskRows(document, lock ?: marked.lock ?: settingsRead.lock)
         int budget = _responseSizeLimitBytes() - 1024
         String section = read.paged ? sections[0] : null
-        boolean overCap = !read.paged && _ndEnvelopeBytes(document) > budget
+        boolean overCap = !read.paged && _toolResultEnvelopeBytes(document) > budget
         Map parts = [:]
         if (overCap) {
             for (part in new ArrayList(document.keySet())) {
@@ -26053,7 +26170,7 @@ Map toolGetRuleDocument(Map args, Object health = null, Map lock = null) {
             List omitted = []
             for (part in parts.keySet()) {
                 document.put(part, parts.get(part))
-                if (_ndEnvelopeBytes(document) > budget) { document.remove(part); omitted << part }
+                if (_toolResultEnvelopeBytes(document) > budget) { document.remove(part); omitted << part }
             }
             if (omitted) {
                 section = omitted.remove(0)
@@ -26078,7 +26195,7 @@ Map toolGetRuleDocument(Map args, Object health = null, Map lock = null) {
                 List selected = rows.subList(start, end)
                 document.put(section, complete instanceof Map ? selected.collectEntries { entry -> [(entry.key): entry.value] } : selected)
                 document.nextCursor = end < total ? end.toString() : null
-                if (_ndEnvelopeBytes(document) <= budget) break
+                if (_toolResultEnvelopeBytes(document) <= budget) break
                 if (end - start > 1) { end = start + (end - start).intdiv(2); continue }
                 def kept = parts.keySet().find { it != section && document.containsKey(it) }
                 if (kept == null) return [success: false, health: document.health, ruleId: id, section: section,
@@ -26494,7 +26611,7 @@ private Map _ndApply(Long id, List changes, boolean created, Map before = null) 
         Map written = [success: true, ruleId: id, created: created, results: outcomes, broken: false, stopped: stopped, paused: paused, eventSubscriptions: lists.eventSubscriptions, scheduledJobs: lists.scheduledJobs, verification: 'Native persistence, compilation and activation checks passed; verify intended device behavior independently.']
         if (suppressed) written.subscriptionSettle = 'SUPPRESSED: Required Expression is false'
         int budget = _responseSizeLimitBytes() - 3072
-        if (_ndEnvelopeBytes(written) > budget) {
+        if (_toolResultEnvelopeBytes(written) > budget) {
             written.remove('eventSubscriptions')
             written.remove('scheduledJobs')
             written.eventSubscriptionCount = subscriptions.size()
@@ -26508,7 +26625,7 @@ private Map _ndApply(Long id, List changes, boolean created, Map before = null) 
         if (document.success == false) {
             written.documentReadError = document.error
             written.note = "The changes were written and verified; only reading the rule back failed. Do not send them again: read the rule with hub_set_rule(operation:'read') or hub_get_rule. See hub_get_tool_guide(section='set_rule_reference')."
-        } else if (document.pagedSection != null || _ndEnvelopeBytes(written + [document: document]) > budget) {
+        } else if (document.pagedSection != null || _toolResultEnvelopeBytes(written + [document: document]) > budget) {
             written.documentOmitted = true
             written.note = "The changes were written and verified; the rule's document is too large to return with them. Do not send them again: read it one section at a time with hub_set_rule(operation:'read', args:{sections:['actions'], cursor:'', limit:50}) and follow nextCursor. See hub_get_tool_guide(section='set_rule_reference')."
         } else written.document = document
@@ -26566,7 +26683,7 @@ Map toolUpdateRuleDocument(Map args) {
         if (marked.rows) written.brokenRowsBefore = marked.rows
         written
     } finally {
-        if (attempted) NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.appId?.toString() == id.toString() }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key, entry.value) }
+        if (attempted) _nfForgetApp(id, true)
         NATIVE_FORM_BUSY.remove(appKey)
     }
 }
@@ -26680,7 +26797,7 @@ private Map _ndOperationSchema(String operation) {
     } else if (operation == 'form') {
         properties = [steps: [type: 'array', minItems: 1, maxItems: 16, items: [type: 'object', additionalProperties: false,
             properties: [kind: [type: 'string', enum: ['open', 'submit']], page: [type: 'string'], from: [type: 'string'], expectPage: [type: 'string'], fields: [type: 'object'], activate: [type: 'string']], required: ['kind']]],
-            optionsFor: [type: 'array', maxItems: 32, items: [type: 'string']]]
+            optionsFor: [type: 'array', maxItems: 32, items: [type: 'string']], controlsFor: [type: 'array', maxItems: 32, items: [type: 'string'], description: 'controlIds of the final page, exactly as a reply returns them, to return whole when the reply is shortened to fit the response limit (left out only when even they cannot fit; a reply that shortens or drops control titles, short of the minimal reply, says in its note when none matched)']]
         required = ['steps']
     } else throw new IllegalArgumentException('Unknown rule operation; use read, create, update or form')
     [type: 'object', additionalProperties: false, properties: properties, required: required]
@@ -26781,14 +26898,19 @@ A read and a write's per-change results mask secrets as hub_get_rule does (a sec
 
 hub_set_rule(operation:"form",ruleId,args:{steps:[{kind:"open"}]},confirm:true) operates an enabled Rule-5.1 or Button Rule-5.1 rule, or its Rule Machine parent; hub_set_native_app(operation:"form",appId,...) runs the same steps, with the same keys, on any other classic app. Read action variants, input names and option values from the returned forms instead of guessing them. Even open renders execute app code and can change state or cause side effects. An open's optional page names a registered native page, and from names the page that links to it, so a sub-page opened directly offers its Done back to that parent. Follow returned controls for page parameters and breadcrumbs. A create_child control creates the parent's native child type, returns createdAppId and closes the parent context; open the child separately to configure it. Apps are deleted with hub_delete_native_app.
 
-Submit with {kind:"submit",expectPage:"last returned page",fields:{"native field name":value},activate:"returned controlId"}; without activate it saves the fields and refreshes the page. Control IDs tell apart native buttons that share a name, such as editing and deleting the same variable. Form results mask the page much as hub_get_app_config does. With Hide passwords and credentials on (the default), password-typed fields and fields whose names look like credentials (API keys, tokens, passwords, PINs, lock codes) read the same marker, and so do, in field values, option and device labels, control titles, messages, unsupported entries and a failed step's error, a secret-named URL parameter, a URL's user:password@ password, a lock-code action's parameters, a rule's credential-named local variable values and the stored value of a password or credential-named field on the page wherever else the page prints it; with it off they read as stored, except for a per-client token. Unlike hub_get_app_config, a form does not search the page text for settings that are not on the page or for App Status values other than a rule's locals. Access tokens, an accessToken local's value included, follow Hide access tokens. A field whose value carries a marker has redacted:true. When a rule's local variables cannot be read the form still returns, and localVariablesError says their values are not masked in the page text. A field value that contains a marker, whole or inside a URL, is refused: send the real value, or omit the field to keep the stored one. A page with both a next page and a done page renders its Done as the _action_done control, which the hub answers by saving the page and rendering that same page again. An app without pages also shows the hub's default fields, label (the app's name) and mode[mode] (a list of mode IDs from its options), and a page's own label and mode elements are the same two fields; the hub does not always keep the label posted with mode[mode], so after such a submit the label is checked and posted again on its own when the hub put back an older one (labelRestored). Native enum keys, device IDs, booleans and single/multiple cardinality are checked before the request. A file-text input takes the file's text, not a path. Each submit posts the supplied settings and, as the browser does, the shown default of every other input with no stored value; a password's default is never posted, and page code can still change its own settings. args.optionsFor:["device field name"] expands device choices on the final returned page.
+Submit with {kind:"submit",expectPage:"last returned page",fields:{"native field name":value},activate:"returned controlId"}; without activate it saves the fields and refreshes the page. Control IDs tell apart native buttons that share a name, such as editing and deleting the same variable. Form results mask the page much as hub_get_app_config does. With Hide passwords and credentials on (the default), password-typed fields and fields whose names look like credentials (API keys, tokens, passwords, PINs, lock codes) read the same marker, and so do, in field values, option and device labels, control titles, messages, unsupported entries and a failed step's error, a secret-named URL parameter, a URL's user:password@ password, a lock-code action's parameters, a rule's credential-named local variable values and the stored value of a password or credential-named field on the page wherever else the page prints it; with it off they read as stored, except for a per-client token. Unlike hub_get_app_config, a form does not search the page text for settings that are not on the page or for App Status values other than a rule's locals. Access tokens, an accessToken local's value included, follow Hide access tokens. A field whose value carries a marker has redacted:true. When a rule's local variables cannot be read the form still returns, and localVariablesError says their values are not masked in the page text. A field value that contains a marker, whole or inside a URL, is refused: send the real value, or omit the field to keep the stored one. A page with both a next page and a done page renders its Done as the _action_done control, which the hub answers by saving the page and rendering that same page again. An app without pages also shows the hub's default fields, label (the app's name) and mode[mode] (a list of mode IDs from its options), and a page's own label and mode elements are the same two fields; the hub does not always keep the label posted with mode[mode], so after such a submit the label is checked and posted again on its own when the hub put back an older one (labelRestored). Native enum keys, device IDs, booleans and single/multiple cardinality are checked before the request. A file-text input takes the file's text, not a path. Each submit posts the supplied settings and, as the browser does, the shown default of every other input with no stored value; a password's default is never posted, and page code can still change its own settings. args.optionsFor:["field name"] expands a device field's choices on the final returned page and, on a compact page, keeps any named field's whole option list. args.controlsFor:["controlId"] keeps each named control whole (its full title, kind and flags) in a reply shortened to fit the response limit.
 
 A batch holds 1 through 16 steps, each using the form the step before it returned, so dependent fields require another submit after they appear. A button handler runs before its step's fields are saved, as in the browser: submit the fields it needs in an earlier step. A button without submitOnChange reloads and needs a separate field submission.
 
-The context expires after five minutes or an app reload and keeps no field values, messages or option labels; limits are 24 KiB of descriptors per app, 96 KiB in all, and eight caller workflows. Opening another app replaces only that caller's context; reopen the previous app before submitting it again. expectPage guards the caller's latest context, not edits in a browser, so avoid editing concurrently. After an error, completed operations stay and the last can be uncertain: inspect the app and reopen instead of replaying buttons. Terminal navigation closes the context without following redirects; a local link or script navigation to the same app or its direct child returns navigatedAppId and navigatedPage with closed:true, to open separately. No script is evaluated: app JavaScript, custom HTML inputs, external links and other unsupported browser controls are listed in unsupported. Success means the native form operation returned, not that the app's intended runtime behavior was independently verified.'''
+The context expires after five minutes or an app reload and keeps no messages or option labels, and of field values only the app's label and each input's default; all callers' contexts together are limited to 96 KiB and eight caller workflows, and a page that would pass that is not kept either but runs for the rest of its call, as a page too large to keep does: its step has retained:false, and when it is the last page the result has oversizedNote and notRetained with full:true, the reason (which limit), the page's field and control counts and bytes, and cachedBytes and cachedCallers (the other callers' kept pages), and the page is put in compact form only as far as the response limit needs. A full cache first gives up the kept pages of apps deleted since; a revoked client token's kept page goes with it. A page with more than 256 fields or controls, or whose kept descriptors would pass 24 KiB, still runs for the rest of the call that returned it but is not kept for a later call: its step in completed has retained:false, and when it is the last page the result has notRetained (the reason and the counts), compact:true and oversizedNote (in the minimal reply, its text ends responseLimitNote instead), and no closed:true, since the form did not close. Send the open, the submits and the Done (or Dones) that save such a page in one call; a call holds at most 16 steps, so a larger change goes in several such calls, each with its own open and Dones. A later submit is refused and says why.
+
+A reply that would pass the response limit is shortened rather than replaced, so completed always arrives, with remainingSteps when an error stopped the steps. A reply with a page says what it left out in oversizedNote for a page not kept between calls, otherwise in responseLimitNote; the minimal reply, the last step, always says it in responseLimitNote. A reply without a page first gives the defaults reports as counts, then, as far as it must, cuts a long note or error in the middle, marking the cut in that text, before it becomes the minimal reply. compact:true means fields without descriptions and controls with only what using them needs; on its own it does not mean the page was dropped (notRetained does). A shortened reply can give optionCount in place of an option list of more than 32 entries (a field named in optionsFor keeps its list), valueLength in place of a long text value or a download-only file's content (which also has supported:false), defaultsPostedCount and defaultsNotPostedCount in place of the defaults reports, a page title over 360 characters and control titles cut in the middle, and controlIds (a list) in place of the controls; a control named in controlsFor keeps its title, kind and flags, and the page title is left out (page has only its name) before a named control is. A control title shows a button's state only where the app puts it there, as Room Lighting's per-mode activation buttons do at its end. When titles are cut or missing, open the page again with the controls you need named in controlsFor (at most 32, matching a reply's controlIds exactly) and read them before pressing any; when even those cannot fit, name fewer, or change the page in the hub's own UI. A reply that shortens or drops control titles, short of the minimal reply, says in its note when none of the named controlIds is on the page. For a button that switches a setting its title does not show, change that setting in the hub's own UI.
+
+Opening another app replaces only that caller's context; reopen the previous app before submitting it again. A form submit (not a local link, which writes nothing), a native app update, a hub_set_native_app create (on the parent it creates under), a Button Rule creation that writes to the app, a rule document update or a restore drops every caller's context of that app (a submit then keeps the page it returns for its own caller); a hub variable rename or delete made with hub_set_variable newName or hub_delete_variable, and a mode rename or delete made with hub_manage_mode, drop every caller's context of every app, since a variable or mode selector on any page lists them. A submit with no context left is refused with reopenRequired:true: open the page again. A rename or delete made any other way (the hub's own UI, another app) drops nothing. expectPage guards the caller's latest context, not edits in a browser, so avoid editing concurrently. After an error, completed operations stay and the last can be uncertain: inspect the app and reopen instead of replaying buttons. When an error stops the steps, partial says whether any step was attempted (an open included), reopenRequired:true means open the page again before submitting, and reopenRequired:false means no step was attempted and the kept page is still kept, so correct the submit and send it again. A call refused before its steps start (a bad argument, a disabled or protected app, or another operation already running for this caller or on this app) has neither field and changed nothing. defaultsNotPosted lists each rejected default as its name and reason, once per distinct pair. Terminal navigation closes the context without following redirects; a local link or script navigation to the same app or its direct child returns navigatedAppId and navigatedPage with closed:true, to open separately. No script is evaluated: app JavaScript, custom HTML inputs, external links and other unsupported browser controls are listed in unsupported. Success means the native form operation returned, not that the app's intended runtime behavior was independently verified.'''
 }
 @groovy.transform.Field static final Map NATIVE_FORM_CONTEXTS = new java.util.concurrent.ConcurrentHashMap()
 @groovy.transform.Field static final Map NATIVE_FORM_BUSY = new java.util.concurrent.ConcurrentHashMap()
+@groovy.transform.Field static final Map NATIVE_FORM_OVERSIZED = new java.util.concurrent.ConcurrentHashMap()
 private String _nfEncode(Object value) { java.net.URLEncoder.encode(value == null ? '' : value.toString(), 'UTF-8') }
 private String _nfBody(Map values) { values.collect { key, value -> "${_nfEncode(key)}=${_nfEncode(value)}" }.join('&') }
 private boolean _nfTrue(Object value) { value == true || value == 'true' }
@@ -26797,7 +26919,13 @@ private String _nfEntities(String value) {
     value.replace('&quot;', '"').replace('&#39;', "'").replace('&apos;', "'").replace('&lt;', '<').replace('&gt;', '>').replace('&nbsp;', ' ').replace('&amp;', '&')
 }
 private String _nfKey(Long id) { "${app?.id}:${id}".toString() }
-private String _nfCallerKey() { "${app.id}:caller:${callerClient == null ? 'main' : 'client:' + callerClient.id}".toString() }
+private String _nfCallerKey() { _nfClientKey(callerClient == null ? null : callerClient.id) }
+private String _nfClientKey(Object clientId) { "${app.id}:caller:${clientId == null ? 'main' : 'client:' + clientId}".toString() }
+void _nfForgetCaller(Object clientId) {
+    String key = _nfClientKey(clientId)
+    NATIVE_FORM_CONTEXTS.remove(key)
+    NATIVE_FORM_OVERSIZED.remove(key)
+}
 private Map _nfJson(Object value) {
     def parsed
     try { parsed = value instanceof Map ? value : new groovy.json.JsonSlurper().parseText(value?.toString() ?: '') }
@@ -26811,10 +26939,17 @@ private Map _nfJson(Object value) {
     if (reported) throw new IllegalStateException("Native form reported an error: ${reported}; inspect the native editor and logs".toString())
     parsed
 }
-private Map _nfPost(String path, Map values) {
+private Map _nfPost(String path, Map values, Map mark = null) {
     def response = hubInternalPostFormRaw(path, _nfBody(values))
     if (response?.status != 200) throw new IllegalStateException("Native form request returned HTTP ${response?.status ?: 'no status'}; inspect the app before retrying".toString())
-    _nfJson(response.data)
+    Map answer
+    try { answer = _nfJson(response.data) }
+    catch (IllegalStateException failed) {
+        if (mark != null && failed.message?.startsWith('Native form reported an error')) mark.posted = true
+        throw failed
+    }
+    if (mark != null) mark.posted = true
+    answer
 }
 private List _nfOptions(Object options) {
     if (options instanceof Map) return options.collect { key, value -> [value: key.toString(), label: _nfText(value)] }
@@ -26934,6 +27069,7 @@ private Map _nfWire(Map field, String encoded) {
     [("settings[${field.name}]".toString()): encoded, ("${field.name}.type".toString()): field.type, ("${field.name}.multiple".toString()): field.multiple.toString()]
 }
 private void _nfWalk(Object node, Map fields, Map controls, List messages, List unsupported, Map model, int position = 0) {
+    Closure body = { wrapped ->
     if (node instanceof List) { node.eachWithIndex { item, index -> _nfWalk(item, fields, controls, messages, unsupported, model, index) }; return }
     if (!(node instanceof Map)) return
     boolean childApp = node.element == 'app' && node.namespace == 'hubitat' && node.appName instanceof String && node.appName && node.name && node.appId?.toString() == model.app?.id?.toString()
@@ -26997,6 +27133,8 @@ private void _nfWalk(Object node, Map fields, Map controls, List messages, List 
         if (node.element == 'paragraph' && value instanceof String && _nfText(value)) messages << _nfText(value)
     }
     ['sections', 'input', 'body', 'children'].each { key -> if (node[key] instanceof Map || node[key] instanceof List) _nfWalk(node[key], fields, controls, messages, unsupported, model) }
+    }
+    body.call(null)
 }
 private Map _nfContext(Long id, Map model, String from = null) {
     if (model.app?.id?.toString() != id.toString() || !(model.configPage instanceof Map)) throw new IllegalStateException('Native response does not identify the requested app and classic form')
@@ -27035,28 +27173,86 @@ private String _nfReloadPath(Long id, Map context) {
     if (pages.any { !(it instanceof String) || !(it ==~ /[A-Za-z_][A-Za-z0-9_.-]*/) }) throw new IllegalStateException('Native breadcrumbs contain unsupported page names')
     "/installedapp/configure/json/${id}" + (pages ? '/' + pages.collect { _nfEncode(it) }.join('/') : '')
 }
-private void _nfCache(String key, Map context) {
-    if (context.get('fields').size() > 256 || context.controls.size() > 256) throw new IllegalStateException('Native form exceeds 256 fields or controls')
+private Map _nfCache(String key, Map context) {
+    Map info = [fields: context.get('fields').size(), controls: context.controls.size()]
+    if (info.get('fields') > 256 || info.controls > 256) return _nfNotRetained(key, context, [reason: 'more than 256 fields or controls'] + info)
     Map cached = [appId: context.appId, page: [name: context.page.name], envelope: context.envelope, expires: context.expires,
                   fields: [:], controls: [:], backup: context.backup]
     context.get('fields').each { name, field ->
-        Map descriptor = field.findAll { k, v -> k in ['name', 'type', 'multiple', 'required', 'supported', 'device', 'disabled', 'present', 'capability', 'ignore', 'range', 'min', 'max', 'step', 'pattern', 'defaultValue', 'appField', 'sidecars', 'hubDefault', 'navProblem'] }
-        descriptor.optionKeys = field.options == null ? null : field.options*.value
+        Map descriptor = field.findAll { k, v -> v != null && (v != false || k == 'defaultValue') && k in ['type', 'multiple', 'required', 'device', 'disabled', 'present', 'capability', 'ignore', 'range', 'min', 'max', 'step', 'pattern', 'defaultValue', 'appField', 'sidecars', 'hubDefault', 'navProblem'] }
+        if (field.supported == false) descriptor.supported = false
+        if (field.options != null) descriptor.optionKeys = field.options*.value
         if (field.appField && name == 'label') descriptor.value = field.value
         cached.get('fields').put(name, descriptor)
     }
-    context.controls.each { name, control ->
-        cached.controls.put(name, control.findAll { k, v -> k in ['name', 'value', 'kind', 'stateAttribute', 'submitOnChange', 'params', 'disabled', 'page'] })
+    context.controls.each { id, control ->
+        cached.controls.put(id, control.findAll { k, v -> v != null && v != false && !(k == 'kind' && v == 'button') && k in ['kind', 'submitOnChange', 'params', 'disabled', 'page'] })
     }
     int size = groovy.json.JsonOutput.toJson(cached).getBytes('UTF-8').length
-    if (size > 24576) throw new IllegalStateException('Native execution descriptors exceed the 24 KiB per-app context bound')
+    if (size > 24576) return _nfNotRetained(key, context, [reason: 'execution descriptors over 24 KiB'] + info + [bytes: size])
     cached.bytes = size
+    NATIVE_FORM_OVERSIZED.remove(key)
+    String full = null
+    Map shared = [:]
     synchronized (NATIVE_FORM_CONTEXTS) {
         NATIVE_FORM_CONTEXTS.entrySet().findAll { entry -> entry.value.expires < now() && !NATIVE_FORM_BUSY.containsKey(entry.key) }.each { entry -> NATIVE_FORM_CONTEXTS.remove(entry.key) }
-        int total = NATIVE_FORM_CONTEXTS.findAll { k, v -> k != key }.values().sum { it.bytes } ?: 0
-        if (total + size > 98304 || (!NATIVE_FORM_CONTEXTS.containsKey(key) && NATIVE_FORM_CONTEXTS.size() >= 8)) throw new IllegalStateException('Native form context capacity reached; inactive caller workflows expire after five minutes')
-        NATIVE_FORM_CONTEXTS.put(key, cached)
+        Map others = [:]
+        int total = 0
+        for (pass in [0, 1]) {
+            if (pass == 1) {
+                if (!full) break
+                others.each { k, v ->
+                    try { if (getAppByAppId(v.appId as Long) == null) NATIVE_FORM_CONTEXTS.remove(k) }
+                    catch (Exception unread) { mcpLog('warn', 'rm-native', "Could not check whether app ${v.appId} of a kept form page still exists: ${unread.class.name}") }
+                }
+            }
+            others = NATIVE_FORM_CONTEXTS.findAll { k, v -> k != key }
+            total = others.values().sum { it.bytes } ?: 0
+            full = total + size > 98304 ? 'would pass 96 KiB with this page' : others.size() >= 8 ? 'holds eight other caller workflows' : null
+        }
+        if (full) shared = [bytes: size, cachedBytes: total, cachedCallers: others.size()]
+        else NATIVE_FORM_CONTEXTS.put(key, cached)
     }
+    full ? _nfNotRetained(key, context, [reason: "the shared form cache is full: it ${full}; inactive workflows expire after five minutes".toString(), full: true] + info + shared) : null
+}
+private Map _nfKept(Map kept) {
+    if (kept == null) return null
+    Map fields = [:], controls = [:]
+    (kept.get('fields') ?: [:]).each { name, d -> fields.put(name, [name: name] + d + [supported: d.supported != false, multiple: d.multiple == true, required: d.required == true, device: d.device == true, disabled: d.disabled == true, present: d.present == true]) }
+    (kept.controls ?: [:]).each { id, c ->
+        List parts = id.toString().split('\\|', -1).collect { it ? java.net.URLDecoder.decode(it, 'UTF-8') : null }
+        controls.put(id, [name: parts[0], value: parts[1], stateAttribute: parts[2], kind: 'button'] + c + [submitOnChange: c.submitOnChange == true, disabled: c.disabled == true])
+    }
+    kept + [fields: fields, controls: controls]
+}
+private Map _nfNotRetained(String key, Map context, Map why) {
+    NATIVE_FORM_CONTEXTS.remove(key)
+    NATIVE_FORM_OVERSIZED.entrySet().each { entry -> if (entry.value.expires < now()) NATIVE_FORM_OVERSIZED.remove(entry.key, entry.value) }
+    NATIVE_FORM_OVERSIZED.put(key, [appId: context.appId, page: context.page.name, expires: context.expires, full: why.full == true])
+    why
+}
+void _nfForgetApp(Object id, Boolean all) {
+    String own = all ? null : _nfCallerKey()
+    for (Map kept in [NATIVE_FORM_CONTEXTS, NATIVE_FORM_OVERSIZED]) {
+        kept.entrySet().each { entry -> if (entry.value.appId?.toString() == id.toString() && (all || entry.key == own)) kept.remove(entry.key, entry.value) }
+    }
+}
+void _nfForgetAllApps(String name, String kind = 'hub variable', Object id = null) {
+    int dropped = NATIVE_FORM_CONTEXTS.size()
+    NATIVE_FORM_CONTEXTS.clear()
+    NATIVE_FORM_OVERSIZED.clear()
+    if (dropped) { try { _mcpLogRecord(initDebugLogs(), "info", "rm-native", "Dropped ${dropped} kept form page(s) of every caller: a rename or delete of ${kind} '${name}'${id == null ? '' : " (id ${id})"} may have landed".toString(), null, null) } catch (Exception ignored) { } }
+}
+private String _nfOneCallAdvice() {
+    'Open it again and send the open, the submits and the Done (or Dones) that save the page in one call, using the controlIds from that page (args.controlsFor returns the controls it names whole); a call holds at most 16 steps, so a larger change goes in several such calls, each with its own open and Dones. See Native Rule Forms in hub_get_tool_guide(section=\'set_rule_reference\').'
+}
+private String _nfNoContextError(String key, Long id) {
+    Map record = NATIVE_FORM_OVERSIZED[key]
+    if (record && record.appId == id && record.expires >= now()) {
+        String why = record.full ? 'was not kept between calls because the shared form cache was full (inactive caller workflows expire after five minutes)' : 'was too large to keep between calls'
+        return "The last page returned for this app (${record.page ?: 'default page'}) ${why}, so there is nothing to submit against. ${_nfOneCallAdvice()}".toString()
+    }
+    'Open the native form first; its context has expired or is unavailable'
 }
 private List _nfDevices(Map field) {
     _nrDeviceChoices(field).collect { device ->
@@ -27192,6 +27388,152 @@ private Map _nfMaskPage(Map pub, Map pageMask) {
     pub.unsupported = _ruleSecretsMasked(pub.unsupported, mask)
     pub
 }
+private Map _nfOversizedReply(Map pub, Map notRetained, List optionsFor, List controlsFor) {
+    if (!notRetained) return pub
+    String note = "${notRetained.full ? 'The shared form cache is full, so this page is not kept between calls and' : 'This page is too large to keep between calls, so it'} ran within this call only. To change it: ${_nfOneCallAdvice()}".toString()
+    notRetained.full ? pub + [notRetained: notRetained, oversizedNote: note] : _nfCompactPage(pub, optionsFor, controlsFor) + [notRetained: notRetained, compact: true, oversizedNote: note]
+}
+private Map _nfCompactPage(Map pub, List optionsFor, List controlsFor) {
+    pub.controls = pub.controls.collect { Map control ->
+        if (controlsFor && control.controlId in controlsFor) return control
+        Map out = [controlId: control.controlId, title: control.title]
+        if (control.kind != 'button') out.kind = control.kind
+        if (control.kind == 'button' && !control.submitOnChange) out.submitOnChange = false
+        if (control.page) out.page = control.page
+        if (control.confirmation) out.confirmation = control.confirmation
+        if (control.disabled) out.disabled = true
+        out
+    }
+    pub.put('fields', pub.get('fields').collect { Map field ->
+        Map out = new LinkedHashMap(field)
+        out.remove('description')
+        if (field.options instanceof List && field.options.size() > 32 && !(field.name in optionsFor)) {
+            out.remove('options')
+            out.optionCount = field.options.size()
+        }
+        if (field.supported == false && field.value instanceof CharSequence) {
+            out.remove('value')
+            out.valueLength = field.value.length()
+        }
+        out
+    })
+    pub
+}
+private Map _nfFitReply(Map result, String idKey, List controlsFor = null) { _nfFit(result, idKey, null, 1, controlsFor) }
+private Map _nfFitRetained(Map result, String idKey, List optionsFor, List controlsFor = null) { _nfFit(result, idKey, optionsFor, 2, controlsFor) }
+private Map _nfFitPageless(Map result, String idKey) { _nfFit(result, idKey, null, 0, null) }
+private Map _nfFit(Map result, String idKey, List optionsFor, shape, List controlsFor) {
+    return { wrapped ->
+    def known = shape == 1
+    try {
+        if (_redactsAccessTokens()) result = _redactAccessTokens(result)
+        def budget = _responseSizeLimitBytes() - 2048
+        Closure fits = { Map reply -> _toolResultEnvelopeBytes(reply) <= budget }
+        if (fits(result)) return result
+        known = true
+        if (shape == 0) {
+            Map base = _nfCountDefaults(result)
+            Map error = base.error == null ? [:] : [error: _cutTextMiddle(base.error, 3000, 500, 500, null)]
+            Map note = base.note == null ? [:] : [note: _cutTextMiddle(base.note, 3000, 500, 500, null)]
+            return [base, base + note, base + error, base + error + note].find(fits) ?: _nfMinimalReply(result, idKey, fits, null)
+        }
+        def titleCut = result.page instanceof Map && result.page.title instanceof CharSequence && result.page.title.length() > 360
+        if (titleCut) result = result + [page: result.page + [title: _cutTextMiddle(result.page.title, 200, 100, 60, null)]]
+        String cutTitle = titleCut ? ', and cuts the middle of the page title' : ''
+        if (shape == 1 && titleCut) {
+            Map candidate = _nfFirstFit([[result, 'cuts the middle of the page title']], 'oversizedNote', "${result.oversizedNote} This reply would pass the response limit, so it", '.', fits)
+            if (candidate) return candidate
+        }
+        if (shape == 2) {
+            Map compact = _nfCompactPage(new LinkedHashMap(result), optionsFor, controlsFor) + [compact: true]
+            Map trimmed = new LinkedHashMap(compact), base = new LinkedHashMap(result)
+            trimmed.remove('messages')
+            base.remove('messages')
+            String summary = 'gives the page in compact form (no field descriptions, long option lists or download contents; each control keeps only what a caller needs, except those named in controlsFor)'
+            def messages = result.messages instanceof List && !result.messages.isEmpty()
+            Map candidate = _nfFirstFit([[result, titleCut ? 'cuts the middle of the page title' : null], messages ? [base, "leaves out the page's messages${cutTitle}"] : null,
+                [compact, "${summary}${cutTitle}"], messages ? [trimmed, "${summary}, without its messages${cutTitle}"] : null],
+                result.oversizedNote ? 'oversizedNote' : 'responseLimitNote', "${result.oversizedNote ? result.oversizedNote + ' This reply' : 'This page is kept for the next call, but this reply'} would pass the response limit, so it", '.', fits)
+            if (candidate) return candidate
+            result = compact
+        }
+        Map outcome = result.findAll { k, v -> k in ['success', idKey, 'completed', 'backup', 'closed', 'notRetained', 'compact', 'page', 'localVariablesError', 'defaultsPosted', 'defaultsNotPosted', 'labelRestored', 'note', 'fieldsNotLanded', 'error'] }
+        List wanted = controlsFor ?: [], named = result.controls.findAll { it.controlId in wanted }
+        Map titled = [controls: result.controls.collect { Map control ->
+            control.title instanceof CharSequence && !(control.controlId in wanted) ? control + [title: _cutTextMiddle(control.title, 20, 40, 4, '...')] : control
+        }, unsupported: result.unsupported], ids = [controlIds: result.controls*.controlId, unsupported: result.unsupported] + (named ? [controls: named] : [:])
+        Map page = outcome + [fields: (result.get('fields') ?: []).collect { Map field ->
+            Map out = new LinkedHashMap(field)
+            if (field.value instanceof CharSequence && field.value.length() > 200) out.put('valueLength', out.remove('value').length())
+            out
+        }, messages: (result.messages ?: []).collect { _cutTextMiddle(it, 200, 100, 60, null) }]
+        String cut = "any field's text value over 200 characters (given as valueLength; the fields are otherwise in compact form) and the middle of each message over 360 characters"
+        String whole = named ? 'except the controls named in controlsFor, which come back whole' : wanted ? 'no controlId in controlsFor is on this page' : 'name a control in controlsFor to get it whole'
+        String shortened = "shortens each control title over 64 characters to its first 20 and last 40 (${whole})"
+        String dropped = "each control's title, kind, link page, confirmation, disabled flag and submitOnChange flag, and lists only its controlIds (${whole})"
+        _nfFirstFit([[page + titled, "${cut}, and ${shortened}${cutTitle}"], [page + ids, "${cut}, and ${dropped}${cutTitle}"],
+            [outcome + titled, "its fields and messages and ${shortened}${cutTitle}"],
+            [outcome + ids, "its fields, its messages and ${dropped}${cutTitle}"],
+            named ? [outcome + [controls: named], "its fields, its messages, its controlIds, unsupported and every control except those named in controlsFor${cutTitle}"] : null,
+            named ? [outcome + [page: [name: result.page?.name], controls: named], "its fields, its messages, its controlIds, unsupported, the page's title and every control except those named in controlsFor"] : null,
+            [outcome, "its fields, its messages, its controls, its controlIds and unsupported (${named ? 'the controls named in controlsFor too, so name fewer' : wanted ? 'no controlId in controlsFor is on this page, so name ones that are' : 'name the controls you need in controlsFor to get them'}, or change this page in the hub's own UI)${cutTitle}"]],
+            result.oversizedNote ? 'oversizedNote' : 'responseLimitNote',
+            "${result.oversizedNote ?: 'This page is kept for the next call.'} The page is too large to show within the response limit, so this reply leaves out",
+            '; the steps listed in completed ran.', fits) ?: _nfMinimalReply(result, idKey, fits, null)
+    } catch (Exception e) {
+        Map reply
+        String failed = "Fitting a form reply to the response limit failed: ${e.class.name}"
+        try { reply = known ? _nfMinimalReply(result, idKey, null, 'This reply could not be fitted to the response limit, so it keeps only') : result }
+        catch (Exception again) {
+            failed += "; the last-resort reply failed too: ${again.class.name}"
+            reply = result.findAll { k, v -> k in ['success', idKey, 'partial', 'remainingSteps', 'reopenRequired', 'closed', 'createdAppId', 'navigatedAppId', 'navigatedPage', 'labelRestored', 'fieldsNotLanded'] } +
+                [completed: (result.completed ?: []).collect { Map step -> [kind: step.kind] }, backup: [backupKey: result.backup instanceof Map ? result.backup.backupKey?.toString()?.take(200) : null],
+                 error: result.error?.toString()?.take(1000), responseLimitNote: "This reply could not be fitted to the response limit, so it keeps only the status keys, each step's kind, the backup key and the start of the error. Inspect the app before acting again.${result.oversizedNote ? ' ' + result.oversizedNote : ''}".toString()]
+        }
+        try { mcpLog('warn', 'rm-native', failed) } catch (Exception unlogged) { }
+        reply
+    }
+    }.call(null)
+}
+private Map _nfFirstFit(List steps, String key, String lead, String end, Closure fits) {
+    for (List step in steps) {
+        if (step == null) continue
+        Map reply = step[0]
+        for (count in [false, true]) {
+            if (count && !reply.containsKey('defaultsPosted') && !reply.containsKey('defaultsNotPosted')) break
+            String what = [step[1], count ? 'gives the defaults reports as counts' : null].findAll().join(', and ')
+            if (!what) continue
+            Map candidate = (count ? _nfCountDefaults(reply) : reply) + [(key): "${lead} ${what}${end}".toString()]
+            if (fits(candidate)) return candidate
+        }
+    }
+    null
+}
+private Map _nfCountDefaults(Map reply) {
+    Map out = new LinkedHashMap(reply)
+    ['defaultsPosted', 'defaultsNotPosted'].each { key -> if (out.containsKey(key)) out.put(key + 'Count', out.remove(key).size()) }
+    out
+}
+private Map _nfMinimalReply(Map result, String idKey, Closure fits, String why) {
+    return { wrapped ->
+    def full = fits != null
+    Closure kept = { v -> v instanceof CharSequence && (full || v.length() <= 200) ? v.toString() : null }
+    Map reply = _nfCountDefaults(result.findAll { k, v -> k in ['success', idKey, 'partial', 'remainingSteps', 'reopenRequired', 'closed', 'notRetained', 'compact', 'createdAppId', 'navigatedAppId', 'labelRestored', 'fieldsNotLanded', 'defaultsPosted', 'defaultsNotPosted'] || (full && k in ['completed', 'backup']) })
+    if (!full) reply.completed = (result.completed ?: []).collect { Map step -> [kind: step.kind] + (step.retained == false ? [retained: false] : [:]) }
+    def navigatedPage = kept(result.navigatedPage), pageName = kept(result.page instanceof Map ? result.page.name : null)
+    def backupKey = full ? null : kept(result.backup instanceof Map ? result.backup.backupKey : null)
+    if (navigatedPage) reply.navigatedPage = navigatedPage
+    if (pageName != null) reply.page = [name: pageName]
+    if (backupKey) reply.backup = [backupKey: backupKey]
+    for (key in ['error', 'note']) {
+        def text = result.get(key)
+        if (text != null) reply.put(key, _cutTextMiddle(text, 700, 300, 0, null))
+    }
+    def counted = result.containsKey('defaultsPosted') || result.containsKey('defaultsNotPosted')
+    reply.responseLimitNote = "${full ? "Even the outcome is too long for the response limit, so this reply leaves out the page's title and content and localVariablesError, if any, ${counted ? 'gives the defaults reports as counts, ' : ''}and cuts a long error or note in the middle; the steps listed in completed ran." : "${why} the kind of each step that ran, the page name, navigated page and backup key when short, the error and note cut in the middle, the label result, the defaults counts and the short status keys."} Inspect the app before acting again.${result.oversizedNote ? ' ' + result.oversizedNote : ''}".toString()
+    full && !fits(reply) ? _nfMinimalReply(result, idKey, null, 'Even the minimal reply is too long for the response limit, so this reply keeps only') : reply
+    }.call(null)
+}
 private Map _nfBackup(Long id, def nativeApp, String page) {
     boolean builtIn = nativeApp?.appType?.namespace == 'hubitat'
     if (builtIn && nativeApp.appType.name == 'Rule Machine') return [skipped: true, reason: 'Parent creation/navigation has no existing child state to restore; opening a child starts its own protected workflow']
@@ -27200,7 +27542,7 @@ private Map _nfBackup(Long id, def nativeApp, String page) {
     _rmBackupBeforeEdit(id.toInteger(), 'pre-native-form', page)
 }
 private Map _nfDefaultsReport(List posted, List rejected) {
-    (posted ? [defaultsPosted: posted.unique()] : [:]) + (rejected ? [defaultsNotPosted: rejected] : [:])
+    (posted ? [defaultsPosted: new LinkedHashSet(posted) as List] : [:]) + (rejected ? [defaultsNotPosted: new LinkedHashSet(rejected) as List] : [:])
 }
 private void _nfAcquire(Long id) {
     String key = _nfCallerKey()
@@ -27215,6 +27557,7 @@ private Map _nfPage(Long id, String page = null) {
     _nfJson(hubInternalGet("/installedapp/configure/json/${id}" + (page ? "/${_nfEncode(page)}" : '')))
 }
 private Map _nfPrepare(Long id, Map context, Map supplied, String activate, String toolName) {
+    return { wrapped ->
     Map body = [:] + context.envelope
     supplied.each { name, value ->
         Map field = context.get('fields').get(name)
@@ -27267,6 +27610,7 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
         }
     }
     [body: body, control: control, reload: reloadPath, defaults: defaults, rejected: rejected, envelope: context.envelope, relabel: relabel]
+    }.call(null)
 }
 private Map _nfExecute(Long id, Map plan) {
     Map control = plan.control
@@ -27292,8 +27636,12 @@ private Map _nfExecute(Long id, Map plan) {
         body.put(control.name, control.value ?: '')
         if (control.params != null) body["params_for${control.name}".toString()] = _nfEncode(groovy.json.JsonOutput.toJson(control.params))
     }
-    Map model = _nfPost('/installedapp/update/json', body)
+    Map model = _nfPost('/installedapp/update/json', body, plan)
     [model: model, posted: true] + (plan.relabel ? _nfRelabel(id, plan, model) : [:])
+}
+private Map _nfRun(Long id, Map plan, List posted, List rejected) {
+    try { return _nfExecute(id, plan) }
+    finally { if (plan.posted) { posted.addAll(plan.defaults); rejected.addAll(plan.rejected) } }
 }
 private String _nfLabelText(Map field, Object value) {
     if (value == null || value.toString().trim() == '') return ''
@@ -27327,17 +27675,15 @@ private Map _nfLabelReport(Map outcome) {
     if (outcome?.labelLost) return [success: false, fieldsNotLanded: ['label'], error: _nfLabelLostError(outcome.labelLost)]
     outcome?.labelRestored ? [labelRestored: true, note: _nfLabelRestoredNote()] : [:]
 }
-private void _nfForget(Long id) {
-    String key = _nfCallerKey()
-    if (NATIVE_FORM_CONTEXTS[key]?.appId == id) NATIVE_FORM_CONTEXTS.remove(key)
-}
 Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
+    return { wrapped ->
     String idKey = toolName == 'hub_set_rule' ? 'ruleId' : 'appId'
     def rawId = args.get(idKey)
-    if (args.keySet().any { !(it in [idKey, 'steps', 'optionsFor', 'confirm', 'bestPracticeKey']) } || _exactIntId(rawId) == null) throw new IllegalArgumentException("A positive ${idKey} is required".toString())
+    if (args.keySet().any { !(it in [idKey, 'steps', 'optionsFor', 'controlsFor', 'confirm', 'bestPracticeKey']) } || _exactIntId(rawId) == null) throw new IllegalArgumentException("A positive ${idKey} is required".toString())
     if (!(args.steps instanceof List) || args.steps.size() < 1 || args.steps.size() > 16) throw new IllegalArgumentException('Provide 1 through 16 open/submit steps')
-    List optionsFor = args.optionsFor ?: []
+    List optionsFor = args.optionsFor ?: [], controlsFor = args.controlsFor ?: []
     if (!(optionsFor instanceof List) || optionsFor.size() > 32 || optionsFor.any { !(it instanceof String) }) throw new IllegalArgumentException('optionsFor must contain at most 32 field names')
+    if (!(controlsFor instanceof List) || controlsFor.size() > 32 || controlsFor.any { !(it instanceof String) }) throw new IllegalArgumentException('controlsFor must contain at most 32 controlIds')
     args.steps.each { step ->
         if (!(step instanceof Map) || !(step.kind in ['open', 'submit'])) throw new IllegalArgumentException('Unknown form step')
         List keys = step.kind == 'open' ? ['kind', 'page', 'from'] : ['kind', 'expectPage', 'fields', 'activate']
@@ -27363,13 +27709,15 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
     List defaultsPosted = []
     List defaultsNotPosted = []
     boolean attempted = false
+    boolean reopen = false
     Long createdId = null
     Map navigation = null
     Map labelOutcome = [:]
-    Map context = NATIVE_FORM_CONTEXTS[key]
+    Map context = _nfKept(NATIVE_FORM_CONTEXTS[key])
     Map backup = null
     Map pageLock = null
     Map pageSettings = null
+    Map notRetained = null
     try {
         if (context && context.expires < now()) { NATIVE_FORM_CONTEXTS.remove(key); context = null }
         if (context && context.appId != id) context = null
@@ -27378,30 +27726,32 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
             Map model
             if (step.kind == 'open') {
                 NATIVE_FORM_CONTEXTS.remove(key)
+                NATIVE_FORM_OVERSIZED.remove(key)
                 context = null
+                reopen = true
                 if (backup == null) backup = _nfBackup(id, nativeApp, step.page)
                 attempted = true
                 model = _nfPage(id, step.page)
             } else {
-                if (!context) throw new IllegalArgumentException('Open the native form first; its context has expired or is unavailable')
+                if (!context) {
+                    reopen = true
+                    throw new IllegalArgumentException(_nfNoContextError(key, id))
+                }
                 if (step.get('expectPage') != context.page.name) throw new IllegalArgumentException('expectPage does not match the last returned native page')
                 Map plan = _nfPrepare(id, context, step.get('fields') ?: [:], step.activate, toolName)
                 if (backup == null) backup = _nfBackup(id, nativeApp, context.page.name ?: null)
                 attempted = true
-                Map answer = _nfExecute(id, plan)
+                if (plan.control?.kind != 'local_app') _nfForgetApp(id, true)
+                Map answer = _nfRun(id, plan, defaultsPosted, defaultsNotPosted)
                 model = answer.model
                 if (answer.navigation) navigation = answer.navigation
                 if (answer.createdId != null) createdId = answer.createdId
                 if (answer.createdMismatch) throw new IllegalStateException(answer.createdMismatch)
                 if (answer.labelRestored || answer.labelLost) labelOutcome = answer.findAll { k, v -> k in ['labelRestored', 'labelLost'] }
-                if (answer.posted) {
-                    defaultsPosted.addAll(plan.defaults)
-                    defaultsNotPosted.addAll(plan.rejected)
-                }
             }
             if (!navigation) navigation = _nfNavigation(id, model)
             if (model.location || navigation) {
-                NATIVE_FORM_CONTEXTS.remove(key); context = null
+                NATIVE_FORM_CONTEXTS.remove(key); NATIVE_FORM_OVERSIZED.remove(key); context = null; notRetained = null
                 completed << [kind: step.kind, navigationEnded: true]
                 if (index + 1 < args.steps.size()) throw new IllegalStateException('Native navigation ended the form; remaining steps were not executed')
             } else {
@@ -27409,13 +27759,14 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
                 pageSettings = model.settings instanceof Map ? model.settings : [:]
                 pageLock = _ruleLockParams(pageSettings)
                 context.backup = backup
-                _nfCache(key, context)
-                completed << [kind: step.kind, page: context.page.name]
+                notRetained = _nfCache(key, context)
+                completed << [kind: step.kind, page: context.page.name] + (notRetained ? [retained: false] : [:])
             }
         }
-        [success: true, (idKey): id, completed: completed, backup: backup] + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page] : [:]) + (createdId == null ? [:] : [createdAppId: createdId]) + (context ? _nfMaskPage(_nfPublic(context, optionsFor), _nfPageMask(id, nativeApp, pageLock, context, pageSettings)) : [closed: true]) + _nfLabelReport(labelOutcome)
+        Map result = [success: true, (idKey): id, completed: completed, backup: backup] + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page] : [:]) + (createdId == null ? [:] : [createdAppId: createdId]) + (context ? _nfOversizedReply(_nfMaskPage(_nfPublic(context, optionsFor), _nfPageMask(id, nativeApp, pageLock, context, pageSettings)), notRetained, optionsFor, controlsFor) : [closed: true]) + _nfLabelReport(labelOutcome)
+        context ? (notRetained && !notRetained.full ? _nfFitReply(result, idKey, controlsFor) : _nfFitRetained(result, idKey, optionsFor, controlsFor)) : _nfFitPageless(result, idKey)
     } catch (Exception failure) {
-        if (attempted) NATIVE_FORM_CONTEXTS.remove(key)
+        if (attempted) { NATIVE_FORM_CONTEXTS.remove(key); NATIVE_FORM_OVERSIZED.remove(key) }
         String error
         String unread = null
         Map mask = null
@@ -27433,9 +27784,10 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
             error = "The form failed, and its error text could not be masked (${unmasked.class.name}), so it is left out.".toString()
         }
         _nfLogFailure("${toolName} form failed for app ${id}: ${error}".toString(), failure, mask)
-        [success: false, (idKey): id, partial: attempted, completed: completed, error: error,
-         reopenRequired: attempted, remainingSteps: args.steps.size() - completed.size()] + (unread ? [note: _nfUncheckedNote(unread)] : [:]) + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (backup == null ? [:] : [backup: backup]) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page, closed: true] : [:]) + (createdId == null ? [:] : [createdAppId: createdId])
+        _nfFitPageless([success: false, (idKey): id, partial: attempted, completed: completed, error: error,
+         reopenRequired: attempted || reopen, remainingSteps: args.steps.size() - completed.size()] + (unread ? [note: _nfUncheckedNote(unread)] : [:]) + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (backup == null ? [:] : [backup: backup]) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page, closed: true] : [:]) + (createdId == null ? [:] : [createdAppId: createdId]), idKey)
     } finally { _nfRelease(id) }
+    }.call(null)
 }
 preferences {
     page(name: "mainPage")
@@ -27827,6 +28179,7 @@ Map _revokeClientToken(String id) {
     if (!revoked) return [success: false, error: "'${client.label}' was not revoked: its token is still in the hub's token list. Try Revoke again."]
     _retireAccessToken(client.token)
     _saveClientToken(id, null)
+    _nfForgetCaller(id)
     ["clientTools", "clientRead", "clientWrite", "clientLocal", "clientCloud", "clientToolNumber"].each {
         app.removeSetting("${it}_${id}".toString())
     }
@@ -28133,8 +28486,8 @@ def advancedOverridesPage() {
         section("Backup storage") {
             paragraph "Automatic code and rule backups live in File Manager. File Manager files use hub storage and count toward a full local backup's 100 MiB file limit; database backups leave them out. Backups are removed only when they exceed this budget together, oldest first across every item. Only the backup just taken and a restore in progress are never removed; an item's only backup goes when it is the oldest. When those alone exceed the budget nothing is removed, and the backups stay over it until a later backup's removal reaches them, oldest first."
             input "backupBudgetMb", "number", title: "Backup storage budget (MB)",
-                  description: "Total size of the automatic code and rule backups (default: 10; range 1 to 1000000, values outside it use the nearest end).",
-                  defaultValue: 10, required: false
+                  description: "Total size of the automatic code and rule backups (default: 10; 1 to 1000000).",
+                  defaultValue: 10, range: "1..${ITEM_BACKUP_MAX_BUDGET_MB}", required: false
         }
         section("Bug report error retention") {
             paragraph "Every MCP server error is already written to the hub's own Past Logs, which hub_report_issue reads. This option additionally keeps the ten newest errors in app state, so a bug report still includes them after they have rolled out of Past Logs. It costs an app-state write on every error, so it is off by default."
@@ -28484,6 +28837,22 @@ int _resultFitBytes(String responseJson) {
     long relay = groovy.json.JsonOutput.toJson(responseJson).getBytes("UTF-8").length
     return Math.max(wire, (int) ((relay * _responseSizeLimitBytes() + _relayMessageLimitBytes() - 1) / _relayMessageLimitBytes()))
 }
+int _toolResultEnvelopeBytes(Map result) {
+    _resultFitBytes(groovy.json.JsonOutput.toJson(jsonRpcResult(0, [content: [[type: 'text', text: groovy.json.JsonOutput.toJson(result)]]])))
+}
+String _cutTextMiddle(Object text, first, last, room, String marker) {
+    def s = text?.toString()
+    def keep = first + last + room
+    if (s == null || s.length() <= keep) return s
+    if (_redactsAccessTokens()) s = _redactAccessTokens(s)?.toString()
+    if (s.length() <= keep) return s
+    def end = first, start = s.length() - last
+    def before = end > 0 ? (int) s.charAt(end - 1) : 0, after = last > 0 ? (int) s.charAt(start) : 0
+    if (before >= 0xD800 && before <= 0xDBFF) end--
+    if (after >= 0xDC00 && after <= 0xDFFF) start++
+    String cut = marker ?: " [... ${start - end} characters cut to fit the response limit ...] ".toString()
+    start - end <= cut.length() ? s : s.substring(0, end) + cut + s.substring(start)
+}
 def handleHealth() {
     if (!_transportEnabled()) {
         return render(status: 403, contentType: "application/json",
@@ -28812,7 +29181,9 @@ def _handleMcpRequestBody() {
         jsonResponse = groovy.json.JsonOutput.toJson(response)
     }
     boolean cloudResponse = _isCloudRequest()
-    def maxResponseSize = cloudResponse ? 99500 : hubResponseCapBytes() - 7072
+    boolean toolsListResponse = requestBody instanceof Map && requestBody.method == "tools/list"
+    int hubGuardBytes = hubResponseCapBytes() - 7072
+    def maxResponseSize = (cloudResponse && !toolsListResponse) ? 99500 : hubGuardBytes
     def responseBytes = jsonResponse.length() > (maxResponseSize - 8000) ? jsonResponse.getBytes("UTF-8").length : jsonResponse.length()
     if (cloudResponse && responseBytes <= maxResponseSize && responseBytes * 2 > _relayMessageLimitBytes()) {
         int relayBytes = groovy.json.JsonOutput.toJson(jsonResponse).getBytes("UTF-8").length
@@ -28827,7 +29198,7 @@ def _handleMcpRequestBody() {
         def errResp = jsonRpcError(
             echoId,
             -32603,
-            "Response too large (${responseBytes} bytes exceeds the ${maxResponseSize}-byte limit ${_isCloudRequest() ? 'of the cloud relay' : 'under the hub\'s 128 KiB cap'}). Try requesting less data or use a more specific query."
+            "Response too large (${responseBytes} bytes exceeds the ${maxResponseSize}-byte limit ${maxResponseSize != hubGuardBytes ? 'of the cloud relay' : 'under the hub\'s 128 KiB cap'}). Try requesting less data or use a more specific query."
         )
         jsonResponse = groovy.json.JsonOutput.toJson(errResp)
         httpStatus = null
@@ -28838,13 +29209,14 @@ def _handleMcpRequestBody() {
     return render(renderArgs)
 }
 def _requestHeader(String name) {
+    boolean inRequest = requestStartedAt != null
     try {
         def headers = request?.headers
         if (!(headers instanceof Map)) {
-            _noteHeadersReadable(false)
+            if (inRequest) _noteHeadersReadable(false)
             return null
         }
-        _noteHeadersReadable(true)
+        if (inRequest) _noteHeadersReadable(true)
         String wanted = name?.toLowerCase()
         def hit = headers.find { k, v -> k?.toString()?.toLowerCase() == wanted }
         if (hit == null) return null
@@ -28852,7 +29224,7 @@ def _requestHeader(String name) {
         if (value instanceof List) value = value.isEmpty() ? null : value[0]
         return value == null ? null : value.toString().trim()
     } catch (Exception ignored) {
-        _noteHeadersReadable(false)
+        if (inRequest) _noteHeadersReadable(false)
         return null
     }
 }
@@ -30959,7 +31331,9 @@ def _mrtrRecentOperations(int limit = 10) {
         rows << row
     }
     rows.sort { a, b -> ((b.updatedAt ?: 0L) as Long) <=> ((a.updatedAt ?: 0L) as Long) }
-    return rows.take(limit)
+    List shown = rows.take(limit)
+    for (Map row in shown) if (row.error instanceof CharSequence) row.error = _cutTextMiddle(row.error, 400, 100, 0, null)
+    return shown
 }
 private void _mrtrScheduleAutoContinue(String stateId, Map rec) {
     if (!(rec?.nextArguments instanceof Map)) return
@@ -31277,7 +31651,7 @@ private def _renderToolResult(id, toolName, reactiveToolName, args, result, bool
             details: _toolLogDetails(reactiveToolName, toolName, args, [bytes: wireBytes, limit: responseSizeLimit])
         ])
         String tooLarge = groovy.json.JsonOutput.toJson(
-            _responseTooLargeEnvelope(reactiveToolName as String, wireBytes, responseSizeLimit))
+            _responseTooLargeEnvelope(reactiveToolName as String, wireBytes, responseSizeLimit, rendered, id))
         def body = [content: [[type: "text", text: tooLarge]]]
         if (envelopeBody.isError == true) body.isError = true
         return jsonRpcResult(id, body)
@@ -31374,7 +31748,7 @@ private def _redactAccessTokens(value) {
         String text = value.toString()
         boolean clientTokens = text.contains("clientTokens")
         if (!clientTokens && !text.toLowerCase().contains("access")) return value
-        String masked = text.replaceAll(/(?i)(access_?token=)(?!\*\*\*redacted|\$)[^&\s"'<>#]+/, '$1' + marker)
+        String masked = text.replaceAll(/(?i)(access_?token=)(?!\*\*\*redacted \(access token\)\*\*\*(?:[&\s"'<>#]|$)|\$)(?:\*\*\*redacted \((?:access token|password)\)\*\*\*|[^&\s"'<>#])++/, '$1' + marker)
                             .replaceAll(/(?i)("access_?token"\s*:\s*")[^"]*(")/, '$1' + marker + '$2')
         return clientTokens ? masked.replaceAll(/("token"\s*:\s*")[^"]*(")/, '$1' + marker + '$2') : masked
     }
@@ -31392,16 +31766,6 @@ def _resumableBudgetExceeded(Long requestT0) {
         return now() - mrtrWorkerSliceStartedAt >= _mrtrWorkerSliceBudgetMs()
     }
     return _timeBudgetExceeded(requestT0)
-}
-def _responseTooLargeEnvelope(String toolName, int actualBytes, int limitBytes) {
-    return [
-        responseTooLarge: true,
-        truncated: true,
-        estimatedBytes: actualBytes,
-        sizeLimitBytes: limitBytes,
-        tool: _externalToolName(toolName),
-        suggestion: _responseTooLargeSuggestion(toolName)
-    ]
 }
 def _responseTooLargeSuggestion(String toolName) {
     switch (toolName) {
@@ -31437,6 +31801,9 @@ def _responseTooLargeSuggestion(String toolName) {
         case "hub_get_hub_mesh":
             return "This tool has no filters or pagination -- the payload is driven by the shared/linked device and hub-variable lists on a large multi-hub mesh. Read the full device inventory via hub_list_devices (which does paginate) instead; note includeToken is off by default and does not affect size."
         default:
+            if (!getReadOnlyToolNames().contains(toolName) && !getGatewayConfig().containsKey(toolName)) {
+                return "If this call changed the hub, it already ran before its result was measured: success, partial and status, when present, are its outcome (status in_progress: it is still running). Read the target back with the matching hub_get_* or hub_list_* tool to see what landed, instead of repeating the write."
+            }
             mcpLog("info", "server", "responseTooLarge for tool ${toolName} hit the generic suggestion branch -- consider adding a specific case", null, [details: [tool: toolName]])
             return "Narrow your query (filters, smaller limit, or projection of fields) or pass cursor if this tool supports pagination."
     }
@@ -34904,9 +35271,10 @@ private Map _ruleLockParams(Map settings) {
     [names: names, codes: names.collect { settings.get(it)?.toString() }.findAll { it ==~ /\d{4,}/ }]
 }
 private Object _ruleSecretsMasked(Object value, Map lock) {
-    boolean credentials = _redactsCredentials()
+    boolean credentials = _redactsCredentials() && lock.textsOnly != true
     if (!credentials && !lock.texts) return value
     String marker = _appConfigRedactedMarker()
+    String tokenMarker = _accessTokenRedactedMarker()
     List texts = (lock.texts ?: [:]).entrySet().sort { -it.key.toString().length() }
     Closure walk
     walk = { node, String key ->
@@ -34916,6 +35284,8 @@ private Object _ruleSecretsMasked(Object value, Map lock) {
         if (node instanceof List) return node.collect { walk.call(it, key) }
         if (!(node instanceof CharSequence)) return node
         String text = node.toString()
+        String held = '\u0001'
+        if (credentials) text = text.replaceAll(/([A-Za-z][\w+.\-]{0,31}:\/\/[^\s:\/@?#"'<>]*:)[^\s\/?#"'<>]+(?=@)/) { all, pre -> "${pre}${held}".toString() }
         if (credentials) {
             def pair = text =~ /([?&;#])([^=&;\s"'<>#?]+)=([^&;\s"'<>#?]*)/
             def stop = text =~ /[&\s"'<>#]/
@@ -34923,17 +35293,24 @@ private Object _ruleSecretsMasked(Object value, Map lock) {
             int pos = 0
             while (pos < text.length() && pair.find(pos)) {
                 String name = pair.group(2)
-                boolean secret = !(name ==~ /(?i)access_?token/) && (name ==~ /(?i)(?:[\w.\-]*[_.\-])?(?:api_?key|key|token|secret|pass|passwd|password|pwd|auth|sig|signature|pin)/ || _appConfigSecretName(name))
+                boolean secret = !(name ==~ /(?i)access_?token/) && (_appConfigSecretName(name) ||
+                    (lock.nameTestOnly != true && name ==~ /(?i)(?:[\w.\-]*[_.\-])?(?:api_?key|key|token|secret|pass|passwd|password|pwd|auth|sig|signature|pin)/))
                 int from = pair.start(3)
-                boolean masked = secret && text.startsWith('***redacted', from)
-                int end = (!secret || masked) ? pair.end() : (stop.find(from) ? stop.start() : text.length())
-                if (secret && !masked && end > from) out.append(text.substring(pos, from)).append(marker)
-                else { end = pair.end(); out.append(text.substring(pos, end)) }
+                String already = secret ? [marker, tokenMarker].find { m -> text.startsWith(m, from) && (from + m.length() == text.length() || "&\t\n\r \"'<>#".indexOf((int) text.charAt(from + m.length())) >= 0) } : null
+                int end = !secret ? pair.end() : already ? from + already.length() : text.length()
+                int at = from
+                while (secret && !already && stop.find(at)) {
+                    int st = stop.start()
+                    String inner = st - 11 >= from ? [marker, tokenMarker].find { m -> text.startsWith(m, st - 11) } : null
+                    if (inner == null) { end = st; break }
+                    at = st - 11 + inner.length()
+                }
+                if (secret && !already && end > from) out.append(text.substring(pos, from)).append(marker)
+                else { if (!secret) end = pair.end(); out.append(text.substring(pos, end)) }
                 pos = end
             }
-            text = out.append(text.substring(pos)).toString()
+            text = out.append(text.substring(pos)).toString().replace(held, marker)
         }
-        if (credentials) text = text.replaceAll(/([A-Za-z][\w+.\-]{0,31}:\/\/[^\s:\/@?#"'<>]*:)[^\s\/?#"'<>]+(?=@)/) { all, pre -> "${pre}${marker}".toString() }
         if (credentials && text =~ /\s/) lock.codes.each { code -> text = text.replaceAll('(?<![\\w.])' + java.util.regex.Pattern.quote(code) + '(?![\\w.])', marker) }
         texts.each { entry -> String k = entry.key.toString(); text = k.size() < 4 ? text.replaceAll('(?<!\\w)' + java.util.regex.Pattern.quote(k) + '(?!\\w)', java.util.regex.Matcher.quoteReplacement(entry.value.toString())) : text.replace(k, entry.value.toString()) }
         text
@@ -35547,7 +35924,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "5.4.0"
+    return "5.4.6"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
@@ -35995,6 +36372,10 @@ Read-only diagnostics tool. Beyond the default payload (model, firmware, uptime,
 - `model` — the hub HARDWARE model string (e.g. "C-7", "C-8 Pro"), read from /hub/details/json (hardwareVersion). Null if that read fails or hardwareVersion is missing or blank — never a placeholder.
 - `platformHardwareId` — the raw internal platform id (e.g. "000D"). It is the same on different hub models, so it is NOT the model.
 
+**After a reboot, and the self-deploy record:**
+- Right after a reboot the hub can take a few minutes to answer its internal reads: `model` may be null, readings such as `freeMemoryKB` missing or "unavailable", and the first call may fail. When `uptimeSeconds` is under about 300, wait and read again.
+- `lastSelfDeploy` (once one has run) — the last attempt to update this server's own code through its own tools (hub_update_package, hub_update_app on this app, hub_restore_backup), with `at` and `ageMs`. Check `success`/`error`; `status: "saving"` means the compile is still running, and `assumed: true` that the hub's answer was lost, so `success` is inferred until `confirmedVersion` appears or the source is read back. The previous record stays until the new attempt is recorded, so note `at` before an update and wait for a later one (hub_update_package: match its `requestId`). An update through Hubitat Package Manager or the hub UI is not recorded, so the record can be older than the running code; `mcpServerVersion` is the running version.
+
 **Always returned (regardless of the flags below):**
 - `platformUpdate` — the pending hub FIRMWARE/platform update (see the hub_update_firmware entry above, which installs it). On firmware 2.5.2.129 and later, which dropped the pending-update flag, `available` comes from the hub's PLATFORM_UPDATE_AVAILABLE alert, or from the platform's latest-version check when that alert is absent or dismissed (true only when that version is newer than the running one); it is null when the hub data is unreadable or neither answers.
 - `safeMode` — whether the hub is running in Safe Mode (from /hub2/hubData; absent if /hub2/hubData was unreadable).
@@ -36035,6 +36416,7 @@ Create, rename, delete, or activate a hub location mode — the full mode-manage
 - **delete** is irreversible and breaks any app/rule referencing that mode, so it requires `confirm=true` + a recent backup. The `confirm` flag (must be `true` for `action=delete`) confirms a backup <24h AND that breaking those mode references is intended.
 - **create / rename / activate** do NOT require confirm.
 - **icon** (OPTIONAL, for create/rename) — a Font Awesome name, e.g. `fa-moon`, `fa-sun`.
+- A rename or delete drops every caller's kept `hub_set_rule` or `hub_set_native_app` form page of every app (a mode selector on any page lists the modes): reopen a form in progress once the call returns.
 
 ### hub_set_mode_manager
 
@@ -36107,14 +36489,17 @@ If the hub's Devices page cannot be read while validating a `replace` or `add`, 
 
 **`clientToken`** (instead of `settings`) -- manage per-client access tokens, the same operations as Advanced > Per-client access tokens on the app page. `{action: "list"}` returns every client with its `clientId`, `label`, `token` and `access`. `{action: "create", label, access?}` issues a token (firmware 2.5.2+; the label is 1-40 characters, no comma, unused) that starts with every grantable tool on, applies `access` if given, and returns the token plus its `localUrl` / `cloudUrl` (those carry the token in the query string, which proxies and client logs can record; where the client supports it, send the token as an `Authorization: Bearer` header instead, which both endpoints accept). `{action: "update", clientId, access}` changes a client's access, `{action: "rotate", clientId}` issues it a new token (the old one is refused at once) and `{action: "revoke", clientId}` removes it. `list` also reports `untrackedTokens`, tokens the hub accepts that belong to no client (left by two token changes racing); they are refused, and `{action: "revokeUntracked"}` revokes them. With `redactAccessTokens` on, every token this returns is masked. `access` takes any of `tools` (a list of tool names, or `"all"`; the main-token-only tools cannot be granted, and `hub_get_tool_guide` / `hub_search_tools` are always included), `read`, `write`, `local`, `cloud` (booleans; they can only narrow the main-page settings) and `toolNumber` (`main`, `none` or a digit). A bad `access` map is refused before anything changes. Only the main token reaches this tool, so the tokens it returns give nothing the caller lacks; treat them as secrets all the same.
 
-**Deliberately NOT allowlisted:**
+**Which settings.** Every setting on the app's main and Advanced pages can be written, with the type, range and options the page gives it, except these, which stay UI-only:
 - `enableWrite` -- would disable this tool's own write path mid-session.
 - `enableDeveloperMode` -- lockout protection; must stay UI-only to disable.
 - `disabled_tools` / `disabled_gateways` -- could self-disable this tool.
+- `protectedAppIds`, `enforceOriginValidation`, `additionalAllowedOrigins` -- protections an agent must not weaken.
 
-**Schema refresh / reconnect.** Changing an `enable*` toggle or `useGateways` reshapes `tools/list`; changing `selectedDevices` changes which devices are visible. So MCP clients may need to reconnect to refresh cached schemas / device visibility.
+A setting the page shows only while another is on (`hubToolNumber` under `enableHubToolNumber`) is accepted once that one is on.
 
-**Gating.** Requires Developer Mode, which is the "Enable Developer Mode Tools" toggle (default OFF, can only be turned off in the Hubitat UI). It also requires the Write master, `confirm=true` and a backup <24h. Each successful write is logged at WARN for audit. On "Developer Mode tools are disabled", direct the user to that toggle in the MCP app settings. The accepted keys are listed in the `settings` parameter description; any other key is rejected.
+**Schema refresh / reconnect.** Changing `enableRead`, `enableCustomRuleEngine`, `useGateways` or the tool-name digit reshapes `tools/list`; changing `selectedDevices` changes which devices are visible. So MCP clients may need to reconnect to refresh cached schemas / device visibility.
+
+**Gating.** Requires Developer Mode, which is the "Enable Developer Mode Tools" toggle (default OFF, can only be turned off in the Hubitat UI). It also requires the Write master, `confirm=true` and a backup <24h. Each successful write is logged at WARN for audit. On "Developer Mode tools are disabled", direct the user to that toggle in the MCP app settings. A key that is not a setting on those pages is refused with the list of settings.
 
 ### hub_get_hub_mesh
 
@@ -36177,7 +36562,7 @@ Deploys every declared library bundle + app from the manifest at `ref`, saving t
 
 **selectedDevices** is the MCP device-access scope. Pass {"mode":"replace"|"add"|"remove", "ids":[<device id strings>], "allowEmpty":<bool>} -- or a bare array as shorthand for replace ({"selectedDevices":["42","108"]} == {mode:"replace", ids:["42","108"]}). 'replace' sets the authorized set to exactly ids; 'add' unions ids with the current set (safest for "grant one device" -- no need to re-enumerate the whole list); 'remove' subtracts ids. For replace/add every id is validated against the full hub device list (discover ids via hub_list_devices(scope='all'), each carries an mcpAuthorized flag) -- one unknown id rejects the whole batch and nothing is written; 'remove' does not validate (removing an absent/since-deleted id is a no-op). Refuses to empty the scope unless allowEmpty:true.
 
-**Deliberately NOT allowlisted** by hub_update_mcp_settings: enableWrite (would disable this tool's own write path mid-session), enableDeveloperMode (lockout protection -- must stay UI-only to disable), disabled_tools/disabled_gateways (could self-disable this tool).
+**UI-only settings** (hub_update_mcp_settings refuses them): enableWrite (would disable this tool's own write path mid-session), enableDeveloperMode (lockout protection -- must stay UI-only to disable), disabled_tools/disabled_gateways (could self-disable this tool), protectedAppIds, enforceOriginValidation and additionalAllowedOrigins (protections an agent must not weaken).
 ''',
         virtual_devices: '''## Virtual Device Types
 
@@ -36237,14 +36622,14 @@ MCP-managed virtual devices:
 
 Call `hub_get_device(deviceId=..., mode="configuration")` before an update. `editableFields` has one entry per `fields` name: its `name`, `type`, `minimum`/`maximum` for integers, `options` (or an `optionsReference` lookup, which may be paged: follow its `nextCursor`, or narrow it with `nameFilter` where the tool takes one) where the page offers choices, the current `value`, `writable` with a `reason` when this device does not offer it, and `requiresConfirmation` when it needs confirm=true. An unset field and one saved as null both read `value: null`. `preferences` lists the driver's declared preferences with type, options, range, default and saved value; `valueStatus` tells `stored` from `unset`, and a driver default does not prove the setting was saved. `deviceInfo` carries the driver identity; `preferenceRead` and `deviceInfoRead` give each read's status. Use `mode="details"` with optional `sections` for wider inspection.
 
-Details mode does not inline event or log history; it points to the read tools for them. Password values are redacted unless Hide passwords and credentials is off. Missing or unrecognized native data is reported as partial or unavailable. It never proves the device has no settings. `driverSource` gives a ready hub_get_source call when a user driver resolves to exactly one driver. Otherwise it gives the hub_list_drivers lookup and the reason. Built-in driver source is not available. Driver source can show more declarations, but it never shows the device's saved preference values. Every mode is read-only (it is also in hub_read_devices), and device authorization still applies.
+Details mode does not inline event or log history; it points to the read tools for them. With Hide passwords and credentials on (the default), password preferences and credential-named values read `***redacted (password)***`. So do a URL query, matrix (`;`) or fragment (`#`) parameter whose name looks like a credential as a setting name would (a bare `key` or a hardware pin such as `led_pin` does not) and the password in a URL's `user:password@` part (one holding a raw `/` cannot be told from the path and is not masked), inside any value; a URL's `access_token=` or `accessToken=` follows Hide access tokens instead. This holds in every mode, in device, app and location event rows, in hub_list_devices states, notes and the context summary, in `waitFor.finalValue`, and in hub_update_device's results. A device's name and label are not values: they are shown as stored everywhere, hub_update_device's `device` field included. A hub_update_device change or read-back error that shows a masked value, a whole credential-named one included, says `secret parts masked`. hub_update_device refuses a field, data value or preference that contains a redaction marker (either marker). Missing or unrecognized native data is reported as partial or unavailable. It never proves the device has no settings. `driverSource` gives a ready hub_get_source call when a user driver resolves to exactly one driver. Otherwise it gives the hub_list_drivers lookup and the reason. Built-in driver source is not available. Driver source can show more declarations, but it never shows the device's saved preference values. Every mode is read-only (it is also in hub_read_devices), and device authorization still applies.
 
 For smaller expanded reads, pass `fields=[]` to discover `availableFields`, then select exact names. Configuration selection applies to preference names, editable property names and device-info keys. Details selection applies to section keys; attributes also accepts an individual attribute name. Commands and jobs use the row indices returned by `availableFields`, so duplicate or unnamed rows remain selectable. Omitting `fields` retains the full selected sections.
 Examples: `fields=["txtEnable"]` in configuration mode, or `sections=["state"], fields=["lastRefresh"]` in details mode.
 
 If even one selected value exceeds the response budget, the tool returns `contentFormat="json-fragment"`, a `content` string (`contentText` for ChatGPT) and `nextCursor`. Repeat the same read with that cursor, concatenate the fragments in order, then parse the joined JSON. Pages retain the original redacted snapshot despite later telemetry changes. Continue within five minutes with the same device, mode, sections and fields. Expiry, eviction or a server reload requires restarting without cursor. At most eight snapshots and 2,097,152 characters of serialized JSON are retained in memory; select fewer fields if the budget is exceeded. Device authorization is checked on every page.
 
-`hub_update_device(deviceId, fields={...}, preferences={...}, confirm?)` saves the way the device page does, one save per page section, then reads the device back once and reports each field in `changes`, `unchanged` (it already had the requested value) or `errors`. Put `bestPracticeKey` beside them when mandatory best-practice acknowledgment is enabled. The whole request is checked before anything is written; a field the device does not offer (configuration reports `writable:false` with a `reason`) is refused.
+`hub_update_device(deviceId, fields={...}, preferences={...}, confirm?)` saves the way the device page does, one save per page section, then reads the device back once and reports each field in `changes`, `unchanged` (it already had the requested value) or `errors`. A value whose JSON passes 1,000 characters is reported by length instead of echoed: `newValueLength` / `oldValueLength`, or `valueLength` inside a preference's `newValue`. With `note: secret parts masked`, that is the masked text's length, not the length sent. A request with many values can still be too large to answer (see Response-size guard in `performance`): `changes` is then left out, so read the device back. Put `bestPracticeKey` beside them when mandatory best-practice acknowledgment is enabled. The whole request is checked before anything is written; a field the device does not offer (configuration reports `writable:false` with a `reason`) is refused.
 
 - **Device Info save** (one request for all of these): `label`, `name`, `deviceNetworkId`, `room` (text matches a name, else an id; a number is an id; `""` clears), `tags` (replaces the set; `[]` clears), `notes`, `defaultIcon` (`""` clears), `maxEvents`/`maxStates` (1-2000), `spammyThreshold` (100-2000), `deviceTypeId`, `zigbeeId`, `dashboardIds` (the legacy Hubitat Dashboards that list this device; replaces the set; an Easy Dashboard picks its devices with `hub_update_dashboard` `deviceIds`), `meshEnabled`, `meshFullSync`. The hub rebuilds the device from this save, so every current value is sent with the change.
 - **Preferences save** (one request): `preferences`, `showOnHome`, `defaultCurrentState` (`""` selects None), `retryEnabled`. It runs the driver's `updated()`, as the page's Save Preferences does; settings that are not named keep their values.
@@ -36399,7 +36784,7 @@ Duplicates an existing MCP custom-engine rule into a new, independent rule with 
 ### Rule Backups (Automatic)
 - With `backupBeforeRuleEdits` enabled (default), hub_set_rule takes one fresh snapshot before an update batch and one before a native rule form workflow. Subsequent submissions in that workflow reuse its snapshot. Snapshot failure prevents the edit. Creating a new rule or navigating its parent does not have a previous child rule to restore.
 - hub_set_native_app updates and form workflows on other classic apps take one baseline snapshot first while `backupBeforeRuleEdits` is on, reused for the same app for one hour unless `backupEveryRuleWrite` is on, which takes a fresh snapshot before every edit. Its creates take none; a button_rule create takes one of its Button Controller.
-- Password-typed settings are not stored in pre-write snapshots: the snapshot lists them in `redactedSettings`. A restore leaves a live password unchanged (`passwordsKept`); an app recreated by restore needs them re-entered in the native UI (`passwordsToReenter`); when the restored app's settings cannot be read to confirm them, they are listed in `passwordsUnverified`.
+- Password-typed and credential-named settings are not stored in pre-write snapshots, whatever Hide passwords and credentials says: the snapshot lists them in `redactedSettings`, and their values read `***redacted (password)***` where the stored configure page's titles, descriptions, paragraphs, text and links print them, and in another app's stored state, event subscriptions and scheduled jobs. Restore replays settings, so a non-secret setting whose value repeats a password keeps it; a Rule Machine or Button Rule's state and its App Cloner export (whose secret settings are still nulled) are not text-masked. This masking is best effort: it does not cover an app that prints, stores or defaults its own password in other places. A restore leaves a live password unchanged (`passwordsKept`); an app recreated by restore needs them re-entered in the native UI (`passwordsToReenter`); when the restored app's settings cannot be read to confirm them, they are listed in `passwordsUnverified`.
 - hub_delete_custom_rule auto-backs up to File Manager as mcp_rule_backup_<name>_<timestamp>.json
 - Restore via: hub_read_file → hub_import_custom_rule
 - Skip backup: set testRule=true when creating/updating
@@ -36467,7 +36852,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 **hub_call_device_command with `commands` -- the biggest single win on a multi-device intent:**
 - The per-call ROUND TRIP dominates, not the hub actuating the device. Measured on a live hub over LAN: one command ~1.0s end to end, six separate commands ~4.4s (~0.73s each).
 - So collapse them: the same six Z-Wave switches as one `commands` batch measured ~1.5s -- and a batch of 1, 2 or 4 devices is FLAT at ~0.95s, which is the signature of the round trip being the entire cost. Reach for it whenever an intent touches more than one device ("turn off the kitchen lights", "close all the shades").
-- Firing the separate calls in parallel does NOT help -- the hub serialises them anyway (see "Make tool calls sequentially" below).
+- Firing the separate calls in parallel does NOT help -- the hub serialises them anyway, and tool calls go one at a time (see `slow_ops`).
 - It does not make the devices move simultaneously; the hub still actuates one at a time. For a directly-attached device that costs almost nothing, but a device behind a bridge carries real per-device time that batching cannot remove: six Bond-bridged shades batched came back at ~2.75s, against ~5.0s sent separately (six Z-Wave switches batch at ~1.5s).
 - Entries are independent, so mixed devices and mixed commands go in one batch. Max 20. A partly-failed batch reports failedDeviceIds plus partial:true -- re-send only those ids; the rest already actuated.
 - The batch result always carries `count` (entries attempted), `sentCount`, `failedCount` and a per-entry `results[]`. Any failure adds `failedDeviceIds`, `error` and `note`. A result with `success: false` (a failed entry or an early stop) is sent with `isError: true`. An entry's `deviceId` may be a string or an integer.
@@ -36479,7 +36864,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 **hub_list_devices:**
 - One read of the hub's Devices page serves every filter, summary, ids and context call; only `format='detailed'` (or `fields` naming `attributes`/`commands`) reads each listed device, so page those with `limit` 20-30.
 - count is the number returned on this page; total is the matching count before paging; unfilteredTotal, when present, is the scope's count before filters.
-- Filter on the hub (labelFilter, capabilityFilter, roomFilter, stateFilter, disabled, staleHours, changedSince) instead of fetching everything. Make tool calls sequentially.
+- Filter on the hub (labelFilter, capabilityFilter, roomFilter, stateFilter, disabled, staleHours, changedSince) instead of fetching everything. Make tool calls one at a time (see `slow_ops`).
 
 **hub_list_device_events:**
 - Default: most-recent events for a device (deviceId + limit)
@@ -36491,7 +36876,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 - Use the attribute filter to reduce data volume
 
-**Response-size guard.** Every tool result is measured before sending. A result over 99,000 bytes, on the LAN and through the cloud relay alike (the relay drops larger responses), or one whose JSON, escaped once more as the relay carries it, would pass 128,000 bytes (every backslash and quote counts twice), has its content replaced with `{responseTooLarge: true, truncated: true, estimatedBytes, sizeLimitBytes, tool, suggestion}`. The call itself still succeeds. On gateway calls, `tool` names the actual sub-tool. `suggestion` names the knob to narrow with (filters, limit, fields, `saveAs`, or `cursor`). Re-issue a narrower call; do not repeat the same one.
+**Response-size guard.** Every tool result is measured before sending. A result over 99,000 bytes, on the LAN and through the cloud relay alike (the relay drops larger responses), or one whose JSON, escaped once more as the relay carries it, would pass 128,000 bytes (every backslash and quote counts twice), has its content replaced with `{responseTooLarge: true, truncated: true, estimatedBytes, sizeLimitBytes, tool, suggestion}`, plus the cut result's outcome, when it had one: `success`, `partial`, `rejoined`, `status`, `error`, `message`, `note`, `stateError`, `errors`, the batch fields `createdCount`, `sentCount`, `failedCount`, `failedDeviceIds`, `stoppedEarly` and `remainingCommands`, and a command's `waitFor` and `outcomeUnknown`. When those would themselves pass the limit, `errors` becomes an `errorCount` first, then the longest remaining one is dropped until the envelope fits. The envelope carries `isError: true` only when the cut result was a failure. On gateway calls, `tool` names the actual sub-tool. For a read, `suggestion` names the knob to narrow with (filters, limit, fields, `saveAs`, or `cursor`): re-issue a narrower call; do not repeat the same one. A write has already run when its result is measured: `success`, `partial` and `status`, when present, are its outcome (`in_progress` means it is still running), so read the target back with the matching read tool instead of repeating the write.
 
 **Cursor pagination.** List tools that take `cursor` return the whole list when it is omitted, subject to the guard. These always return one page: `hub_list_backups` (scope=source), with `hasMore: true` and `nextCursor` when more backups follow; `hub_list_drivers(include='all')`, whose full catalog is too large for one response; and `hub_list_devices` in `format='context'` when `limit` is unset. Pass `cursor: ""` for the first page, then pass each returned `nextCursor` until it is absent. A malformed or out-of-range cursor is rejected as a validation error. Page sizes:
 - 25: `hub_list_hpm_packages`.
@@ -36579,7 +36964,7 @@ Issue-type routing: `issueType` picks the GitHub issue template behind `submitUr
 
 **Summary record.** `{id, label, name, driver, room, disabled, deviceNetworkId, lastActivity, currentStates}` plus `protocol` (zigbee/zwave/matter/network/bluetooth/virtual), `parentDeviceId` on child devices, `mcpManaged`, `linked` (Hub Mesh) and `tags` when they apply. `label` is the display name; group by `parentDeviceId` to count a parent's children.
 
-**Filters** apply before paging, in this order: scope, `disabled` (true = only disabled, false = only enabled), `labelFilter` (label substring), `capabilityFilter` (exact capability name), `roomFilter` (exact room name), `stateFilter` (`{"switch":"on"}`: every named attribute must read that value; a credential-named attribute is refused while Hide passwords and credentials is on), `staleHours` (no activity for that long; never-active devices count as stale), `changedSince` (active at or after epoch ms or ISO-8601 with an offset; a returned `lastActivity` round-trips). A device the capability feed does not list (for `capabilityFilter`) or whose `lastActivity` does not parse (for `staleHours`/`changedSince`) is excluded and named in `metadataUnavailableIds` with `partial: true`; a record showing `capabilities` or `buttonCount` for a device the feed does not list carries `metadataUnavailable: true`. A zero match carries `capabilityFilterMatchedKnownCapability` or `roomFilterMatchedKnownRoom` to tell a typo from an empty result. If the capability feed cannot be read or lists no device the response carries `capabilitiesUnavailable: true` and capabilityFilter matches nothing.
+**Filters** apply before paging, in this order: scope, `disabled` (true = only disabled, false = only enabled), `labelFilter` (label substring), `capabilityFilter` (exact capability name), `roomFilter` (exact room name), `stateFilter` (`{"switch":"on"}`: every named attribute must read that value, compared as stored; a credential-named attribute is refused while Hide passwords and credentials is on, and an `accessToken` one while Hide access tokens is on), `staleHours` (no activity for that long; never-active devices count as stale), `changedSince` (active at or after epoch ms or ISO-8601 with an offset; a returned `lastActivity` round-trips). A device the capability feed does not list (for `capabilityFilter`) or whose `lastActivity` does not parse (for `staleHours`/`changedSince`) is excluded and named in `metadataUnavailableIds` with `partial: true`; a record showing `capabilities` or `buttonCount` for a device the feed does not list carries `metadataUnavailable: true`. A zero match carries `capabilityFilterMatchedKnownCapability` or `roomFilterMatchedKnownRoom` to tell a typo from an empty result. If the capability feed cannot be read or lists no device the response carries `capabilitiesUnavailable: true` and capabilityFilter matches nothing.
 
 **Projection.** `fields` (format summary or detailed only) picks record fields (`id` always kept): id, label, name, driver, room, roomId, disabled, deviceNetworkId, lastActivity, protocol, parentDeviceId, mcpManaged, linked, tags, notes, source, currentStates, capabilities, attributes, commands, orphan (its parent device is gone), user (user-installed driver), defaultCurrentState, meshEnabled (shared over Hub Mesh), homekit (exposed to HomeKit; false while the HomeKit integration is off), showOnHome, dashboardTypes, defaultIcon, remoteDeviceUrl (a linked device's page on its source hub), buttonCount (button devices only; 1 when the driver reports no numberOfButtons). With `scope='all'`, `fields` takes identity fields only (the refusal lists them). `attributeNames` (format summary or context only) picks the attributes in `currentStates` and context lines; the default set is switch, level, motion, contact, presence, lock, temperature, humidity, illuminance, battery, power, energy, thermostatMode, thermostatOperatingState, heatingSetpoint, coolingSetpoint, speed, position, valve, water and smoke. An explicit set that matches nothing in context returns `attributeNamesMatchedNoAttributes: true`.
 
@@ -36599,11 +36984,11 @@ Only query devices the user has mentioned or that are relevant to their request.
 
 To read one attribute, take it from `attributes[]` by name; an absent entry means the driver never reported it.
 
-**waitFor** (summary mode only) blocks until an attribute matches, then returns the summary from the last check plus a `waitFor` block `{attribute, expected, converged, finalValue, elapsedMs, polledCount}`. One call replaces client-side read-and-sleep loops: confirm a command took effect, wait for a sensor threshold, detect that Z-Wave inclusion finished. Each check reads the device once; the first check is the summary read itself.
+**waitFor** (summary mode only) blocks until an attribute matches, then returns the summary from the last check plus a `waitFor` block `{attribute, expected, converged, finalValue, elapsedMs, polledCount}`. One call replaces client-side read-and-sleep loops: confirm a command took effect, wait for a sensor threshold, detect that Z-Wave inclusion finished. Each check reads the device once; the first check is the summary read itself. Values are compared as stored; `finalValue` is masked as hub_get_device masks it.
 - Keys: `attribute` plus exactly one of `expectedValue` / `expectedValues`. `comparator`: eq (default, value in the set), ne (a non-null value not in the set), gt/gte/lt/lte (numeric threshold in `expectedValue`), between (inclusive `[low, high]` in `expectedValues`); a numeric comparator never matches a null or non-numeric value. `stableForMs` (default 0, below timeoutMs): the match must hold that long, and a value that leaves the condition restarts the window. `timeoutMs` 100-60000 (default 5000). `pollIntervalMs` 50-5000 (default 200, clamped to timeoutMs) is the target cadence: each check's read time comes off the sleep, down to half the interval. Unknown keys are refused.
 - A wait that does not converge is not an error: `converged: false`, `timedOut: true`, the last `finalValue` and `transitioning` (the value was still changing). `neverReported: true` means no value all window (often a misspelled attribute); `nonNumericAttribute: true` with a `note` means a numeric comparator met a non-numeric value. `readError: true` means a read failed on some check, which counted as no value; `interrupted: true` means the hub reloaded mid-wait.
 - On the cloud relay, or with a LAN time budget set, the wait ends by the request deadline: `budgetLimited: true` with `budgetNote`, `requestedTimeoutMs` and `timeoutMs`; wait again in a new call. A `stableForMs` that cannot settle in the time left is refused.
-- The wait BLOCKS the request and queues concurrent MCP calls; keep timeoutMs tight. A credential-named attribute (lockCodes, a PIN or code) reads as the redaction marker while Hide passwords and credentials is on, and a wait on one is refused, since a match would confirm a guess.
+- The wait BLOCKS the request and queues concurrent MCP calls; keep timeoutMs tight. A credential-named attribute (lockCodes, a PIN or code) reads as the redaction marker while Hide passwords and credentials is on, and a wait on one is refused, since a match would confirm a guess; so is a wait on an `accessToken` attribute while Hide access tokens is on.
 
 ### hub_list_device_events
 - Higher limits (50+) may slow the hub; default limit applies otherwise.
@@ -36851,7 +37236,7 @@ The write carries the stored text the tool read just before it; if another write
 
 ### hub_set_variable: newName
 
-`newName` renames a hub variable. Send it alone (not with `value`, `increment` or `meshShared`; `force` may go with it); a rule-engine variable cannot be renamed. The hub keeps the value and the connector (its label follows the new name), and repoints each Rule Machine rule's triggers, conditions, set-variable actions and `%name%` text to the new name. It does not move a running rule's subscription, which stays on `variable:<old name>` until the rule's Done runs again, so the tool first reads which apps use the variable directly (what `hub_get_variable(includeDependents=true)` lists; apps that use only its connector device are unaffected, since the device keeps its id) and, after the rename, presses Done once on each running or paused Rule Machine rule among them, then checks that it no longer subscribes to `variable:<old name>`, subscribes to `variable:<new name>` if the old name was one of its triggers, and is still running or paused as before. A paused rule stays paused. A stopped rule is left alone: Done would start it, and Start subscribes to the new name. When an app that is not a Rule Machine rule uses the variable (a Button Rule, the Hub Mesh app of a shared variable, any other app), or an app's status page or the list of apps cannot be read, the rename is refused and nothing is changed, naming those apps; pass `force=true` to rename anyway (their handling of a rename is not verified). A rename is always refused when `newName` is the current name (a case-only change is allowed) or when an app that uses the variable is in Protected apps; `force` does not override protection. The hub checks the new name and refuses a bad one or one already in use, with its reason in `error`. When the outcome is unknown, check both names with hub_get_variable: if only the new name exists, the rename landed, so do not rename again; open each rule in `rulesPendingDone` and press Done so it listens on the new name. If the old name still exists, retry the rename. The tool does not refuse a rename of a Hub Mesh mirror; the hub's own rename decides. The result carries `name` (the new name), `previousName`, and, when not empty, `rulesUpdated` (rules whose Done ran and moved the subscription), `rulesStopped` (stopped rules left alone) and `appsNotUpdated` (other apps, only with `force`), each as `[{id, label}]`. When a rule's Done is rejected or fails, or afterwards its subscriptions cannot be read, it still subscribes to the old name, or a rule triggered by the variable does not subscribe to the new name, the result is `success:false` with `renamed:true` and `rulesNotUpdated` (`[{id, label, reason}]`): the variable WAS renamed, so do not rename it again; open each listed rule and press Done (or Stop, then Start). Done is never sent twice. Change events from before the rename stay under `variable:<old name>`; later ones are under the new name.
+`newName` renames a hub variable. Send it alone (not with `value`, `increment` or `meshShared`; `force` may go with it); a rule-engine variable cannot be renamed. The hub keeps the value and the connector (its label follows the new name), and repoints each Rule Machine rule's triggers, conditions, set-variable actions and `%name%` text to the new name. It does not move a running rule's subscription, which stays on `variable:<old name>` until the rule's Done runs again, so the tool first reads which apps use the variable directly (what `hub_get_variable(includeDependents=true)` lists; apps that use only its connector device are unaffected, since the device keeps its id) and, after the rename, presses Done once on each running or paused Rule Machine rule among them, then checks that it no longer subscribes to `variable:<old name>`, subscribes to `variable:<new name>` if the old name was one of its triggers, and is still running or paused as before. A paused rule stays paused. A stopped rule is left alone: Done would start it, and Start subscribes to the new name. When an app that is not a Rule Machine rule uses the variable (a Button Rule, the Hub Mesh app of a shared variable, any other app), or an app's status page or the list of apps cannot be read, the rename is refused and nothing is changed, naming those apps; pass `force=true` to rename anyway (their handling of a rename is not verified). A rename is always refused when `newName` is the current name (a case-only change is allowed) or when an app that uses the variable is in Protected apps; `force` does not override protection. The hub checks the new name and refuses a bad one or one already in use, with its reason in `error`. When the outcome is unknown, check both names with hub_get_variable: if only the new name exists, the rename landed, so do not rename again; open each rule in `rulesPendingDone` and press Done so it listens on the new name. If the old name still exists, retry the rename. The tool does not refuse a rename of a Hub Mesh mirror; the hub's own rename decides. The result carries `name` (the new name), `previousName`, and, when not empty, `rulesUpdated` (rules whose Done ran and moved the subscription), `rulesStopped` (stopped rules left alone) and `appsNotUpdated` (other apps, only with `force`), each as `[{id, label}]`. When a rule's Done is rejected or fails, or afterwards its subscriptions cannot be read, it still subscribes to the old name, or a rule triggered by the variable does not subscribe to the new name, the result is `success:false` with `renamed:true` and `rulesNotUpdated` (`[{id, label, reason}]`): the variable WAS renamed, so do not rename it again; open each listed rule and press Done (or Stop, then Start). Done is never sent twice. Change events from before the rename stay under `variable:<old name>`; later ones are under the new name. A rename that may have landed drops every caller's kept `hub_set_rule` or `hub_set_native_app` form page of every app (a variable selector on any page lists the old name): reopen a form in progress once the rename's call returns. A rename made any other way (the hub's own UI, another app) drops nothing.
 
 ### hub_list_variables
 
@@ -36907,7 +37292,7 @@ The read-back must show the requested kind. "DateTime kinds" above shows how the
 
 Useful for sweeping orphaned `BAT_E2E_*` artifacts after CI runs, removing stale lease variables, or general cleanup.
 
-DESTRUCTIVE, no undo; requires `confirm=true` plus a backup <24h. Detects whether the name is a hub variable or a rule_engine variable. Deleting a hub variable also deletes its connector device when one exists (`connectorDeleted` in the response), and a rule-engine variable of the same name if there is one (`ruleEngineCopyDeleted:true`; otherwise `false`), so the name is gone from both stores.
+DESTRUCTIVE, no undo; requires `confirm=true` plus a backup <24h. Detects whether the name is a hub variable or a rule_engine variable. Deleting a hub variable also deletes its connector device when one exists (`connectorDeleted` in the response), and a rule-engine variable of the same name if there is one (`ruleEngineCopyDeleted:true`; otherwise `false`), so the name is gone from both stores. A hub variable delete that may have landed drops every caller's kept `hub_set_rule` or `hub_set_native_app` form page of every app (a variable selector on any page lists it): reopen a form in progress once the delete's call returns. A delete made any other way (the hub's own UI, another app) drops nothing.
 
 **Why the reference-safety refusal matters:** deleting a variable something still uses silently breaks it — null lookups → false conditions, and a literal `%varname%` left in substitutions. Without `force=true` the tool refuses when:
 - the hub's own in-use registry marks a hub variable as used (what Settings → Hub Variables shows in orange; Rule Machine and other registering apps appear there). This includes apps that use the variable's connector device, and the refusal names each app as `label (id=N)`;
@@ -37061,7 +37446,7 @@ Every room as `{id, name, deviceCount, deviceIds}`, sorted by name ignoring case
 
 ### hub_get_room
 
-Takes the room's `roomId` (from hub_list_rooms). Returns `{id, name, deviceCount, devices}`, the devices read once from the hub's Devices page (as hub_list_devices) with `label`, `name` and `currentStates` (credential-named states masked while Hide passwords and credentials is on). A device not selected for MCP access has `accessible=false` and no states. An id the page does not list has `onHub=false` and `metadataUnavailable=true`: it belongs to a deleted device, whose id the hub's room list keeps. If the page cannot be read the call returns an error. To filter or page a room's devices use hub_list_devices(roomFilter=<room name>).
+Takes the room's `roomId` (from hub_list_rooms). Returns `{id, name, deviceCount, devices}`, the devices read once from the hub's Devices page (as hub_list_devices) with `label`, `name` and `currentStates` (masked as hub_list_devices masks them while Hide passwords and credentials is on: a credential-named state whole, and inside any other a URL's `user:password@` password and a parameter named like a credential). A device not selected for MCP access has `accessible=false` and no states. An id the page does not list has `onHub=false` and `metadataUnavailable=true`: it belongs to a deleted device, whose id the hub's room list keeps. If the page cannot be read the call returns an error. To filter or page a room's devices use hub_list_devices(roomFilter=<room name>).
 
 ### hub_create_room
 
@@ -37079,7 +37464,7 @@ Devices become unassigned (not deleted); the result reports `devicesUnassigned`.
 
 The cloud relay can end a request while the hub keeps working; a modern client continues the call by itself. Each slow-operation response (`in_progress`, `continuation_limit`, `too_many_writes_in_flight`, `slow_read_timeout`) says what to do next.
 
-- Make writes one at a time and split a large Rule Machine change batch; parallel writes are refused once the hub's write cap is full.
+- Make tool calls one at a time: wait for each call to return or fail before sending the next. Parallel calls are not supported: a read that overlaps a write may fail or describe the hub from before the change, and parallel writes are refused once the hub's write cap is full. A call that returned `in_progress` has returned: continuing it, or reading `hub_get_info` to check on it, is the next call. Split a large Rule Machine change batch.
 - The hub's per-app load limiter refuses an app's calls ("generates excessive hub load") once this app's busy time plus that of the app or device it calls (its own a second time when it calls itself) passes uptime x the hub's threshold. The server watches its own busy time and resets the hub's app runtime statistics before that point. When a call is refused anyway and the automatic reset is on, the statistics are reset and, once the reset answers, a refused read or retry-safe write is repeated once unless half the request's time budget is spent; any other write is not repeated, because it may have run some steps first -- check its target before calling it again. A device command the limiter drops can still report success, so the early reset is what protects device commands; read the device back to confirm. The reset clears the Logs > App Stats tab for every app, not only this one, and restarts every app's limiter count; Device Stats are not touched. The guard watches only this app's own total, so a busy app or device it calls can still trip the limiter first. The automatic reset can be turned off under Advanced settings ("Reset the hub's app runtime statistics automatically", default on) and only runs while the Write master is on. To reset the statistics by hand, use hub_delete_logs(mode='appRuntimeStats', confirm=true); it returns this app's App Stats row before and after.
 - A write that fails with no result body, or whose response is lost, may still be running on the hub or may already have finished. Wait about 15 seconds. A continuation write from a 2026-07-28 client shows in `recentWrites` in `hub_get_info`, and an identical repeat while it is still active joins it instead of running it twice. Every other write leaves started and finished records in `hub_get_logs(mode="mcp", component="write")`, each carrying the JSON-RPC id you sent and the outcome (completed, failed, partial, accepted or unknown). A missing record does not prove the write never ran: read the target before repeating it, because repeating a finished write performs it again.
 '''
@@ -37148,7 +37533,7 @@ def paginateGuideContent(content, cursor, int pageChars = guidePageChars()) {
     }
     int end = Math.min(start + pageChars, total)
     if (end < total) {
-        int nl = text.lastIndexOf("\n", end)
+        int nl = text.lastIndexOf("\n", end - 1)
         if (nl > start) end = nl + 1
     }
     return [
