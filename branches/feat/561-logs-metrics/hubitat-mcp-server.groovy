@@ -7117,14 +7117,16 @@ private Map _logsPage(String mode, List rows, Map query) {
     }
     def cursor = query.cursor
     Long anchor = null
-    if (timed && cursor != null) {
+    if ((timed || mode == "past") && cursor != null) {
+        TimeZone pastZone = mode == "past" ? _hubTimeZone() : null
+        def rowTime = { Map row -> pastZone != null ? _pastLogTime(row, pastZone)?.time : _logsRowTime(row) }
         def keyed = cursor.toString() =~ /^(\d+)@(\d+)$/
         if (keyed.matches()) {
             cursor = keyed.group(1)
             anchor = keyed.group(2).toLong()
-            matched = matched.findAll { Map row -> Long at = _logsRowTime(row); at == null || at <= anchor }
+            matched = matched.findAll { Map row -> Long at = rowTime(row); at == null || at <= anchor }
         } else {
-            anchor = matched.collect { Map row -> _logsRowTime(row) }.findAll { it != null }.max()
+            anchor = matched.collect { Map row -> rowTime(row) }.findAll { it != null }.max()
         }
     }
     Map out = [total: rows.size(), matched: matched.size()]
@@ -7303,8 +7305,7 @@ private Map _deleteOwnerJobs(Map args, String idKey) {
     String prefix = (type == "app" ? "app" : "dev") + id
     Map out = [success: false, mode: "scheduledJobs", (idKey): id]
     String check = "hub_get_logs(mode='scheduledJobs', ${idKey}='${id}')"
-    Map window = [__reqT0: now(), fresh: true]
-    Map before = _logsJsonOwnerJobIds(prefix, window)
+    Map before = _logsJsonOwnerJobIds(prefix, [__reqT0: now(), fresh: true])
     if (before.state == "pending") {
         return out + [error: "Nothing was deleted: the Logs page read is still in progress.",
                       note: "Repeat the identical call promptly (within a few seconds): it is then served by the read this call started."]
@@ -7324,16 +7325,16 @@ private Map _deleteOwnerJobs(Map args, String idKey) {
         _logsJsonInvalidate()
     }
     String sent = out.requestError != null ? "the request failed (${out.requestError})" : "the hub replied '${out.reply ?: ''}'"
-    Map after = _logsJsonOwnerJobIds(prefix, window)
+    Map after = _logsJsonOwnerJobIds(prefix, [__reqT0: now(), fresh: true])
     if (after.state != "ready") {
         String reason = after.state == "failed" ? "the Logs page read failed: ${after.error}" : "the Logs page read is still in progress"
-        return out + [error: "The delete request was sent (${sent}), but the jobs list could not be read back: ${reason}.".toString(),
+        return out + [jobIdsBefore: before.ids, error: "The delete request was sent (${sent}), but the jobs list could not be read back: ${reason}.".toString(),
                       note: "Do not repeat the delete. Read ${check} in a few seconds; an empty list confirms it.".toString()]
     }
-    List beforeIds = before.ids as List
-    List afterIds = after.ids as List
-    out.deletedJobIds = beforeIds - afterIds
-    out.remainingJobIds = afterIds - (afterIds - beforeIds)
+    List beforeKeys = before.keys as List
+    List afterKeys = after.keys as List
+    out.deletedJobIds = (beforeKeys - afterKeys).collect { it.substring(0, it.lastIndexOf("|")) }
+    out.remainingJobIds = afterKeys.findAll { beforeKeys.contains(it) }.collect { it.substring(0, it.lastIndexOf("|")) }
     out.success = !out.remainingJobIds
     if (!out.success) {
         String left = "The hub still lists ${out.remainingJobIds.size()} of this ${type}'s jobs."
@@ -7350,7 +7351,8 @@ private Map _logsJsonOwnerJobIds(String prefix, Map window) {
     try {
         Map snap = _logsJsonSnapshot(window)
         if (snap.state != "ready") return [state: snap.state, error: snap.error]
-        return [state: "ready", ids: (snap.snapshot.jobs ?: [])*.id*.toString().grep(~("${prefix}(Recur|Once)\\..+".toString()))]
+        List owned = (snap.snapshot.jobs ?: []).findAll { it instanceof Map && it.id?.toString() ==~ "${prefix}(Recur|Once)\\..+".toString() }
+        return [state: "ready", ids: owned*.id*.toString(), keys: owned.collect { "${it.id}|${it.nextRunDt ?: it.nextRun ?: ''}".toString() }]
     } catch (Exception e) {
         return [state: "failed", error: e.message ?: e.class.simpleName]
     }
@@ -7375,6 +7377,7 @@ private Map _deleteHubLogData(String mode) {
         }
     }
     if (!(past ? reply?.startsWith("done") : reply == "ok")) {
+        mcpLog("warn", "monitoring", "hub_delete_logs mode=${mode}: the hub did not accept ${path}: ${reply ?: 'empty reply'}")
         return [success: false, mode: mode, reply: reply, error: "The hub did not accept ${path}: ${reply ?: 'empty reply'}", note: unsure]
     }
     mcpLog("warn", "monitoring", "hub_delete_logs mode=${mode}: ${reply}")
@@ -7608,10 +7611,16 @@ private Map _logsJsonFailure(String tool, String detail) {
     return [
         success: false, isError: true, tool: tool,
         error: "${tool} could not read the hub's Logs page: ${reason}",
-        note: "Repeat the identical call once; a fresh fetch is already scheduled. If it fails again, read hub_get_logs(mode='mcp') for the hub-side error."
+        note: "Repeat the identical call once${_logsJsonUsesBackgroundFetch() ? '; a fresh fetch is already scheduled' : ''}. If it fails again, read hub_get_logs(mode='mcp') for the hub-side error.".toString()
     ]
 }
 def toolGetHubPerformance(args) {
+    for (String flag in ["recordSnapshot", "includeTableRowCounts"]) {
+        def value = args[flag]
+        if (value != null && !(value instanceof Boolean)) {
+            throw new IllegalArgumentException("${flag} must be true or false (got '${value.toString().take(40)}').")
+        }
+    }
     def recordSnapshot = args.recordSnapshot == true
     def trendPoints = Math.min(args.trendPoints ?: 10, 50)
     def current = [timestamp: formatTimestamp(now()), timestampEpoch: now()]
@@ -7637,6 +7646,7 @@ def toolGetHubPerformance(args) {
         try {
             def raw = hubInternalGet("/hub/advanced/cpu${m}min")?.trim()
             if (raw) load = _hubNumber(raw)
+            else mcpLog("debug", "monitoring", "cpu${m}min answered empty")
         } catch (Exception e) { mcpLog("debug", "monitoring", "cpu${m}min unreadable: ${e.message}") }
         current.put("cpuLoad${m}min".toString(), load)
     }
@@ -7748,9 +7758,16 @@ def toolGetHubPerformance(args) {
                     result.tableRowCounts = tables
                     result.tablesEmpty = empty
                     if (skipped) result.tableRowsSkipped = skipped
+                } else if (skipped) {
+                    result.tableRowsSkipped = skipped
+                    result.tableRowCountsNote = "None of the ${skipped} lines of the hub's table list could be read as a table with a size and a row count.".toString()
+                    mcpLog("warn", "monitoring", "getTableRowCounts: none of ${skipped} table lines readable")
                 }
             }
-        } catch (Exception e) { mcpLog("debug", "monitoring", "getTableRowCounts unreadable: ${e.message}") }
+        } catch (Exception e) {
+            result.tableRowCountsNote = "The hub's table list could not be read: ${e.message ?: e.class.simpleName}".toString()
+            mcpLog("warn", "monitoring", "getTableRowCounts unreadable: ${e.message}")
+        }
     }
     return result
 }
@@ -8962,7 +8979,7 @@ def _getAllToolDefinitions_partDiagnostics() {
         ],
         [
             name: "hub_delete_logs",
-            description: """Clear the MCP app's own log (mcp), delete the hub's past logs (past), delete one scheduled job (jobId) or every job of one app or device (appId, deviceId) (scheduledJobs), or reset app or device runtime statistics (appRuntimeStats, deviceRuntimeStats). Every mode but mcp needs confirm=true and cannot be undone. After past the hub writes no new past-log rows until it reboots[[FLAT_TRIM]]; hub_reboot(confirm=true, purgeLogs=true) clears them and keeps logging. A scheduled-job delete removes only the timers; their app or device schedules them again only if its own code does. Deleting an app's or device's jobs reads the jobs list before (at most ~5 s old) and after and returns deletedJobIds and remainingJobIds (a job that runs or is scheduled between that read and the delete can be miscounted); an owner with no listed jobs is refused before any request. The app runtime-statistics reset zeroes every app's App Stats busy time -- the hub's per-app load limiter compares this app's busy time plus that of the app or device it calls (its own a second time when it calls itself) against uptime x its threshold, refusing an app's calls with "generates excessive hub load" once over -- and returns this app's row before and after. See hub_get_tool_guide(section='performance_diagnostics')[[/FLAT_TRIM]].""",
+            description: """Clear the MCP app's own log (mcp), delete the hub's past logs (past), delete one scheduled job (jobId) or every job of one app or device (appId, deviceId) (scheduledJobs), or reset app or device runtime statistics (appRuntimeStats, deviceRuntimeStats). Every mode but mcp needs confirm=true and cannot be undone. After past the hub writes no new past-log rows until it reboots[[FLAT_TRIM]]; hub_reboot(confirm=true, purgeLogs=true) clears them and keeps logging. A scheduled-job delete removes only the timers; their app or device schedules them again only if its own code does. Deleting an app's or device's jobs reads the jobs list before (at most ~5 s old) and after and returns deletedJobIds and remainingJobIds (a job that runs or is scheduled between that read and the delete can be miscounted); an owner with no listed jobs is refused before any request. The app runtime-statistics reset zeroes every app's App Stats busy time -- the hub's per-app load limiter compares this app's busy time plus that of the app or device it calls (its own a second time when it calls itself) against uptime x its threshold, refusing an app's calls with "generates excessive hub load" once over -- and returns this app's row before and after.[[/FLAT_TRIM]] See hub_get_tool_guide(section='performance_diagnostics').""",
             inputSchema: [
                 type: "object",
                 properties: [
@@ -33809,7 +33826,7 @@ def _putDatabaseSize(out) {
         def raw = hubInternalGet("/hub/advanced/databaseAlertThreshold")
         def n = _hubNumber(raw)
         if (n instanceof Number && n > 0) limit = n
-        else mcpLog("warn", "monitoring", "databaseAlertThreshold answered with no positive number: ${raw?.toString()?.take(80)}")
+        else mcpLog("debug", "monitoring", "databaseAlertThreshold answered with no positive number: ${raw?.toString()?.take(80)}")
     } catch (Exception e) { mcpLog("debug", "monitoring", "databaseAlertThreshold unreadable: ${e.message}") }
     out.databaseSizeMB = sizeMB
     out.databaseAlertThresholdMB = limit
@@ -36700,7 +36717,7 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 ### hub_get_metrics (hub metrics + the hub's own health alerts)
 - `current` snapshot fields: timestamp, timestampEpoch, freeMemoryKB, internalTempC, databaseSizeMB (the hub reports its database size in MB), databaseAlertThresholdMB (the hub's own large-database alert threshold), cpuLoad1min / cpuLoad5min / cpuLoad15min (load averages), cpuCount (processors), uptimeSeconds, uptimeFormatted; the readings are numbers (a reading the hub did not answer with a number stays as its text, except databaseAlertThresholdMB and cpuCount, which then read "unavailable"; one it could not read is "unavailable"). `current` also carries locally-derived warning notes when thresholds are crossed: memoryWarning (<50 MB free), temperatureWarning (>70 °C), databaseWarning (database over the hub's own alert threshold; absent when that threshold is unreadable) — with softer memoryNote/temperatureNote variants below those thresholds.
-- `includeTableRowCounts=true` adds `tableRowCounts`: [{name, sizeBytes, rows}] per database table in the hub's order (largest first), leaving out empty tables, which `tablesEmpty` counts; `tableRowsSkipped` counts lines of the hub's table list that could not be read; "unavailable" when the hub's table list cannot be read or lists no tables, with `tableRowCountsNote` quoting the first line when it is not the Name, Size, Rows header.
+- `includeTableRowCounts=true` adds `tableRowCounts`: [{name, sizeBytes, rows}] per database table in the hub's order (largest first), leaving out empty tables, which `tablesEmpty` counts; `tableRowsSkipped` counts lines of the hub's table list that could not be read; "unavailable" when the hub's table list cannot be read or lists no tables, with `tableRowCountsNote` saying why when it is known: the read failed, the first line (quoted) was not the Name, Size, Rows header, or no table line could be read.
 - `trends`: recent history points {timestamp, timestampEpoch, freeMemoryKB, internalTempC, databaseSizeMB, uptimeSeconds}. `trendPoints` chooses how many (default 10, max 50). `trendPointsAvailable` = total rows on file; `historyFile` = the CSV name in File Manager (mcp-performance-history.csv); `trendNote` says when there are no points or the newest is over a day old, and `trendRowsSkipped` counts history rows that could not be read.
 - Trend history is sparse/stale: the hub never auto-samples, so points exist only from earlier recordSnapshot=true calls and reset if that CSV is cleared. Call recordSnapshot=true periodically to build a trend — it appends one row to the performance-history CSV (rolling 500-row window) and is the tool's ONLY write side-effect (default false = read-only).
 - `healthAlerts`: the hub's own active health alerts (the hub's alert feed on firmware 2.5.2.129 and later, /hub2/hubData before that) — {safeMode, active (currently-firing alerts: the alert item keys on 2.5.2.129 and later, flags such as hubLowMemory / zwaveOffline / localBackupFailed / weakZigbee before that), items (2.5.2.129+: key, message, version, dismissible), details (the hub's full alert data + message strings, with spammyDeviceDetails when present)}. Covers radio offline, backup failures, low memory, DB bloat, weak mesh, and safeMode. Complements the locally-derived warnings on `current` (and may differ in threshold from them). null if /hub2/hubData was unreadable.
@@ -36723,13 +36740,13 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 
 - `minLevel` (past and mcp) keeps rows at that level or more severe, in the order trace, debug, info, warn, error; a row whose level is none of these is left out. It replaces `level`: passing both (other than `level: 'all'`) is refused.
 - `summary: true` (past and mcp) returns counts instead of rows, over every row that passes the other filters (level or minLevel, pattern/patterns, since/until, deviceId/appId, component, ruleId); limit, cursor and pageSize do not apply, and a non-empty cursor is refused. past returns `total` and `matched`, mcp `totalStored`, `matched` and `currentLogLevel`; both add `byLevel` (lowercase level to count) and `bySource` (past: the row's `name`, mcp: its `component`), busiest first and at most 50, with `sourcesOmitted` counting the rest; a row with no level or source counts under `""`.
-- The stats and job tabs (devices, apps, scheduledJobs, runningJobs, hubActions) share one read of the Logs page, kept for 30 s, and past over a budgeted transport keeps its background read for 30 s too; the `snapshot` block shows when a read was taken. With `fresh: true` those modes use a kept read only if it is about 5 seconds old at most, and otherwise read again, which over a budgeted transport can answer `in_progress` like any other read; repeat promptly after an `in_progress` answer, because a repeat more than about 5 s after the read lands reads again. cloudCalls, locationEvents and hubEvents are read on every call, and mcp is served live from the app's own log, not cached; none of them takes `fresh`. `fresh` and `summary` take no cursor page: pass `fresh` with cursor `''`, then follow nextCursor without it, since later pages reuse the first page's read while it is kept (30 s). A mode list already returns first pages, so it takes no cursor.
+- The stats and job tabs (devices, apps, scheduledJobs, runningJobs, hubActions) share one read of the Logs page, kept for 30 s, and past over a budgeted transport keeps its background read for 30 s too; the `snapshot` block shows when a read was taken. With `fresh: true` those modes use a kept read only if it is about 5 seconds old at most, and otherwise read again, which over a budgeted transport can answer `in_progress` like any other read; repeat promptly after an `in_progress` answer, because a repeat more than about 5 s after the read lands reads again. cloudCalls, locationEvents and hubEvents are read on every call, and mcp is served live from the app's own log, not cached; none of them takes `fresh`. `fresh` and `summary` take no cursor page: pass `fresh` with cursor `''`, then follow nextCursor without it, since later pages reuse the first page's read while it is kept (30 s). A past, locationEvents or hubEvents nextCursor also carries the first page's newest row time, so a page read again later skips rows that arrived since and continues where the last page ended. A mode list already returns first pages, so it takes no cursor.
 
 ### hub_delete_logs
 
 - Every mode but `mcp` needs `confirm: true`; none can be undone. `jobId`, `appId` and `deviceId` apply to `scheduledJobs` only.
 - `past` empties the hub's past log, and the hub then writes no new past-log rows until it reboots (hub_reboot(confirm=true)). To clear the past log and keep logging, use hub_reboot(confirm=true, purgeLogs=true) instead.
-- `scheduledJobs` takes exactly one of `jobId` (one job, like the Logs page's Delete button; system jobs cannot be deleted), `appId` or `deviceId` (every job of that app or device, a positive whole number as a string or an integer). The owner is guarded like the owner itself: a device outside this server's device access, a protected app, and for a per-client token the MCP app itself are refused. An owner with no listed jobs returns `success: false` and nothing is sent. Otherwise the jobs list is read before the delete (a read at most about 5 s old) and after it, and the result carries `deletedJobIds` and `remainingJobIds` (`success: false` while any remain). The hub deletes and lists jobs in separate requests, so a job that runs on its own or is scheduled in the seconds between the first read and the delete can be miscounted in `deletedJobIds`. The app or device schedules jobs again only if its own code does, for example when its settings are saved. When the first read of the jobs list is still in progress nothing is sent: repeat the identical call promptly (within a few seconds). When the delete was sent but the list could not be read back, the result says so without `deletedJobIds`: do not repeat the delete; read hub_get_logs(mode='scheduledJobs') for that app or device a few seconds later, where an empty list confirms it.
+- `scheduledJobs` takes exactly one of `jobId` (one job, like the Logs page's Delete button; system jobs cannot be deleted), `appId` or `deviceId` (every job of that app or device, a positive whole number as a string or an integer). The owner is guarded like the owner itself: a device outside this server's device access, a protected app, and for a per-client token the MCP app itself are refused. An owner with no listed jobs returns `success: false` and nothing is sent. Otherwise the jobs list is read before the delete (a read at most about 5 s old) and after it, and the result carries `deletedJobIds` and `remainingJobIds` (`success: false` while any remain). The hub deletes and lists jobs in separate requests, so a job that runs on its own or is scheduled in the seconds between the first read and the delete can be miscounted in `deletedJobIds`. A job counts as remaining only when it is listed again with the same next run time; one the owner scheduled again under the same id counts as deleted. The app or device schedules jobs again only if its own code does, for example when its settings are saved. When the first read of the jobs list is still in progress nothing is sent: repeat the identical call promptly (within a few seconds). When the delete was sent but the list could not be read back, the result says so without `deletedJobIds`, listing in `jobIdsBefore` the jobs the delete targeted: do not repeat the delete; read hub_get_logs(mode='scheduledJobs') for that app or device a few seconds later, where an empty list confirms it.
 - `appRuntimeStats` zeroes every app's App Stats busy time and returns this app's row before and after; section slow_ops explains the per-app load limiter it clears. `deviceRuntimeStats` zeroes every Device Stats row's total and count; the rows stay listed.
 
 ### hub_report_issue
