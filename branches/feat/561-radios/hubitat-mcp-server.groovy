@@ -31048,17 +31048,25 @@ def _mrtrReserve(outerTool, leafTool, Map binding, String readSnapshotId = null)
 }
 private void _mrtrDiscardReserved(String stateId) {
     if (!stateId) return
-    try {
-        synchronized (WRITE_RESERVATION_LOCK) {
-            def stored = _writeStateMapLocked("mrtrRequests")
-            if (!stored.containsKey(stateId)) return
-            def kept = [:]
-            kept.putAll(stored)
-            kept.remove(stateId)
-            _mrtrSetLocked(kept)
+    Exception failure = null
+    for (int attempt = 0; attempt < 2; attempt++) {
+        try {
+            synchronized (WRITE_RESERVATION_LOCK) {
+                def stored = _writeStateMapLocked("mrtrRequests")
+                if (!stored.containsKey(stateId)) return
+                def kept = [:]
+                kept.putAll(stored)
+                kept.remove(stateId)
+                _mrtrSetLocked(kept)
+            }
+            return
+        } catch (Exception e) {
+            failure = e
         }
-    } catch (Exception e) {
-        mcpLog("warn", "server", "Could not drop an unused channel-scan requestState (${e.class.simpleName}); it expires in 3 minutes.")
+    }
+    try {
+        mcpLog("warn", "server", "Could not drop an unused channel-scan requestState (${failure.class.simpleName}); it expires in 3 minutes.")
+    } catch (Exception ignored) {
     }
 }
 def _mrtrClaim(String stateId, outerTool, leafTool, Map binding) {
