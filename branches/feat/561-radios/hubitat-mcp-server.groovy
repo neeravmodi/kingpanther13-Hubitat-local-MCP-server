@@ -6678,7 +6678,7 @@ private Map _hubReadSnapshot(Map query, Map args, Map deviceRead) {
         NATIVE_LOG_SNAPSHOTS.entrySet().findAll { entry ->
             Map value = entry.value as Map
             long pendingTtl = value.work?.tool in ["hub_get_device_health", "hub_get_radio_details"] ? 240000L : 90000L
-            long ttl = value.pending == true ? pendingTtl : value.held == true ? _mrtrActiveTtlMs() : 30000L
+            long ttl = value.pending == true ? pendingTtl : value.held == true ? _mrtrActiveTtlMs() + 5000L : 30000L
             long age = now() - (value.at as Long)
             age >= 600000L || (age >= ttl && ((value.readers ?: 0) as Integer) == 0)
         }.collect { it.key }.each { NATIVE_LOG_SNAPSHOTS.remove(it) }
@@ -6755,6 +6755,7 @@ private Map _observeHubReadSnapshot(String key, String fetchId, Map job, Map arg
             remaining = Math.min(remainingBudget, Math.max(0L, deadline - now()))
             if (remaining <= 0L) {
                 snapshot.replayProtected = true
+                if (snapshot.work?.tool == "hub_get_radio_details") snapshot.at = now()
                 return [state: "pending"]
             }
         }
@@ -6808,11 +6809,11 @@ def _runNativeLogFetchBody(Map job = [:]) {
     }
     boolean kept = false
     synchronized (NATIVE_LOG_SNAPSHOTS) {
-        if (NATIVE_LOG_SNAPSHOTS[job.key]?.fetchId == job.fetchId) {
-            NATIVE_LOG_SNAPSHOTS.put(job.key, result + [at: now(), fetchId: job.fetchId, pending: false,
-                replayProtected: NATIVE_LOG_SNAPSHOTS[job.key].replayProtected == true,
-                held: work?.tool == "hub_get_radio_details" && NATIVE_LOG_SNAPSHOTS[job.key].replayProtected == true,
-                readers: NATIVE_LOG_SNAPSHOTS[job.key].readers ?: 0])
+        Map pending = NATIVE_LOG_SNAPSHOTS[job.key] as Map
+        if (pending?.fetchId == job.fetchId) {
+            boolean held = work?.tool == "hub_get_radio_details" && pending.replayProtected == true
+            NATIVE_LOG_SNAPSHOTS.put(job.key, result + [at: held ? pending.at : now(), fetchId: job.fetchId, pending: false,
+                replayProtected: pending.replayProtected == true, held: held, readers: pending.readers ?: 0])
             kept = true
         }
     }
@@ -31047,13 +31048,17 @@ def _mrtrReserve(outerTool, leafTool, Map binding, String readSnapshotId = null)
 }
 private void _mrtrDiscardReserved(String stateId) {
     if (!stateId) return
-    synchronized (WRITE_RESERVATION_LOCK) {
-        def stored = _writeStateMapLocked("mrtrRequests")
-        if (!stored.containsKey(stateId)) return
-        def kept = [:]
-        kept.putAll(stored)
-        kept.remove(stateId)
-        _mrtrSetLocked(kept)
+    try {
+        synchronized (WRITE_RESERVATION_LOCK) {
+            def stored = _writeStateMapLocked("mrtrRequests")
+            if (!stored.containsKey(stateId)) return
+            def kept = [:]
+            kept.putAll(stored)
+            kept.remove(stateId)
+            _mrtrSetLocked(kept)
+        }
+    } catch (Exception e) {
+        mcpLog("warn", "server", "Could not drop an unused channel-scan requestState (${e.class.simpleName}); it expires in 3 minutes.")
     }
 }
 def _mrtrClaim(String stateId, outerTool, leafTool, Map binding) {
