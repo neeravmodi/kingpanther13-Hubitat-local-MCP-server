@@ -25534,7 +25534,7 @@ private void _nmLocalValue(String type, Object value) {
 }
 Map _nmLocal(Long ruleId, String operation, String name = null, Object value = null, String type = null) {
     if (!(operation in ['list', 'get', 'create', 'set', 'delete'])) throw new IllegalArgumentException('Unsupported local operation')
-    if (operation != 'list' && (!(name instanceof String) || !(name ==~ /[A-Za-z_][A-Za-z0-9_ ]{0,79}/) || name != name.trim())) throw new IllegalArgumentException('A valid local variable name is required')
+    if (operation != 'list' && (!(name instanceof String) || !name || name != name.trim() || (operation == 'create' && !(name ==~ /[A-Za-z0-9_][A-Za-z0-9_ ]{0,79}/)))) throw new IllegalArgumentException('A valid local variable name is required')
     def handle = _nrHandle(ruleId)
     def allBefore = handle.getAllLocalVars()
     if (operation == 'list') return [success: allBefore instanceof Map, localVariables: allBefore]
@@ -25983,13 +25983,18 @@ List _nmTriggerBinding(Object triggers, Map settings, String id) {
 String _nmKeepBinding(Long ruleId, List binding, Map settingsBefore) {
     if (!binding) return null
     return { wrapped ->
-        Map left = _nmSettingsInventory(ruleId)
-        List lost = binding.findAll { !left.containsKey(it) }
-        Map written = lost ? _nrWriteSettings(ruleId, lost.collect { [name: it, type: settingsBefore.get(it).type, value: settingsBefore.get(it).value] }) : [success: true]
-        Map back = _nmSettingsInventory(ruleId)
-        List wrong = binding.findAll { back.get(it) != settingsBefore.get(it) }
-        if (!wrong) return null
-        String why = "${written.error ?: written.reason ?: 'it read back changed or missing'} (${wrong.join(', ')})".toString()
+        String why
+        try {
+            Map left = _nmSettingsInventory(ruleId)
+            List lost = binding.findAll { !left.containsKey(it) }
+            Map written = lost ? _nrWriteSettings(ruleId, lost.collect { [name: it, type: settingsBefore.get(it).type, value: settingsBefore.get(it).value] }) : [success: true]
+            Map back = _nmSettingsInventory(ruleId)
+            List wrong = binding.findAll { back.get(it) != settingsBefore.get(it) }
+            if (!wrong) return null
+            why = "${written.error ?: written.reason ?: 'it read back changed or missing'} (${wrong.join(', ')})".toString()
+        } catch (Exception failed) {
+            why = "${failed.message ?: failed} (${binding.join(', ')})".toString()
+        }
         mcpLog('warn', 'rm-native', "Rule ${ruleId}: the settings an action delete removed from a trigger with the same number were not put back: ${why}")
         why
     }.call(null)
@@ -26021,22 +26026,26 @@ Map _nmDeleteRow(Long ruleId, String part, Object rowId) {
         }
         Map after = _nrState(ruleId)
         String unbound = _nmKeepBinding(ruleId, binding, settingsBefore)
-        Map settingsAfter = _nmSettingsInventory(ruleId)
+        Map settingsAfter = null
+        try { settingsAfter = _nmSettingsInventory(ruleId) }
+        catch (Exception unread) { unbound = unbound ?: (binding ? "${unread.message ?: unread} (${binding.join(', ')})".toString() : null) }
+        boolean settingsRead = settingsAfter != null
+        settingsAfter = settingsAfter ?: [:]
         Map remaining = after.get(collection) instanceof Map ? after.get(collection) : [:]
         boolean deleted = !remaining.keySet().any { it.toString() == id }
         Map expectedRows = rows.findAll { key, value -> key.toString() != id }
         Closure rowPayloads = { Map source ->
             source.collectEntries { key, value ->
-                [(key.toString()): part == 'action' && value instanceof Map ? value.findAll { name, ignored -> name != 'quick' } : value]
+                [(key.toString()): part == 'action' && value instanceof Map ? value.findAll { name, ignored -> !(name in ['quick', 'nested']) } : value]
             }
         }
         boolean preserved = rowPayloads.call(remaining) == rowPayloads.call(expectedRows)
         List expectedOrder = part == 'action' ? oldOrder.findAll { it != id } : oldOrder
         boolean ordered = (after.actionList instanceof List ? after.actionList.collect { it.toString() } : []) == expectedOrder
-        boolean cleaned = requiredRemoved.every { !settingsAfter.containsKey(it) }
+        boolean cleaned = settingsRead && requiredRemoved.every { !settingsAfter.containsKey(it) }
         boolean callbackConsumed = after.get(part == 'action' ? 'delAct' : 'deleteCon') == null
-        List removedNames = settingsBefore.keySet().findAll { !settingsAfter.containsKey(it) }.toList()
-        boolean settingsPreserved = settingsAfter.every { name, setting -> settingsBefore.containsKey(name) && settingsBefore.get(name) == setting }
+        List removedNames = settingsRead ? settingsBefore.keySet().findAll { !settingsAfter.containsKey(it) }.toList() : []
+        boolean settingsPreserved = settingsRead && settingsAfter.every { name, setting -> settingsBefore.containsKey(name) && settingsBefore.get(name) == setting }
         boolean referencesPreserved
         if (part == 'action') {
             List expressions = ['0'] + expectedRows.values().findAll { it instanceof Map && it.rule != null }.collect { it.rule.toString() }
@@ -26050,7 +26059,7 @@ Map _nmDeleteRow(Long ruleId, String part, Object rowId) {
         }
         boolean verified = deleted && preserved && ordered && cleaned && settingsPreserved && callbackConsumed && referencesPreserved && !unbound
         [success: verified, partial: !verified, deleted: deleted, part: part, id: id,
-         settingsVerified: cleaned && settingsPreserved, rowsPreserved: preserved, referencesPreserved: referencesPreserved, callbackConsumed: callbackConsumed, removedSettings: removedNames, remainingSettingCount: settingsAfter.size(), verificationNeeded: !verified] +
+         settingsVerified: cleaned && settingsPreserved && !unbound, rowsPreserved: preserved, referencesPreserved: referencesPreserved, callbackConsumed: callbackConsumed, removedSettings: removedNames, remainingSettingCount: settingsAfter.size(), verificationNeeded: !verified] +
             (!unbound ? [:] : [error: "Deleting action ${id} also removed the condition of trigger ${id}, which has the same number, and it could not be put back: ${unbound}. Trigger ${id} may now fire whether or not its condition is true: edit it with its isCondTrig.# and condTrig.# fields to set the condition again.".toString()])
     }.call(null)
 }
@@ -26390,7 +26399,7 @@ private void _ndValidateChange(Object change) {
             _nmTokens(tokens, operands)
         }
         if (change.part == 'variable') {
-            if (!(value.operation in ['create', 'set', 'delete']) || !(value.name instanceof String) || !(value.name ==~ /[A-Za-z_][A-Za-z0-9_ ]{0,79}/) || value.name != value.name.trim()) throw new IllegalArgumentException('Invalid native variable change')
+            if (!(value.operation in ['create', 'set', 'delete']) || !(value.name instanceof String) || !value.name || value.name != value.name.trim() || (value.operation == 'create' && !(value.name ==~ /[A-Za-z0-9_][A-Za-z0-9_ ]{0,79}/))) throw new IllegalArgumentException('Invalid native variable change')
             if (value.operation in ['create', 'set'] && !value.containsKey('value')) throw new IllegalArgumentException('Variable value is required')
             if (value.operation != 'create' && value.containsKey('type')) throw new IllegalArgumentException('Variable type is accepted only when creating a local variable')
             if (_isRedactionMarker(value.value)) throw new IllegalArgumentException("Local variable ${value.name}'s value contains a redaction marker from a masked read, not its real value; send the real value, or leave the variable out of the changes to keep the stored one".toString())
@@ -27794,8 +27803,15 @@ private String _nfLabelText(Map field, Object value) {
     catch (IllegalArgumentException unusable) { return value.toString().trim() }
 }
 private Map _nfRelabel(Long id, Map plan, Map answer) {
+    String wanted = _nfLabelText(plan.relabel.field, plan.relabel.value)
+    try { return _nfRelabelChecked(id, plan, answer, wanted) }
+    catch (Exception unchecked) {
+        mcpLog('warn', 'rm-native', "App ${id}: the label could not be checked after a mode write: ${unchecked.message ?: unchecked}")
+        return [labelLost: [posted: wanted, unchecked: (unchecked.message ?: unchecked.toString())]]
+    }
+}
+private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
     Map field = plan.relabel.field
-    String wanted = _nfLabelText(field, plan.relabel.value)
     Map app = _nfStoredApp(id)
     String shown = _nfLabelText(field, app?.trueLabel ?: app?.label)
     if (shown == wanted) return [:]
@@ -27818,6 +27834,7 @@ private Map _nfStoredApp(Long id) {
 }
 private String _nfLabelRestoredNote() { "The hub's mode write put back an older label, so the label was posted again on its own." }
 private String _nfLabelLostError(Map lost) {
+    if (lost.unchecked) return "The app's name could not be checked after its mode write (${lost.unchecked}): read the app and set its label again if it is not '${lost.posted}'.".toString()
     "The hub's mode write put back the label '${lost.shown}', and posting '${lost.posted}' again on its own did not change it.".toString()
 }
 private Map _nfLabelReport(Map outcome) {
