@@ -27806,8 +27806,8 @@ private Map _nfRelabel(Long id, Map plan, Map answer) {
     String wanted = _nfLabelText(plan.relabel.field, plan.relabel.value)
     try { return _nfRelabelChecked(id, plan, answer, wanted) }
     catch (Exception unchecked) {
-        mcpLog('warn', 'rm-native', "App ${id}: the label could not be checked after a mode write: ${unchecked.message ?: unchecked}")
-        return [labelLost: [posted: wanted, unchecked: (unchecked.message ?: unchecked.toString())]]
+        Map masked = _nfFailureLogged(id, "App ${id}: the label could not be checked after a mode write".toString(), unchecked, plan.lock, plan.locals == true)
+        return [labelLost: [posted: wanted, unchecked: masked.error ?: unchecked.class.name, note: masked.unchecked]]
     }
 }
 private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
@@ -27834,7 +27834,7 @@ private Map _nfStoredApp(Long id) {
 }
 private String _nfLabelRestoredNote() { "The hub's mode write put back an older label, so the label was posted again on its own." }
 private String _nfLabelLostError(Map lost) {
-    if (lost.unchecked) return "The app's name could not be checked after its mode write (${lost.unchecked}): read the app and set its label again if it is not '${lost.posted}'.".toString()
+    if (lost.unchecked) return ("The app's name could not be checked after its mode write (${lost.unchecked}): read the app and set its label again if it is not '${lost.posted}'." + (lost.note ? " ${lost.note}" : '')).toString()
     "The hub's mode write put back the label '${lost.shown}', and posting '${lost.posted}' again on its own did not change it.".toString()
 }
 private Map _nfLabelReport(Map outcome) {
@@ -27908,7 +27908,7 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
                 if (backup == null) backup = _nfBackup(id, nativeApp, context.page.name ?: null, 'pre-native-form')
                 attempted = true
                 if (plan.control?.kind != 'local_app') _nfForgetApp(id, true)
-                Map answer = _nfRun(id, plan, defaultsPosted, defaultsNotPosted)
+                Map answer = _nfRun(id, plan + [lock: pageLock, locals: _rmIsEditableRuleType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)], defaultsPosted, defaultsNotPosted)
                 model = answer.model
                 if (answer.navigation) navigation = answer.navigation
                 if (answer.createdId != null) createdId = answer.createdId
