@@ -21101,7 +21101,7 @@ Map _rmPriorNativeCopy(Map entry, Integer savedId, boolean exists, String fileNa
         try { _rmUnfinishedNoted(out, _rmUnfinishedModel(priorCopy.toLong(), [state: copyState, appSettings: _rmNativeCurrentSettings(priorCopy.toLong())], false)) }
         catch (Exception unread) {
             mcpLog("warn", "rm-native", "App ${priorCopy}: whether the restored rule is finished could not be read (${unread.message})")
-            out.note = "${out.note} Whether it is finished could not be read: check it with hub_get_rule_health.".toString()
+            out.note = "${out.note} Whether it is finished could not be read: check its health with hub_get_rule.".toString()
         }
     }
     return out
@@ -21654,6 +21654,11 @@ private Map _rmRestoreFromBackup(Map entry, Map preparedSnapshot = null, boolean
             }
         } else if ((!preserveRuleId || !exists) && snapshot?.nativeExportSkipped) {
             nativeSkipped = "the backup holds none (${snapshot.nativeExportSkipped})".toString()
+        }
+        if (exists && savedAppType in ['rule_machine', 'button_rule']) {
+            def saved = snapshot.statusJson?.appState
+            if (saved instanceof List) saved = saved.findAll { it instanceof Map }.collectEntries { [(it.name): it.value] }
+            _rmUnfinishedModel(savedId.toLong(), [state: saved, appSettings: snapshot.statusJson?.appSettings], true)
         }
         def ruleId
         if (exists) {
@@ -27882,6 +27887,7 @@ private String _nfLabelText(Map field, Object value) {
 }
 private Map _nfRelabel(Long id, Map plan, Map answer) {
     String wanted = _nfLabelText(plan.relabel.field, plan.relabel.value)
+    if (answer.settings instanceof Map) plan = plan + [lock: _ruleLockParams(answer.settings)]
     try { return _nfRelabelChecked(id, plan, answer, wanted) }
     catch (Exception unchecked) {
         Map masked = _nfFailureLogged(id, "App ${id}: the label could not be checked after a mode write".toString(), unchecked, plan.lock, plan.locals == true)
@@ -27907,7 +27913,7 @@ private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
     Map current = answer.location == null && page.configPage instanceof Map ? [model: page + [app: (page.app ?: [:]) + app]] : [:]
     (shown == wanted ? [labelRestored: true] : [labelLost: [posted: _nfLabelMasked(wanted, plan), shown: _nfLabelMasked(shown, plan)]]) + current
 }
-private String _nfLabelMasked(String label, Map plan) { _ruleSecretsMasked(label, plan.lock ?: [names: [], codes: []]) }
+private String _nfLabelMasked(String label, Map plan) { _ruleSecretsMasked([label: label], plan.lock ?: [names: [], codes: []]).label }
 private Map _nfStoredApp(Long id) {
     _nfJson(hubInternalGet("/installedapp/statusJson/${id}")).installedApp.subMap(['label', 'trueLabel', 'version'])
 }
