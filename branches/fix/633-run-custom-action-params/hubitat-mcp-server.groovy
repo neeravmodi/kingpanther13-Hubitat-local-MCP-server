@@ -27377,13 +27377,14 @@ private Map _nfContext(Long id, Map model, String from = null, Map earlier = nul
     Map context = [appId: id, page: [name: page.name ?: '', title: _nfText(page.title)], fields: fields, controls: controls, messages: messages.unique(),
                    unsupported: unsupported.unique(), envelope: envelope, expires: now() + 300000L, ruleMachine: _nfRuleMachine(model),
                    lock: _nfPageLock(model.settings, earlier)]
+    if (model.settings instanceof Map) _appConfigStoredSecrets(model.settings.findAll { k, v -> fields.containsKey(k?.toString()) }, fields.collectEntries { k, f -> [(k): f.type] }, context.lock.texts, context.ruleMachine)
     context
     }
     body.call(null)
 }
 private Map _nfPageLock(Object settings, Map earlier) {
     Map lock = settings instanceof Map ? _ruleLockParams(settings) : (earlier ?: [names: [], codes: []])
-    lock + [codes: (lock.codes + (earlier?.codes ?: [])).unique()]
+    lock + [codes: (lock.codes + (earlier?.codes ?: [])).unique(), texts: [:] + (earlier?.texts ?: [:])]
 }
 private String _nfReloadPath(Long id, Map context) {
     def crumbs = new groovy.json.JsonSlurper().parseText(java.net.URLDecoder.decode(context.envelope.pageBreadcrumbs.toString(), 'UTF-8'))
@@ -27395,8 +27396,10 @@ private String _nfReloadPath(Long id, Map context) {
 private Map _nfCache(String key, Map context) {
     Map info = [fields: context.get('fields').size(), controls: context.controls.size()]
     if (info.get('fields') > 256 || info.controls > 256) return _nfNotRetained(key, context, [reason: 'more than 256 fields or controls'] + info)
+    String label = context.get('fields').get('label')?.value?.toString() ?: ''
+    Map texts = (context.lock?.texts ?: [:]).findAll { text, marker -> label.contains(text.toString()) }
     Map cached = [appId: context.appId, page: [name: context.page.name], envelope: context.envelope, expires: context.expires,
-                  fields: [:], controls: [:], backup: context.backup] + (context.lock?.codes ? [lock: [names: [], codes: context.lock.codes]] : [:])
+                  fields: [:], controls: [:], backup: context.backup] + (context.lock?.codes || texts ? [lock: [names: [], codes: context.lock.codes, texts: texts]] : [:])
     context.get('fields').each { name, field ->
         Map descriptor = field.findAll { k, v -> v != null && (v != false || k == 'defaultValue') && k in ['type', 'multiple', 'required', 'device', 'disabled', 'present', 'capability', 'ignore', 'range', 'min', 'max', 'step', 'pattern', 'defaultValue', 'appField', 'sidecars', 'navProblem'] }
         if (field.supported == false) descriptor.supported = false
@@ -27523,7 +27526,7 @@ void _nfLocalSecrets(Long id, Map hidden) {
     }
 }
 private Map _nfPageMask(Long id, def nativeApp, Map lock, Map context, Map stored = null) {
-    Map hidden = [:], fetched = [:]
+    Map hidden = [:] + (lock?.texts ?: [:]), fetched = [:]
     String unread = null
     boolean rm = context?.containsKey('ruleMachine') ? context.ruleMachine == true : _rmIsRuleAppType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)
     if (_rmIsEditableRuleType(nativeApp?.appType?.namespace, nativeApp?.appType?.name)) {
@@ -27557,7 +27560,7 @@ Map _nfFailureLogged(Long id, String what, Throwable failure, Map lock = null, b
         Map mask = null
         String unread = null
         try {
-            Map hidden = [:]
+            Map hidden = [:] + (lock?.texts ?: [:])
             if (id != null && locals) {
                 try { _nfLocalSecrets(id, hidden) }
                 catch (Exception unreadLocals) { mcpLog('warn', 'rm-native', "app ${id}: local variables unreadable (${unreadLocals.message}); the failure's text not checked for them") }
@@ -27836,7 +27839,10 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
     }
     Map named = body.containsKey('label') && control?.value != 'Cancel' ? [field: label, value: body.label, supplied: supplied.containsKey('label')] : null
     Map relabel = body.containsKey('mode[mode]') ? named : null
-    [body: body, control: control, reload: reloadPath, defaults: defaults, rejected: rejected, envelope: context.envelope, relabel: relabel, named: named, lock: context.lock]
+    Map lock = _nfPageLock(null, context.lock)
+    _appConfigStoredSecrets(supplied, context.get('fields').collectEntries { name, field -> [(name): field.type] }, lock.texts, context.ruleMachine != false)
+    if (context.ruleMachine == null && supplied.any { name, v -> _appConfigIsSecretSetting(name.toString(), context.get('fields').get(name)?.type, 'x', false) }) lock = _nfFailureMask(id, lock).mask
+    [body: body, control: control, reload: reloadPath, defaults: defaults, rejected: rejected, envelope: context.envelope, relabel: relabel, named: named, lock: lock]
     }.call(null)
 }
 private Map _nfExecute(Long id, Map plan) {
@@ -27903,9 +27909,11 @@ private Map _nfRelabel(Long id, Map plan, Map answer) {
 }
 private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
     Map field = plan.relabel.field
-    Map app = _nfStoredApp(id)
+    Map status = _nfJson(hubInternalGet("/installedapp/statusJson/${id}"))
+    Map app = _nfStoredApp(status)
     String shown = _nfLabelText(field, app?.trueLabel ?: app?.label)
     if (shown == wanted) return [:]
+    plan.lock = _nfFailureMask(id, plan.lock, null, [status: status]).mask
     Map rendered = null
     for (int attempt = 1; attempt <= 2 && shown != wanted; attempt++) {
         mcpLog('warn', 'rm-native', "App ${id}: the hub's mode write left the label '${_nfLabelMasked(shown, plan)}' instead of '${_nfLabelMasked(wanted, plan)}'; posting the label again (${attempt} of 2)")
@@ -27913,7 +27921,7 @@ private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
         if (app?.containsKey('version')) repair.version = app.version
         Map reply = _nfPost('/installedapp/update/json', repair)
         if (reply.configPage instanceof Map) rendered = reply
-        app = _nfStoredApp(id)
+        app = _nfStoredApp(_nfJson(hubInternalGet("/installedapp/statusJson/${id}")))
         shown = _nfLabelText(field, app?.trueLabel ?: app?.label)
     }
     Map page = rendered ?: answer
@@ -27921,9 +27929,7 @@ private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
     (shown == wanted ? [labelRestored: true] : [labelLost: [posted: _nfLabelMasked(wanted, plan), shown: _nfLabelMasked(shown, plan)]]) + current
 }
 private String _nfLabelMasked(String label, Map plan) { _ruleSecretsMasked([label: label], plan.lock ?: [names: [], codes: []]).label }
-private Map _nfStoredApp(Long id) {
-    _nfJson(hubInternalGet("/installedapp/statusJson/${id}")).installedApp.subMap(['label', 'trueLabel', 'version'])
-}
+private Map _nfStoredApp(Map status) { status.installedApp.subMap(['label', 'trueLabel', 'version']) }
 private String _nfLabelRestoredNote() { "The hub's mode write put back an older label, so the label was posted again on its own." }
 private String _nfLabelLostError(Map lost) {
     if (lost.unchecked) return ("The app's name could not be checked after its mode write (${lost.unchecked}): read the app and set its label again if it is not '${lost.posted}'." + (lost.note ? " ${lost.note}" : '')).toString()
@@ -28003,6 +28009,7 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
                 }
                 if (step.get('expectPage') != context.page.name) throw new IllegalArgumentException('expectPage does not match the last returned native page')
                 Map plan = _nfPrepare(id, context, step.get('fields') ?: [:], step.activate, toolName)
+                pageLock = plan.lock
                 if (backup == null) backup = _nfBackup(id, nativeApp, context.page.name ?: null, 'pre-native-form')
                 attempted = true
                 if (plan.control?.kind != 'local_app') _nfForgetApp(id, true)
