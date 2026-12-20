@@ -27310,7 +27310,7 @@ private void _nfWalk(Object node, Map fields, Map controls, List messages, List 
                     checks.put(name, [type: type, range: field.range, pattern: node.pattern])
                     storedValue.put(name, current)
                     List problems = _uiNavigationViolations(checks, storedValue)
-                    if (problems) field.navProblem = _appConfigIsSecretSetting(name, type, current, _nfRuleMachine(model)) ? 'the stored value fails the page check' : problems[0].problem.toString().take(200)
+                    if (problems) field.navProblem = problems[0].problem.toString().take(200)
                 }
                 field.options = _nfOptions(type == 'mode' ? model.modeMap : node.options)
                 if (device) {
@@ -27841,7 +27841,14 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
     Map relabel = body.containsKey('mode[mode]') ? named : null
     Map lock = _nfPageLock(null, context.lock)
     _appConfigStoredSecrets(supplied, context.get('fields').collectEntries { name, field -> [(name): field.type] }, lock.texts, context.ruleMachine != false)
-    if (context.ruleMachine == null && supplied.any { name, v -> _appConfigIsSecretSetting(name.toString(), context.get('fields').get(name)?.type, 'x', false) }) lock = _nfFailureMask(id, lock).mask
+    if (context.ruleMachine == null && supplied.any { name, v ->
+        Map field = context.get('fields').get(name)
+        field.present && _appConfigIsSecretSetting(name.toString(), field.type, 'x', false)
+    }) {
+        Map stored = _nfFailureMask(id, lock)
+        if (stored.unread) throw new IllegalStateException("Nothing was written: the password this replaces could not be read to mask it (App Status unreadable: ${stored.unread}). Retry, or open the page and submit in one call.".toString())
+        lock = stored.mask
+    }
     [body: body, control: control, reload: reloadPath, defaults: defaults, rejected: rejected, envelope: context.envelope, relabel: relabel, named: named, lock: lock]
     }.call(null)
 }
@@ -27916,7 +27923,7 @@ private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
     plan.lock = _nfFailureMask(id, plan.lock, null, [status: status]).mask
     Map rendered = null
     for (int attempt = 1; attempt <= 2 && shown != wanted; attempt++) {
-        mcpLog('warn', 'rm-native', "App ${id}: the hub's mode write left the label '${_nfLabelMasked(shown, plan)}' instead of '${_nfLabelMasked(wanted, plan)}'; posting the label again (${attempt} of 2)")
+        mcpLog('warn', 'rm-native', "App ${id}: the hub's mode write left an older label; posting the label again (${attempt} of 2)")
         Map repair = [:] + plan.envelope + _nfWire(field, plan.relabel.value)
         if (app?.containsKey('version')) repair.version = app.version
         Map reply = _nfPost('/installedapp/update/json', repair)
@@ -27926,14 +27933,14 @@ private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
     }
     Map page = rendered ?: answer
     Map current = answer.location == null && page.configPage instanceof Map ? [model: page + [app: (page.app ?: [:]) + app]] : [:]
-    (shown == wanted ? [labelRestored: true] : [labelLost: [posted: _nfLabelMasked(wanted, plan), shown: _nfLabelMasked(shown, plan)]]) + current
+    (shown == wanted ? [labelRestored: true] : [labelLost: [posted: _nfLabelMasked(wanted, plan)]]) + current
 }
 private String _nfLabelMasked(String label, Map plan) { _ruleSecretsMasked([label: label], plan.lock ?: [names: [], codes: []]).label }
 private Map _nfStoredApp(Map status) { status.installedApp.subMap(['label', 'trueLabel', 'version']) }
 private String _nfLabelRestoredNote() { "The hub's mode write put back an older label, so the label was posted again on its own." }
 private String _nfLabelLostError(Map lost) {
     if (lost.unchecked) return ("The app's name could not be checked after its mode write (${lost.unchecked}): read the app and set its label again if it is not '${lost.posted}'." + (lost.note ? " ${lost.note}" : '')).toString()
-    "The hub's mode write put back the label '${lost.shown}', and posting '${lost.posted}' again on its own did not change it.".toString()
+    "The hub's mode write put back an older label, and posting '${lost.posted}' again on its own did not change it.".toString()
 }
 private Map _nfLabelSettled(Map earlier, Map step) {
     if (!step || (earlier.labelLost && !step.supplied && step.wanted != earlier.wanted)) return earlier
@@ -36094,21 +36101,22 @@ private List _uiNavigationViolations(Map schema, Map values) {
             return
         }
         def t = meta?.type?.toString()
+        def shown = _appConfigIsSecretSetting(name, t, v) ? _appConfigRedactedMarker() : v
         if (t in ["number", "decimal"]) {
             def n
             try { n = new BigDecimal(v.toString().trim()) }
             catch (Exception notNumber) {
-                problems << [name: name, title: title, problem: "'${v}' is not a number".toString()]
+                problems << [name: name, title: title, problem: "'${shown}' is not a number".toString()]
                 return
             }
             def bounds = _uiRangeBounds(meta?.range)
             def min = bounds != null ? bounds.min : (t == "number" ? BigDecimal.ZERO : null)
-            if (min != null && n < min) problems << [name: name, title: title, problem: "${v} is below the minimum ${min}".toString()]
-            if (bounds?.max != null && n > bounds.max) problems << [name: name, title: title, problem: "${v} is above the maximum ${bounds.max}".toString()]
+            if (min != null && n < min) problems << [name: name, title: title, problem: "${shown} is below the minimum ${min}".toString()]
+            if (bounds?.max != null && n > bounds.max) problems << [name: name, title: title, problem: "${shown} is above the maximum ${bounds.max}".toString()]
             def step = (t == "number") ? BigDecimal.ONE : new BigDecimal("0.01")
             def base = min ?: BigDecimal.ZERO
             if ((n - base).remainder(step).compareTo(BigDecimal.ZERO) != 0) {
-                problems << [name: name, title: title, problem: (t == "number" ? "${v} is not a whole number" : "${v} has more than two decimal places").toString()]
+                problems << [name: name, title: title, problem: (t == "number" ? "${shown} is not a whole number" : "${shown} has more than two decimal places").toString()]
             }
         } else if (meta?.pattern && !(t in ["textarea", "date", "time", "color", "bool", "enum", "mode"]) && !_isDevicePickerType(t)) {
             def matched
@@ -36117,9 +36125,9 @@ private List _uiNavigationViolations(Map schema, Map values) {
                 mcpLog("debug", "hub-admin", "pattern of ${name} not checked: ${badPattern.message}")
                 matched = true
             }
-            if (!matched) problems << [name: name, title: title, problem: "'${v}' does not match the required format".toString()]
+            if (!matched) problems << [name: name, title: title, problem: "'${shown}' does not match the required format".toString()]
         } else if (t == "email" && !(v.toString() ==~ _uiEmailPattern())) {
-            problems << [name: name, title: title, problem: "'${v}' is not a valid email address".toString()]
+            problems << [name: name, title: title, problem: "'${shown}' is not a valid email address".toString()]
         }
     }
     return problems
