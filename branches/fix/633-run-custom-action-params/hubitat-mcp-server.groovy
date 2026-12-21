@@ -26685,12 +26685,13 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
         Map stored = before.eval instanceof Map ? before.eval : [:]
         List ids = projectedOrder.collect { projectedActions.get(it) }.findAll { it instanceof Map && it.rule != null && !it.containsKey('tokens') }*.rule*.toString()
         if (_nmEntry(stored, '0') && _nrHandle(id).getSetting('useST') == true) ids << '0'
-        List rewritten = changes.takeWhile { !(it.part in ['action', 'terminator']) }.findAll { it.part in ['required', 'expression'] }.collect { it.part == 'required' ? '0' : it.value.id.toString() }
+        List rewritten = changes.findAll { it.part == 'expression' }*.value*.id*.toString()
+        if (changes.takeWhile { !(it.part in ['action', 'terminator']) }.any { it.part == 'required' }) rewritten << '0'
         (ids.unique() - rewritten).each { evalId ->
             try { _nmTokens(_nmEntry(stored, evalId) as List, before.capabsfalse instanceof Map ? before.capabsfalse : [:]) }
             catch (IllegalArgumentException failure) {
                 boolean required = evalId == '0'
-                throw new IllegalArgumentException("${required ? "The rule's Required Expression" : "Expression ${evalId}, which an action uses,"} is unfinished or broken (${failure.message}), so no change was written. Send ${required ? "{part:'required', value:{tokens}}" : "{part:'expression', value:{id:${evalId}, tokens}}"} with the whole expression ahead of any action change, or finish or undo it in the Hubitat UI. See hub_get_tool_guide(section='set_rule_reference').".toString())
+                throw new IllegalArgumentException("${required ? "The rule's Required Expression" : "Expression ${evalId}, which an action uses,"} is unfinished or broken (${failure.message}), so no change was written. Send ${required ? "{part:'required', value:{tokens}}" : "{part:'expression', value:{id:${evalId}, tokens}}"} with the whole expression${required ? ' ahead of any action change' : ''}, or finish or undo it in the Hubitat UI. See hub_get_tool_guide(section='set_rule_reference').".toString())
             }
         }
     }
@@ -27091,7 +27092,7 @@ Writes require confirm=true and a recent hub backup. Automatic pre-edit recovery
 Each change is {part,value}. Supported parts:
 - condition or trigger: {id?,capability,fields:[{name,type,value}]}.
 - action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action. An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of a row with no stored type (ELSE, END-IF, END-REP, or an ELSE-IF saved by Rule Machine's page). To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch). On an active rule, pause it first with hub_call_rule(action:'pause') and resume it after the order call, so the new action cannot run outside its block in between.
-- expression: {id,tokens}, id 1 or more; required: {tokens} sets the Required Expression (expression 0, which an expression change refuses). Switched on but left empty, Rule Machine runs the rule as if it had none, and updates are accepted. One left unfinished in the editor keeps the rule from running. An update to a rule with an unfinished expression, the Required Expression or an action's, is refused before any backup or write unless its batch rewrites it (an action's expression by its id) ahead of any action change, edits that action with a whole new expression, or deletes the action; the backup that repair takes holds the unfinished rule, so hub_restore_backup refuses it while the rule exists.
+- expression: {id,tokens}, id 1 or more; required: {tokens} sets the Required Expression (expression 0, which an expression change refuses). Switched on but left empty, Rule Machine runs the rule as if it had none, and updates are accepted. One left unfinished in the editor keeps the rule from running. An update to a rule with an unfinished expression, the Required Expression or an action's, is refused before any backup or write unless its batch rewrites it (the Required Expression ahead of any action change; an action's expression by its id, anywhere), edits that action with a whole new expression, or deletes the action; the backup that repair takes holds the unfinished rule, so hub_restore_backup refuses it while the rule exists.
 - getWaitEvents actions accept events:[{capability,fields}] (1 through 16 native event rows); an edit preserves the event count. Duration fields remain native typed fields.
 - getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF, Repeat While (repeatActs getWhile, closed by an endRep terminator) and Wait for Expression actions require expression tokens.
 - Fields take Rule Machine's stored values, which for some flags are the inverse of what the page shows: Set Private Boolean pvTF.# false sets it True and true sets it False; pause/resume pR.# false pauses and true resumes. Read the rule's page with hub_get_app_config to confirm the wording.
@@ -27165,6 +27166,13 @@ private Map _nfPost(String path, Map values, Map mark = null) {
     }
     if (mark != null) mark.posted = true
     answer
+}
+private Map _nfPostSaved(Map values, Map mark) {
+    try { return _nfPost('/installedapp/update/json', values, mark) }
+    catch (Exception broken) {
+        if (!mark.posted) throw broken
+        return [:]
+    }
 }
 private List _nfOptions(Object options) {
     if (options instanceof Map) return options.collect { key, value -> [value: key.toString(), label: _nfText(value)] }
@@ -27886,7 +27894,7 @@ private Map _nfExecute(Long id, Map plan) {
         if (!control.submitOnChange) return [model: _nfJson(hubInternalGet(plan.reload))]
     } else if (control) {
         if (plan.relabel) {
-            Map fieldsOnly = plan + [control: null]
+            Map fieldsOnly = plan + [control: null, pressing: true]
             Map saved
             try { saved = _nfExecute(id, fieldsOnly) }
             finally { if (fieldsOnly.posted) plan.posted = true }
@@ -27904,7 +27912,7 @@ private Map _nfExecute(Long id, Map plan) {
         body.put(control.name, control.value ?: '')
         if (control.params != null) body["params_for${control.name}".toString()] = _nfEncode(groovy.json.JsonOutput.toJson(control.params))
     }
-    Map model = _nfPost('/installedapp/update/json', body, plan)
+    Map model = plan.pressing ? _nfPostSaved(body, plan) : _nfPost('/installedapp/update/json', body, plan)
     Map label = plan.relabel ? _nfRelabel(id, plan, model) : [:]
     if (plan.relabel && plan.labelSeen instanceof Map) plan.labelSeen.putAll([wanted: _nfLabelText(plan.relabel.field, plan.relabel.value), supplied: plan.relabel.supplied] + label.findAll { k, v -> k in ['labelRestored', 'labelLost'] })
     [model: model, posted: true] + label
@@ -27939,7 +27947,7 @@ private Map _nfRelabelChecked(Long id, Map plan, Map answer, String wanted) {
         mcpLog('warn', 'rm-native', "App ${id}: the hub's mode write left an older label; posting the label again (${attempt} of 2)")
         Map repair = [:] + plan.envelope + _nfWire(field, plan.relabel.value)
         if (app?.containsKey('version')) repair.version = app.version
-        Map reply = _nfPost('/installedapp/update/json', repair)
+        Map reply = _nfPostSaved(repair, [:])
         if (reply.configPage instanceof Map) rendered = reply
         app = _nfStoredApp(_nfJson(hubInternalGet("/installedapp/statusJson/${id}")))
         shown = _nfLabelText(field, app?.trueLabel ?: app?.label)
