@@ -26501,11 +26501,11 @@ private boolean _ndKnownRow(Map rows, String rowId, String missing) {
 }
 private String _ndPredictAppend(Map rows, Map counters, String part) {
     String family = part == 'action' ? 'action' : 'condition'
-    List taken = family == 'action' ? [rows.action] : [rows.condition, rows.trigger]
-    int next = _ndCounter(counters.get(family), taken.any { !it.ids.isEmpty() })
+    Set taken = rows.get(part).ids
+    int next = _ndCounter(counters.get(family), !taken.isEmpty())
     counters.put(family, next + 1)
     String predicted = next.toString()
-    if (taken.any { predicted in it.ids }) throw new IllegalArgumentException("Rule Machine's next ${family} id ${predicted} is already in use; read the rule again before appending")
+    if (predicted in taken) throw new IllegalArgumentException("Rule Machine's next ${family} id ${predicted} is already in use; read the rule again before appending")
     rows.get(part).predicted << predicted
     rows.get(part).added++
     predicted
@@ -26514,6 +26514,16 @@ private int _ndCounter(Object value, boolean hasRows) {
     if (value != null && value.toString().isInteger() && value.toString().toInteger() > 0) return value.toString().toInteger()
     if (hasRows) throw new IllegalArgumentException("The rule's row counter is unreadable; read the rule again before appending")
     return 1
+}
+private void _ndButtonRuleChange(String part, Map value, Map triggers, Map counters) {
+    String refusal = { wrapped ->
+        if (part == 'required') return 'A Button Rule has no Required Expression; put its actions inside an IF action instead'
+        if (part != 'trigger' && value.part != 'trigger') return null
+        String row = value.id?.toString()
+        if (row != null) return triggers.containsKey(row) && !triggers.get(row)?.toString()?.trim() ? "Trigger ${row} is this Button Rule's own button and cannot be edited or deleted; delete the rule with hub_delete_native_app, or create one for another button or event with hub_set_native_app".toString() : null
+        (counters.condition ?: 1).toString() == '1' && triggers.containsKey('1') ? "A new Button Rule's own button holds the next trigger id, 1; add a condition first, which moves the next id on" : null
+    }.call(null)
+    if (refusal) throw new IllegalArgumentException(refusal)
 }
 private void _ndDropRow(Map rows, String rowId, String missing) {
     if (_ndKnownRow(rows, rowId, missing)) rows.ids.remove(rowId)
@@ -26536,6 +26546,7 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
     Map counters = [condition: before.ndx, action: before.actNdx]
     boolean hasRequired = expressions.get('0') instanceof List && !expressions.get('0').isEmpty()
     boolean appendedActions = false
+    boolean buttonRule = id != null && _nrRulePages(id).primary == 'selectActions'
     Map locals = id == null ? [:] : null
     boolean deletes = changes.any { it.part == 'delete' && it.value?.part == 'condition' }
     Map condTrigs = null
@@ -26554,6 +26565,7 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
     changes.eachWithIndex { change, index ->
         try {
             Map value = change.value
+            if (buttonRule) _ndButtonRuleChange(change.part, value, triggers, counters)
             if (deletes && condTrigs == null) {
                 condTrigs = [:]
                 Map inventory = id == null ? [:] : _nmSettingsInventory(id)
@@ -26652,7 +26664,7 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
                 condTrigs.put(trigger, binding)
             }
             if (change.part == 'delete' && value.part == 'trigger' && deletes) condTrigs.remove(value.id.toString())
-            if (change.part == 'required' && !hasRequired) { counters.put('condition', _ndCounter(counters.get('condition'), !(rows.condition.ids.isEmpty() && rows.trigger.ids.isEmpty())) + 1); hasRequired = true }
+            if (change.part == 'required' && !hasRequired) { counters.put('condition', _ndCounter(counters.get('condition'), !rows.condition.ids.isEmpty()) + 1); hasRequired = true }
             if (change.part == 'delete' && value.part == 'condition') {
                 String target = value.id.toString()
                 _ndKnownRow(rows.condition, target, 'Native row does not exist')
@@ -27089,6 +27101,7 @@ Each change is {part,value}. Supported parts:
 - terminator: {subtype:endIf|else|endRep}.
 - delete: {part:action|condition|trigger,id}; a condition still in use (Rule Machine lists it, a ticked Conditional Trigger, the Required Expression, an IF or wait expression or a conditional action uses it) must be detached first. Detaching and deleting can share a batch. Delete actions this way, not with Rule Machine's own delete button through operation:"form": that button also removes the isCondTrig and condTrig fields, the condition, of the trigger with the action's number, and only this change puts them back.
 - order: {ids:[native action IDs]}; a complete exact permutation is required.
+- A Button Rule takes conditions and actions like any rule. Its trigger 1 is its own button, which an update refuses to edit or delete, and it has no Required Expression (use an IF action). Its first condition is also number 1.
 
 Typed fields use exact native names containing # for the allocated ID, for example logmsg.#. Expressions use existing native condition IDs and (, ), NOT, AND, OR, XOR. Omit an id to append; provide an existing native id to edit. Field names and capability/action variants require verified native contracts; not every capability-specific variant is supported. Discover native options through operation:"form" when a document contract is unavailable. Unknown fields cannot be assumed to compile correctly merely because a setting persists. A successful result establishes native model checks, typed readback, native editor diagnostics, expression-reference checks and nonbroken health with activation status; independently verify device behavior and native UI editing for the intended automation.
 
