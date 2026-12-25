@@ -7081,6 +7081,25 @@ def toolGetMemoryHistory(args) {
     mcpLog("info", "server", "Memory history retrieved: ${paged.page.size()} entries (${allEntries.size()} total)")
     return result
 }
+def toolForceGarbageCollection(args) {
+    String reply
+    try {
+        reply = hubInternalGet("/hub/forceGC")?.toString()?.trim()
+    } catch (Exception e) {
+        mcpLogError("monitoring", "/hub/forceGC failed", e)
+        return [success: false, error: "The garbage collection request failed: ${e.message ?: e.class.simpleName}", note: "The hub may still have run it. Calling again is safe."]
+    }
+    def parsed = null
+    try { parsed = new groovy.json.JsonSlurper().parseText(reply ?: "") } catch (Exception ignored) { }
+    if (parsed instanceof Map && parsed.message != null) reply = parsed.message.toString()
+    if (reply != "DONE") {
+        mcpLog("warn", "monitoring", "hub_call_gc: the hub did not confirm the collection: ${reply ?: 'empty reply'}")
+        return [success: false, reply: reply, error: "The hub did not confirm the garbage collection: ${reply ?: 'empty reply'}", note: "Calling again is safe."]
+    }
+    mcpLog("info", "monitoring", "hub_call_gc: ${reply}")
+    return [success: true, reply: reply, timestamp: formatTimestamp(now()),
+            note: "To see the effect, compare freeJavaKB in hub_get_memory_history before and after this time; the hub samples it every 5 minutes. Free operating-system memory (freeMemoryKB) does not show it."]
+}
 private Map _troubleshootingCenter(Number resolvedSinceHours = null) {
     try {
         def data = new groovy.json.JsonSlurper().parseText(hubInternalGet("/hub/reliability/checkins") ?: "")
@@ -8277,6 +8296,14 @@ def _getAllToolDefinitions_partDiagnostics() {
             ]
         ],
         [
+            name: "hub_call_gc",
+            description: "Force a Java garbage collection on the hub. Returns the hub's answer, not the memory freed: for that compare freeJavaKB in hub_get_memory_history before and after (sampled every 5 minutes). Non-destructive but may cause a brief pause.[[FLAT_TRIM]] Requires the Write master.[[/FLAT_TRIM]]",
+            inputSchema: [
+                type: "object",
+                properties: [:]
+            ]
+        ],
+        [
             name: "hub_set_zwave",
             description: "Configure the Z-Wave radio[[FLAT_TRIM]]: enable/disable it, set region and long-range channel, or switch between the legacy and Z-Wave JS stacks (reboots the hub)[[/FLAT_TRIM]]. Read current values with hub_get_radio_details(radio='zwave').[[FLAT_TRIM]] Requires Write master.[[/FLAT_TRIM]]",
             inputSchema: [
@@ -8425,6 +8452,7 @@ def _toolDisplayMeta_partDiagnostics() {
         hub_delete_logs: [title: "Delete Logs", summary: "Clear the MCP log or the hub's past logs, delete scheduled jobs, or reset app or device runtime statistics."],
         hub_get_metrics: [title: "Get Hub Metrics", summary: "Hub metrics with CSV trend history."],
         hub_get_memory_history: [title: "Get Memory History", summary: "Free-memory and CPU-load history with summary stats."],
+        hub_call_gc: [title: "Force Garbage Collection", summary: "Force a Java garbage collection on the hub."],
         hub_get_device_health: [title: "Get Device Health", summary: "Read Troubleshooting Center findings, ping LAN hosts or the gateway, run traceroute/speedtest, or blink the hub LED."],
         hub_get_radio_details: [title: "Get Radio Details", summary: "Radio details, topology, node state, status, channel scan, SmartStart, firmware, Zigbee activity, Z-Wave backup jobs."],
         hub_set_zwave: [title: "Set Z-Wave Radio", summary: "Enable/disable the Z-Wave radio, set region and long-range channel, or switch to or from Z-Wave JS."],
@@ -31963,11 +31991,12 @@ def getGatewayConfig() {
                 ]
             ],
             hub_manage_diagnostics: [
-                description: "Health monitoring, diagnostics, and radio details: hub metrics, memory history, device health, radio info[[LEGACY]], and state snapshots[[/LEGACY]]. (Z-Wave/Zigbee/Matter radio writes — repair, inclusion, config, reset — live in hub_manage_radio.[[LEGACY]] Custom-rule diagnostics: use hub_get_custom_rule with detailed=true.[[/LEGACY]])",
-                tools: ["hub_get_metrics", "hub_get_memory_history", "hub_get_device_health", "hub_get_radio_details", "hub_list_captured_states", "hub_delete_captured_state"],
+                description: "Health monitoring, diagnostics, and radio details: hub metrics, memory history, garbage collection, device health, radio info[[LEGACY]], and state snapshots[[/LEGACY]]. (Z-Wave/Zigbee/Matter radio writes — repair, inclusion, config, reset — live in hub_manage_radio.[[LEGACY]] Custom-rule diagnostics: use hub_get_custom_rule with detailed=true.[[/LEGACY]])",
+                tools: ["hub_get_metrics", "hub_get_memory_history", "hub_call_gc", "hub_get_device_health", "hub_get_radio_details", "hub_list_captured_states", "hub_delete_captured_state"],
                 summaries: [
                     hub_get_metrics: "Get hub metrics (memory, CPU load, temp, DB) with CSV trend history + the hub's own health alerts (radio offline, backup failures, low memory, DB bloat, safeMode). Read-only by default; recordSnapshot=true also persists a snapshot. Args: recordSnapshot, trendPoints, includeTableRowCounts",
                     hub_get_memory_history: "Get free OS memory and CPU load history. Returns most recent entries with summary stats. Args: limit (default 100, 0 for all). Requires Read master",
+                    hub_call_gc: "Force a Java garbage collection. Returns the hub's answer; freeJavaKB in hub_get_memory_history shows the effect. Requires the Write master",
                     hub_get_device_health: "Read the hub Troubleshooting Center findings (silent devices, low battery, weak signal); run network diagnostics: ICMP-ping arbitrary IPs (router, NAS, server), ping the default gateway, traceroute to one IPv4, WAN download speedtest; and/or blink the hub identify-LED. Stale devices: hub_list_devices(staleHours). Args: pingHosts (max 5 IPv4), pingCount (1-5), pingGateway (bool), tracerouteHost (IPv4), speedtest (bool), identifyHub, includeTroubleshooting, resolvedSinceHours, troubleshootingCursor",
                     hub_get_radio_details: "Z-Wave/Zigbee/Matter radio info + the read-only radio surface (topology, per-node state, status pollers, channel scan, SmartStart, firmware lists, Zigbee last-message times, Z-Wave backup jobs, Matter Wi-Fi). Args: radio (zwave|zigbee|matter, omit for Z-Wave+Zigbee), nodeId?, includeTopology/includeStatus/includeLogs/includeChannelScan/includeSmartStart/includeFirmware/includeDevices?, backupJobId?. Requires Read master",
                     hub_list_captured_states: "List saved device state snapshots",
@@ -31976,6 +32005,7 @@ def getGatewayConfig() {
                 searchHints: [
                     hub_get_metrics: "temperature database size trending monitoring over time health alerts safe mode radio offline backup failed low memory",
                     hub_get_memory_history: "ram free used leak trending over time java heap nio",
+                    hub_call_gc: "gc garbage collection free reclaim ram cleanup java heap memory",
                     hub_get_device_health: "silent offline dead unresponsive battery not reporting ping icmp reachable network ip lan host router default gateway traceroute route hops speedtest bandwidth wan download internet speed identify led blink locate physical hub troubleshooting center reliability check-in findings low battery radio unhealthy",
                     hub_get_radio_details: "zwave zigbee matter thread fabric mesh network frequency firmware 908mhz 700 800 series channel pan coordinator 2400mhz radio commissioned node topology smartstart status zwave js interview last message wifi backup job",
                     hub_list_captured_states: "saved snapshot bookmark remember device values",
@@ -32019,7 +32049,7 @@ def getGatewayConfig() {
                 ]
             ],
             hub_read_diagnostics: [
-                description: "Read-only hub health, logs, and diagnostics: the Logs page (log history, runtime stats, cloud calls, location and hub events, jobs, hub actions), the MCP log, hub metrics, free-memory/CPU history, device health (Troubleshooting Center findings, network probes), Z-Wave/Zigbee radio details[[LEGACY]], and saved state snapshots[[/LEGACY]]. All operations are read-only; the matching writes live in hub_manage_logs (clear the MCP log, delete the past logs, delete one scheduled job or every job of one app or device, reset the app or device runtime statistics, set the log level)[[LEGACY]] and hub_manage_diagnostics (delete state snapshots)[[/LEGACY]]; radio writes such as Z-Wave repair live in hub_manage_radio.",
+                description: "Read-only hub health, logs, and diagnostics: the Logs page (log history, runtime stats, cloud calls, location and hub events, jobs, hub actions), the MCP log, hub metrics, free-memory/CPU history, device health (Troubleshooting Center findings, network probes), Z-Wave/Zigbee radio details[[LEGACY]], and saved state snapshots[[/LEGACY]]. All operations are read-only; the matching writes live in hub_manage_logs (clear the MCP log, delete the past logs, delete one scheduled job or every job of one app or device, reset the app or device runtime statistics, set the log level) and hub_manage_diagnostics (gc[[LEGACY]], delete state snapshots[[/LEGACY]]); radio writes such as Z-Wave repair live in hub_manage_radio.",
                 tools: ["hub_get_logs", "hub_get_metrics", "hub_get_memory_history", "hub_get_device_health", "hub_get_radio_details", "hub_list_captured_states"],
                 summaries: [
                     hub_get_logs: "Read Logs page tabs or the MCP log. Args: mode (one tab or a list: past default, devices, apps, cloudCalls, locationEvents, hubEvents, scheduledJobs, runningJobs, hubActions, mcp, status), level or minLevel, summary, fresh, deviceId|appId, pattern/patterns, since/until, sortBy (devices/apps only), limit, cursor, pageSize (50 per tab when several are listed); each mode takes its own subset",
@@ -32411,7 +32441,7 @@ def getToolDisplayMeta() {
         hub_manage_backup: [title: "Manage Backups", summary: "List, restore, and delete hub-database backups, and restore code backups (create + schedule is the core hub_create_backup)."],
         hub_manage_code: [title: "Manage Code", summary: "Install, update, and delete apps, drivers, libraries, and code bundles."],
         hub_manage_logs: [title: "Manage Logs", summary: "Read hub logs and performance stats; clear MCP debug logs and set log level."],
-        hub_manage_diagnostics: [title: "Manage Diagnostics", summary: "Hub metrics, memory history, device health and radio details[[LEGACY]], plus state snapshots[[/LEGACY]]."],
+        hub_manage_diagnostics: [title: "Manage Diagnostics", summary: "Diagnostics plus maintenance actions: GC[[LEGACY]] and state snapshots[[/LEGACY]]."],
         hub_manage_radio: [title: "Manage Radio", summary: "Configure and operate the Z-Wave, Zigbee, and Matter radios: repair, inclusion, exclusion, channels."],
         hub_manage_files: [title: "Manage Files", summary: "List, read, write, and delete File Manager files."],
         hub_manage_rule_machine: [title: "Manage Rule Machine", summary: "Author, trigger, pause, inspect, and delete Visual Rules Builder and Rule Machine rules."],
@@ -32824,6 +32854,7 @@ def executeTool(toolName, args, boolean bpsChecked = false) {
             case "hub_get_metrics": return toolGetHubPerformance(args)
             case "hub_get_device_health": return toolDeviceHealthCheck(args)
             case "hub_get_memory_history": return toolGetMemoryHistory(args)
+            case "hub_call_gc": return toolForceGarbageCollection(args)
             case "hub_create_backup": return toolCreateHubBackup(args)
             case "hub_delete_backup": return toolDeleteHubBackup(args)
             case "hub_reboot": return toolRebootHub(args)
@@ -36939,7 +36970,11 @@ Use after hub_list_files to fetch a named file (config, backup, exported rule/ap
 - The response reports `maxLimit` (the retention cap) and, when near/at the cap, a `warning` field: "Approaching limit" within 4 slots of the cap, "At maximum capacity" once full (the next capture will evict the oldest).
 - **Cursor pagination:** page size 50. Omit the cursor for an unbounded list; for paging pass an empty string for the first page and iterate `nextCursor`.
 
-[[/LEGACY]]### hub_get_logs
+[[/LEGACY]]**hub_call_gc (force JVM garbage collection):**
+- Returns the hub's answer in `reply` (`DONE`) and the time in `timestamp`. Any other answer is `success: false`.
+- It does not report the memory freed. Compare `freeJavaKB` in hub_get_memory_history before and after; the hub samples it every 5 minutes. Free operating-system memory (`freeMemoryKB`) does not show a collection, because the Java heap keeps the memory it has reserved.
+
+### hub_get_logs
 
 - `mode` is one Logs page tab or a list of them: locationEvents holds mode, HSM and variable changes, hubEvents reboots, backups and low memory. A list takes only arguments every listed tab accepts, and pageSize, which there also sets the MCP log's limit (50 rows per tab without it).
 - `limit` defaults to 100 rows for past, locationEvents and hubEvents, 20 for devices and apps, 50 for mcp and every row elsewhere. A call with `cursor` or `pageSize` has no default limit, so its pages reach every matching row; a `limit` passed with them caps the whole list.
