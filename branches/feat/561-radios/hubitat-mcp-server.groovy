@@ -5667,39 +5667,36 @@ def toolGetThreadDetails() {
             note: page ? "The hub answered with a web page, not the Thread details: retry." :
                 "A hub without a Thread radio still answers this read (enabled:false), so this is a hub fault: retry."]
 }
+private void _radioDetailsRead(String endpoint, Map result, String dataKey, String label) {
+    def text
+    try { text = hubInternalGet(endpoint) }
+    catch (Exception e) {
+        mcpLog("warn", "hub-admin", "${label} endpoint ${endpoint} failed: ${e.message}")
+        result.source = "sdk_only"
+        result.error = "${label} query failed: ${e.message}"
+        result.note = "The hub's ${label} details read failed, so this is not a missing or disabled radio. Retry; if it keeps failing, check the hub's ${label} page."
+        return
+    }
+    if (!text) {
+        result.source = "sdk_only"
+        result.note = "The hub returned no ${label} details. Showing basic info from the hub SDK."
+        return
+    }
+    result.endpoint = endpoint
+    try {
+        result.put(dataKey, new groovy.json.JsonSlurper().parseText(text))
+        result.source = "hub_api"
+    } catch (Exception parseErr) {
+        result.rawResponse = text.take(3000)
+        result.source = "hub_api_raw"
+        result.note = "Response was not JSON format"
+    }
+}
 def toolGetZwaveDetails(args) {
     def hub = location.hub
     def result = [:]
     try { result.zwaveVersion = hub?.zwaveVersion } catch (Exception e) { result.zwaveVersion = null }
-    def zwaveEndpoints = ["/hub/zwaveDetails/json", "/hub2/zwaveInfo"]
-    def zwaveSuccess = false
-    for (endpoint in zwaveEndpoints) {
-        try {
-            def responseText = hubInternalGet(endpoint)
-            if (responseText) {
-                try {
-                    def parsed = new groovy.json.JsonSlurper().parseText(responseText)
-                    result.zwaveData = parsed
-                    result.source = "hub_api"
-                    result.endpoint = endpoint
-                    zwaveSuccess = true
-                } catch (Exception parseErr) {
-                    result.rawResponse = responseText?.take(3000)
-                    result.source = "hub_api_raw"
-                    result.endpoint = endpoint
-                    result.note = "Response was not JSON format"
-                    zwaveSuccess = true
-                }
-            }
-            if (zwaveSuccess) break
-        } catch (Exception e) {
-            mcpLog("debug", "hub-admin", "Z-Wave endpoint ${endpoint} failed: ${e.message}")
-        }
-    }
-    if (!zwaveSuccess) {
-        result.source = "sdk_only"
-        result.note = "Extended Z-Wave info unavailable from all endpoints. Showing basic info from hub SDK."
-    }
+    _radioDetailsRead("/hub/zwaveDetails/json", result, "zwaveData", "Z-Wave")
     if (result.zwaveVersion == null) result.zwaveVersion = (result.zwaveData instanceof Map ? result.zwaveData.firmwareVersion : null) ?: "unavailable"
     if (args?.includeTopology) result.topology = _fetchRadioTopology("zwave")
     mcpLog("info", "hub-admin", "Retrieved Z-Wave details")
@@ -5734,35 +5731,7 @@ def toolGetZigbeeDetails(args) {
     def result = [:]
     try { result.zigbeeChannel = hub?.zigbeeChannel } catch (Exception e) { result.zigbeeChannel = null }
     try { result.zigbeeId = hub?.zigbeeId } catch (Exception e) { result.zigbeeId = "unavailable" }
-    def zigbeeEndpoints = ["/hub/zigbeeDetails/json", "/hub2/zigbeeInfo"]
-    def zigbeeSuccess = false
-    for (endpoint in zigbeeEndpoints) {
-        try {
-            def responseText = hubInternalGet(endpoint)
-            if (responseText) {
-                try {
-                    def parsed = new groovy.json.JsonSlurper().parseText(responseText)
-                    result.zigbeeData = parsed
-                    result.source = "hub_api"
-                    result.endpoint = endpoint
-                    zigbeeSuccess = true
-                } catch (Exception parseErr) {
-                    result.rawResponse = responseText?.take(3000)
-                    result.source = "hub_api_raw"
-                    result.endpoint = endpoint
-                    result.note = "Response was not JSON format"
-                    zigbeeSuccess = true
-                }
-            }
-            if (zigbeeSuccess) break
-        } catch (Exception e) {
-            mcpLog("debug", "hub-admin", "Zigbee endpoint ${endpoint} failed: ${e.message}")
-        }
-    }
-    if (!zigbeeSuccess) {
-        result.source = "sdk_only"
-        result.note = "Extended Zigbee info unavailable from all endpoints. Showing basic info from hub SDK."
-    }
+    _radioDetailsRead("/hub/zigbeeDetails/json", result, "zigbeeData", "Zigbee")
     if (result.zigbeeChannel == null) result.zigbeeChannel = (result.zigbeeData instanceof Map ? result.zigbeeData.channel : null) ?: "unavailable"
     if (args?.includeTopology) result.topology = _fetchRadioTopology("zigbee")
     mcpLog("info", "hub-admin", "Retrieved Zigbee details")
@@ -7274,7 +7243,7 @@ Configuration and lifecycle tools for the hub's radios. Radio reset, firmware fl
 ### hub_set_zigbee (configure the Zigbee radio: enable/disable, channel/power, radio settings, per-device ping)
 
 - Idempotent config, one operation per call; read current values first with hub_get_radio_details(radio='zigbee'). Disabling the radio strands every Zigbee device and is confirm-gated (confirm=true + backup <24h).
-- `channel` and `powerLevel` are whole numbers from the hub's own lists, `channels` and `powerLevels` in hub_get_radio_details(radio='zigbee') zigbeeData; when those lists can be read and are not empty, another value is refused before anything is sent (otherwise the values are sent unchecked).
+- `channel` and `powerLevel` are whole numbers from the hub's own lists, `channels` and `powerLevels` in hub_get_radio_details(radio='zigbee') zigbeeData; when those lists cannot be read the call is refused and nothing is sent; when they are not empty, another value is refused before anything is sent (an empty list sends the values unchecked).
 - **Channel changes** can drop devices that do not follow the new channel (they may need re-pairing); a channel/power update returns a `warning` describing the disruption.
 - **pingDevice** `{deviceId, enabled}` toggles keep-alive ping for one authorized device (deviceId is the numeric Hubitat device ID); with the allowlist bypass on, an unselected device is accepted too.
 - **Radio settings** (rebuildOnReboot / pingInactive) MERGE over current values -- an unspecified flag is preserved, so pass only the flag you intend to change.
@@ -7415,6 +7384,10 @@ def toolSetZigbee(args) {
             if (!(value instanceof Integer || value instanceof Long)) throw new IllegalArgumentException("${name} must be a whole number, got: ${_radioEcho(value)}")
         }
         def offered = _radioGetSafe("/hub/zigbeeDetails/json")
+        if (!(offered instanceof Map) || offered.error) {
+            return [success: false, radio: "zigbee", error: "The hub's Zigbee channel and power lists could not be read: ${offered instanceof Map ? offered.error : 'no details returned'}",
+                    note: "Nothing was sent. Retry; if it keeps failing, check hub_get_radio_details(radio='zigbee')."]
+        }
         for (String name in ["channel", "powerLevel"]) {
             def list = offered instanceof Map ? offered.get(name + "s") : null
             if (list instanceof List && list && !list.any { it?.toString() == args[name].toString() }) {
@@ -7761,7 +7734,7 @@ private Map _zwaveBackupDownload(String jobId) {
         uploadHubFile(name, bytes)
         return [success: true, action: "local_backup_download", jobId: jobId, fileName: name, sizeBytes: bytes.length,
                 message: "Z-Wave backup saved to File Manager as ${name}.",
-                note: "Download it from http://<HUB_IP>/local/${name} and keep a copy off the hub."]
+                note: "Download it from http://<HUB_IP>/local/${name} and keep a copy off the hub. It holds the Z-Wave network security keys and anyone who can read File Manager can fetch it, so delete it with hub_delete_file once copied."]
     } catch (IllegalArgumentException iae) {
         throw iae
     } catch (Exception e) {
@@ -7778,11 +7751,16 @@ private Map _zwaveBackupImport(String url) {
     }
     byte[] bytes = got.bytes
     def segs = url.replaceFirst(/(?i)^https?:\/\/[^\/]*/, "").replaceFirst(/[?#].*$/, "").tokenize("/")
-    String fileName = (segs && segs[-1].contains(".")) ? segs[-1] : "zwave-backup.tar.gz"
+    String fileName = _isGzip(bytes) ? "zwave-backup.tar.gz" : (bytes.length > 1 && bytes[0] == 0x50 && bytes[1] == 0x4B) ? "zwave-backup.zip"
+        : (segs && segs[-1].contains(".")) ? segs[-1] : "zwave-backup.bin"
     try {
         def up = _postMultipartBackup("/hub/zwave/localBackup/upload", "uploadFile", fileName, bytes)
         if (!(up instanceof Map) || up.success != true) {
             return [success: false, action: "local_backup_import", error: "The hub rejected the upload: ${(up instanceof Map) ? (up.message ?: 'no reason given') : up}"]
+        }
+        if (!up.importId) {
+            return [success: false, action: "local_backup_import", error: "The hub accepted the upload but returned no importId, so it cannot be inspected or restored.",
+                    note: "Check Settings > Z-Wave Details > Z-Wave local backup in the Hubitat web UI before uploading it again."]
         }
         return [success: true, action: "local_backup_import", importId: up.importId,
                 message: "Backup uploaded for inspection.",
