@@ -4,7 +4,7 @@
  * A native MCP (Model Context Protocol) server that runs directly on Hubitat
  * and lets AI assistants control devices and create automations.
  *
- * Version: 6.2.0 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
+ * Version: 6.2.1 - Enriched list_devices summary + server-side filter (disabled, enabled, stale:N)
  *
  * Installation:
  * 1. Go to Hubitat > Apps Code > New App
@@ -5437,7 +5437,13 @@ def toolGetRadioDetails(args) {
     else if (radio == "zigbee") result = toolGetZigbeeDetails(args)
     else if (radio == "matter") result = toolGetMatterDetails(args)
     else if (radio == "thread") result = toolGetThreadDetails()
-    else result = [zwave: toolGetZwaveDetails(args), zigbee: toolGetZigbeeDetails(args)]
+    else {
+        result = [zwave: toolGetZwaveDetails(args), zigbee: toolGetZigbeeDetails(args)]
+        if (result.zwave.success == false || result.zigbee.success == false) {
+            result.success = false
+            result.error = [result.zwave.error, result.zigbee.error].findAll().join("; ")
+        }
+    }
     _attachRadioIncludes(result, args, radio)
     return result
 }
@@ -5672,6 +5678,7 @@ private void _radioDetailsRead(String endpoint, Map result, String dataKey, Stri
     try { text = hubInternalGet(endpoint) }
     catch (Exception e) {
         mcpLog("warn", "hub-admin", "${label} endpoint ${endpoint} failed: ${e.message}")
+        result.success = false
         result.source = "sdk_only"
         result.error = "${label} query failed: ${e.message}"
         result.note = "The hub's ${label} details read failed, so this is not a missing or disabled radio. Retry; if it keeps failing, check the hub's ${label} page."
@@ -8071,12 +8078,12 @@ def toolCallDestructiveOps(args) {
         Integer inactivity = batch.inactivityTimeoutSeconds != null ? _zwIntArg(batch.inactivityTimeoutSeconds, "batch.inactivityTimeoutSeconds") : 600
         requireDestructiveConfirm(_confirmFlag(args.confirm))
         String guide = "See hub_get_tool_guide(section='hub_admin_write_destructive')."
-        Closure refused = { String what, r, String note ->
+        Closure refused = { String what, r, String note, String lead = null ->
             String text = r instanceof Map ? (r._unparseable ? r.message?.toString() : null) : r?.toString()
             boolean page = text != null && (text =~ /<[^>]+>/)
             if (page) mcpLog("warn", "hub-admin", "hub_call_destructive_ops ${target}/${action}: the hub answered ${text.take(200)}")
             [success: false, target: target, action: action,
-             error: "The hub did not ${what}: ${page ? 'it answered with a web page' : r != null && !(r instanceof Map) ? "it answered ${text.take(200)}" : _radioReason(r)}",
+             error: "${lead ?: "The hub did not ${what}"}: ${page ? 'it answered with a web page' : r != null && !(r instanceof Map) ? "it answered ${text.take(200)}" : _radioReason(r)}",
              note: note, response: r instanceof Map && !page ? r : null]
         }
         Closure unknown = { String what, r, String read ->
@@ -8090,11 +8097,26 @@ def toolCallDestructiveOps(args) {
         try {
             switch (action) {
                 case "reset":
+                    if (target in ["zigbee", "matter"]) {
+                        Map pre = _preRead("/hub/${target}Details/json")
+                        if (!(pre.data instanceof Map) || pre.data.enabled != true) {
+                            String name = target == "zigbee" ? "Zigbee" : "Matter"
+                            String why = pre.data instanceof Map ? "${name} is disabled" : "the ${name} details could not be read${pre.error ? ' (' + pre.error + ')' : ''}"
+                            return [success: false, target: target, action: action, error: "Not sent: ${why}. Nothing was changed.",
+                                    note: "The hub offers the reset only while the radio is enabled in hub_get_radio_details(radio='${target}')."]
+                        }
+                    }
                     resp = target == "thread" ? _radioPost("/hub/thread/network/reset", "{}") : _radioGet("/hub/${target}/${target == 'zwave' ? 'resetJson' : 'reset'}")
-                    if (target != "zigbee" && !(resp instanceof Map && !resp._unparseable)) return unknown("${target} reset", resp, "hub_get_radio_details(radio='${target}')")
-                    if (target == "thread" && _radioRefused(resp)) return [target: target] + _threadRefusal(action, resp, "the Thread network reset")
-                    if (_radioRefused(resp instanceof Map ? resp : null)) {
-                        return refused("accept the ${target} reset", resp, "Read hub_get_radio_details(radio='${target}') before repeating it. ${guide}")
+                    boolean json = resp instanceof Map && !resp._unparseable
+                    boolean accepted = target == "thread" ? json && !_radioRefused(resp) : resp == true || (json && resp.success == true)
+                    if (!accepted) {
+                        if (target == "thread" && json) return [target: target] + _threadRefusal(action, resp, "the Thread network reset")
+                        if (resp == false || (json && _radioRefused(resp))) {
+                            mcpLog("warn", "hub-admin", "${target} reset via MCP: the hub answered ${resp}")
+                            return [success: false, target: target, action: action, error: "The hub reported that the ${target} reset failed${json ? ': ' + _radioReason(resp) : '.'}",
+                                    note: "hub_get_radio_details(radio='${target}') shows whether the radio is enabled and which devices are still paired.", response: resp]
+                        }
+                        return unknown("${target} reset", resp, "hub_get_radio_details(radio='${target}')")
                     }
                     mcpLog("warn", "hub-admin", "DESTRUCTIVE: ${target} reset via MCP")
                     String radioName = [zwave: "Z-Wave", zigbee: "Zigbee", matter: "Matter", thread: "Thread network"][target]
@@ -8124,7 +8146,11 @@ def toolCallDestructiveOps(args) {
                 case "device_firmware_batch_abort":
                     boolean one = action == "device_firmware_abort"
                     resp = _radioPost("/hub/zwave/deviceFirmware/" + (one ? "abort" : "abortBatch"), one ? groovy.json.JsonOutput.toJson([nodeId: node]) : "{}")
-                    if (_radioRefused(resp, true)) return refused("abort the firmware update", resp, guide)
+                    if (_radioRefused(resp, true)) {
+                        if (!one) return refused("abort the firmware update", resp, guide)
+                        return refused("abort the firmware update", resp,
+                            "hub_get_radio_details(radio='zwave', includeFirmware=true, nodeId='${node}') shows the radio's state and the node's firmware progress.", "Abort failed")
+                    }
                     def st = one ? resp.progress : resp.batch
                     return [success: true, target: target, action: action,
                             message: (st instanceof Map && st.status) ? st.status.toString() : (one ? "Firmware update aborted for node ${node}." : "Stopping the batch firmware update."),
@@ -36138,7 +36164,7 @@ private Map _rmForceDeleteApp(Integer appId) {
     return resp
 }
 def currentVersion() {
-    return "6.2.0"
+    return "6.2.1"
 }
 def hubBpsGuideKey(String section, Long atMs = null) {
     long bucket = ((atMs != null ? atMs : now()) as long).intdiv(3600000L)
@@ -36403,7 +36429,7 @@ The destructive/confirm-tier write tools require these steps (ordinary writes ne
 **hub_call_zwave (action=repair_start)** - 5-30 min duration, Z-Wave devices may be unresponsive. Best during off-peak hours. exclusion_start and node_remove unpair/disrupt devices (confirm=true).
 Only run Z-Wave radio operations when the user explicitly asks for them.
 
-**hub_call_destructive_ops** - IRREVERSIBLE / DISRUPTIVE, by `target`. target=zwave|zigbee|matter: reset unpairs EVERY device on that radio; a Z-Wave or Zigbee firmware flash can brick hardware if interrupted. target=thread: reset erases the hub's Thread network (the only Thread action here); its Thread devices must be re-paired. target=network: disconnect_wifi/disconnect_ethernet drop that link (the hub may go unreachable). target=cloud: disable severs Alexa/Google, cloud dashboards, cloud firmware updates, and subscription features until enable restores them. Backup <24h, explicit target+action+confirm=true, never power-cycle during a flash.
+**hub_call_destructive_ops** - IRREVERSIBLE / DISRUPTIVE, by `target`. target=zwave|zigbee|matter: reset unpairs EVERY device on that radio; a Z-Wave or Zigbee firmware flash can brick hardware if interrupted. target=thread: reset erases the hub's Thread network (the only Thread action here); its Thread devices must be re-paired. target=network: disconnect_wifi/disconnect_ethernet drop that link (the hub may go unreachable). target=cloud: disable severs Alexa/Google, cloud dashboards, cloud firmware updates, and subscription features until enable restores them. Backup <24h, explicit target+action+confirm=true, never power-cycle during a flash. An action the hub does not carry out returns success:false with the hub's answer; hub_get_radio_details shows the radio's state.
 
 **hub_delete_device** - MOST DESTRUCTIVE, NO UNDO. For ghost/orphaned devices, stale DB records, stuck virtual devices.
 - Use hub_get_device to verify correct device
@@ -36419,7 +36445,7 @@ Dashboards or automations that reference the room may need updating.
 ### hub_call_destructive_ops — action reference
 
 Each action takes only the arguments listed for it besides `target`, `action` and `confirm`; any other is refused before anything is sent. Each reads the hub's answer at least as strictly as the hub's own page does; a refusal returns `success:false` with the hub's message.
-- `reset` (zwave, zigbee, matter or thread; the only Matter and Thread action): success means the hub accepted it; confirm in hub_get_radio_details(radio=<target>).
+- `reset` (zwave, zigbee, matter or thread; the only Matter and Thread action): success means the hub accepted it; confirm in hub_get_radio_details(radio=<target>). A Zigbee or Matter reset is sent only while that radio is enabled, as on the hub's own pages.
 - The radio firmware flashes (an interrupted flash can brick hardware; never power-cycle during one):
   - `device_firmware_start` — Z-Wave device firmware OTA. Requires `nodeId` + `fileName` (`fileName` comes from hub_get_radio_details(includeFirmware=true)); optional `targetIndex` (the firmware target from `firmware.node.details`) defaults to 0, the device's main firmware.
   - `device_firmware_start_available` — flash the update the hub's firmware service offers for a node. Requires `nodeId` + `updateId` (from hub_get_radio_details(includeFirmware=true, nodeId=N) `firmware.node.available`).
