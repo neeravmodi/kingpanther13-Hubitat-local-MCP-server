@@ -3090,16 +3090,16 @@ def toolCallThread(args) {
                     def readBack = (details instanceof Map && !details.containsKey("error")) ? details : null
                     String rcpNote = (readBack?.threadRcpDetected == false) ? " The hub reports no Thread radio (threadRcpDetected is false)." : ""
                     if (readBack == null) {
-                        return [success: true, action: action, message: "Thread ${action} requested.", response: resp,
+                        return [success: true, action: action, message: "Thread ${action} requested.", response: _threadMasked(resp),
                                 note: "The hub accepted the request, but its Thread state could not be read back: check hub_get_radio_details(radio='thread')."]
                     }
                     if (readBack.enabled != enable) {
-                        return [success: false, action: action, enabled: readBack.enabled, status: readBack.status, response: resp,
+                        return [success: false, action: action, enabled: readBack.enabled, status: readBack.status, response: _threadMasked(resp),
                                 error: "The hub accepted the request but Thread still reads ${readBack.enabled ? 'enabled' : 'disabled'}.",
                                 note: "Check hub_get_radio_details(radio='thread').${rcpNote}"]
                     }
                     def out = [success: true, action: action, enabled: readBack.enabled, status: readBack.status,
-                               message: "Thread ${enable ? 'enabled' : 'disabled'}.", response: resp]
+                               message: "Thread ${enable ? 'enabled' : 'disabled'}.", response: _threadMasked(resp)]
                     if (rcpNote) out.note = rcpNote.trim()
                     return out
                 case "set_channel":
@@ -3107,7 +3107,7 @@ def toolCallThread(args) {
                     if (_threadRefused(resp)) return _threadRefusal(action, resp)
                     def moved = [success: true, action: action, channel: channel,
                             message: "Thread channel change to ${channel} accepted by the hub.",
-                            note: "Confirm it in hub_get_radio_details(radio='thread'): threadChannelChangeInProgress and threadChannelChangeRemainingMs show the pending move, threadChannel the result.", response: resp]
+                            note: "Confirm it in hub_get_radio_details(radio='thread'): threadChannelChangeInProgress and threadChannelChangeRemainingMs show the pending move, threadChannel the result.", response: _threadMasked(resp)]
                     if (resp.threadChannelChangeDelayMs != null) moved.threadChannelChangeDelayMs = resp.threadChannelChangeDelayMs
                     return moved
                 case "network_create":
@@ -3118,7 +3118,7 @@ def toolCallThread(args) {
                     if (_threadRefused(resp)) return _threadRefusal(action, resp)
                     def attached = (resp instanceof Map) ? resp.otbrAttached : null
                     def out = [success: true, action: action, otbrAttached: attached,
-                               message: create ? "Thread network create accepted by the hub." : "Thread network import from ${ip} accepted by the hub.", response: resp]
+                               message: create ? "Thread network create accepted by the hub." : "Thread network import from ${ip} accepted by the hub.", response: _threadMasked(resp)]
                     out.note = (attached == true) ? "The hub reports the border router attached; confirm the network in hub_get_radio_details(radio='thread')." :
                         "The border router is still attaching: poll hub_get_radio_details(radio='thread') until otbrAttached is true."
                     return out
@@ -3131,16 +3131,16 @@ def toolCallThread(args) {
                     resp = _radioGet("/hub/thread/createLogSnapshot")
                     if (_threadRefused(resp)) return _threadRefusal(action, resp)
                     return [success: true, action: action, message: "Thread log snapshot accepted by the hub.",
-                            note: "Confirm the Thread state in hub_get_radio_details(radio='thread').", response: resp]
+                            note: "Confirm the Thread state in hub_get_radio_details(radio='thread').", response: _threadMasked(resp)]
                 case "discover_border_routers":
                     resp = _radioGet("/hub/thread/borderRouters/json")
                     if (_threadRefused(resp)) return _threadRefusal(action, resp)
-                    return [success: true, action: action, borderRouters: resp.borderRouters ?: [], discovery: resp.discovery, response: resp,
+                    return [success: true, action: action, borderRouters: resp.borderRouters ?: [], discovery: resp.discovery, response: _threadMasked(resp),
                             note: "Discovery keeps running after this call: call again, or read hub_get_radio_details(radio='thread'), for later results. Pass a router's ipAddress to action='network_join'."]
                 case "stop_discovery":
                     resp = _radioGet("/hub/thread/borderRouters/stop")
                     if (_threadRefused(resp)) return _threadRefusal(action, resp)
-                    return [success: true, action: action, running: resp.running, message: "Border-router discovery stop accepted by the hub.", response: resp]
+                    return [success: true, action: action, running: resp.running, message: "Border-router discovery stop accepted by the hub.", response: _threadMasked(resp)]
             }
         } catch (IllegalArgumentException iae) {
             throw iae
@@ -3163,7 +3163,7 @@ private Map _threadRefusal(String action, resp, String subject = action) {
         return [success: false, action: action, error: "The hub did not answer ${subject} with JSON.",
                 note: "Read the Thread state with hub_get_radio_details(radio='thread') before repeating it."]
     }
-    return [success: false, action: action, response: resp,
+    return [success: false, action: action, response: resp instanceof Map ? _threadMasked(resp) : resp,
             error: resp == null ? "The hub returned no answer to ${subject}." : "The hub refused ${subject}: ${_radioReason(resp)}",
             note: "Read the Thread state with hub_get_radio_details(radio='thread') before repeating it; see hub_get_tool_guide(section='hub_admin_write_radios')."]
 }
@@ -3282,7 +3282,7 @@ def toolCallDestructiveOps(args) {
                     return [success: true, target: target, action: action, message: "${radioName} reset accepted by the hub.",
                             warning: "This is irreversible. Every ${radioName - ' network'} device on it must be re-paired.",
                             note: "Confirm it in hub_get_radio_details(radio='${target}').",
-                            lastBackup: formatTimestamp(state.lastBackupTimestamp), response: resp]
+                            lastBackup: formatTimestamp(state.lastBackupTimestamp), response: target == "thread" ? _threadMasked(resp) : resp]
                 case "device_firmware_start":
                 case "device_firmware_start_available":
                 case "device_firmware_batch_start":

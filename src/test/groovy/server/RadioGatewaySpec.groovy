@@ -1593,20 +1593,29 @@ class RadioGatewaySpec extends ToolSpecBase {
         'null stays'     | true  | null               | null                        | false
     }
 
-    def "hub_call_thread network_detach masks the dataset in the Thread details it returns"() {
+    def "a Thread write masks the dataset in the reply it returns: #label"() {
         given:
         enableWrite()
         def details = new JsonSlurper().parseText(THREAD_DETAILS) + [borderRouterDataset: '0E08000000000001']
-        stubThreadPost(details)
+        stubThreadPost(refused ? details + [success: false, error: 'Thread is disabled'] : details)
 
         when:
-        def r = script.toolCallThread([action: 'network_detach', confirm: true])
+        def r = destructive ? script.toolCallDestructiveOps(args + [target: 'thread']) : script.toolCallThread(args)
 
         then:
-        r.success == true
+        r.success == !refused
         r.response.borderRouterDataset == '***redacted (password)***'
         r.response.redacted == true
         !JsonOutput.toJson(r).contains('0E08000000000001')
+
+        where:
+        label                | destructive | refused | args
+        'network_detach'     | false       | false   | [action: 'network_detach', confirm: true]
+        'network_join'       | false       | false   | [action: 'network_join', ipAddress: '192.0.2.7']
+        'set_channel'        | false       | false   | [action: 'set_channel', channel: 15]
+        'a refusal'          | false       | true    | [action: 'set_channel', channel: 15]
+        'the Thread reset'   | true        | false   | [action: 'reset', confirm: true]
+        'a refused reset'    | true        | true    | [action: 'reset', confirm: true]
     }
 
     // ---- A {success:false} reply fails the write; text or no reply is the hub's acceptance ----
