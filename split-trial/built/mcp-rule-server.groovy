@@ -18969,19 +18969,39 @@ def guideSubSectionLookup(subKey) {
 
 @groovy.transform.Field def RULES_LINK = null
 @groovy.transform.Field def ADMIN_LINK = null
+@groovy.transform.Field static final Object HELPER_CREATE_LOCK = new Object()
+@groovy.transform.Field static final Map HELPER_CREATED_AT = new java.util.concurrent.ConcurrentHashMap()
+@groovy.transform.Field Long EXECUTION_STARTED = new Date().getTime()
+@groovy.transform.Field static final Set HELPER_NAMES = ["MCP Rules Helper", "MCP Admin Helper"] as Set
 private def _ruleChildApps() {
     Set helpers = [atomicState.rulesHelperId, atomicState.adminHelperId].findAll { it != null }*.toString() as Set
-    return getChildApps()?.findAll { !helpers.contains(it.id?.toString()) }
+    return getChildApps()?.findAll { !helpers.contains(it.id?.toString()) && !HELPER_NAMES.contains(it.name?.toString()) }
 }
 private def _rules() { if (RULES_LINK == null) RULES_LINK = _helperLink("MCP Rules Helper", "rulesHelperId", "rule"); return RULES_LINK }
 private def _admin() { if (ADMIN_LINK == null) ADMIN_LINK = _helperLink("MCP Admin Helper", "adminHelperId", "admin"); return ADMIN_LINK }
-private def _helperLink(String name, String idKey, String what) {
+private def _knownHelper(String idKey) {
     String known = atomicState[idKey]?.toString()
-    def child = known == null ? null : getChildApps()?.find { it.id?.toString() == known }
+    return known == null ? null : getChildApps()?.find { it.id?.toString() == known }
+}
+private def _helperLink(String name, String idKey, String what) {
+    def child = _knownHelper(idKey)
     if (child == null) {
-        try { child = addChildApp("mcp", name, name) }
-        catch (Exception e) { throw new IllegalStateException("This ${what} tool needs the ${name} app code, which this hub does not have: ${e.message}") }
-        atomicState[idKey] = child.id
+        // Overlapping first calls would otherwise each create a helper.
+        synchronized (HELPER_CREATE_LOCK) {
+            child = _knownHelper(idKey)
+            if (child == null) {
+                // The hub caches getChildApps() for the whole execution, so a helper another call made after this one started stays invisible here.
+                Long createdAt = HELPER_CREATED_AT.get(atomicState[idKey]?.toString()) as Long
+                if (createdAt != null && createdAt >= EXECUTION_STARTED) throw new IllegalStateException("MCP Rule Server was still setting up its ${name} for another call. Try this call again.")
+                child = getChildApps()?.findAll { it.name?.toString() == name }?.min { it.id as Long }
+                if (child == null) {
+                    try { child = addChildApp("mcp", name, name) }
+                    catch (Exception e) { throw new IllegalStateException("This ${what} tool needs the ${name} app code, which this hub does not have: ${e.message}") }
+                    HELPER_CREATED_AT.put(child.id.toString(), new Date().getTime())
+                }
+                atomicState[idKey] = child.id
+            }
+        }
     }
     String version = child.helperVersion()
     if (version != currentVersion()) throw new IllegalStateException("${name} is version ${version} and MCP Rule Server is ${currentVersion()}. Update both, then retry.")
