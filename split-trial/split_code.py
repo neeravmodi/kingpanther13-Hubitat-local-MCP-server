@@ -210,7 +210,7 @@ private def _helperLink(String name, String idKey, String what) {
             child = _knownHelper(idKey)
             if (child == null) {
                 // The hub caches getChildApps() for the whole execution, so a helper another call made after this one started stays invisible here.
-                Long createdAt = HELPER_CREATED_AT.get(atomicState[idKey]?.toString()) as Long
+                Long createdAt = HELPER_CREATED_AT.get(atomicState[idKey]?.toString() ?: '') as Long
                 if (createdAt != null && createdAt >= EXECUTION_STARTED) throw new IllegalStateException("MCP Rule Server was still setting up its ${name} for another call. Try this call again.")
                 child = getChildApps()?.findAll { it.name?.toString() == name }?.min { it.id as Long }
                 if (child == null) {
