@@ -3,7 +3,12 @@ import re,sys
 from methods import chunks,refs
 import os
 W=os.environ['SPLIT_REPO'].rstrip('/')+'/'
-src=open('full3.groovy').read(); ch=chunks(src); by={}
+src=open('full3.groovy').read()
+# The hub's buttonLink calls load a Java text class on first use. Deep inside the page walk that overflows the stack and breaks every app page
+# on the hub until a restart, so make those calls before the walk starts.
+_sig='Map _nfContext(Long id, Map model, String from = null, Map earlier = null) {\n'
+if 'nfHubMarks' in src: assert src.count(_sig)==1; src=src.replace(_sig,_sig+'    if (!nfHubMarks) nfHubMarks = _nfButtonMarks()\n')
+ch=chunks(src); by={}
 for n,t in ch:
     if n: by.setdefault(n,[]).append(t)
 names=set(by); sz=lambda s:sum(len(t) for n in s for t in by[n])
@@ -77,6 +82,18 @@ core={r for n in names-ADMIN-RULES-{'executeTool'} for t in by[n] for r in refs(
 CB={m.group(1) for n in names for m in re.finditer(r'(?:runIn\w*|asynchttp\w+)\([^\n]*?"(\w+)"','\n'.join(by[n])) if m.group(1) in names}
 stay=clo(core|(CHILDAPI&ADMIN)|{'toolCreateHubBackup','toolGetHubInfo','toolUpdateAppCode','toolGetModes','toolManageMode','toolGetHsmStatus','toolSetHsm','toolUpdatePackage','runPackageDeploy','_runPackageDeployBody','toolUpdateMcpSettings','_validateMcpDeviceScope'}|{n for n in ADMIN if setsf(n)&{'callerClient','mrtrWorkerSliceStartedAt'}},ADMIN)
 ADMIN-=stay; ADMIN|={'_movedGuideSections'}; assert not CHILDAPI&(ADMIN|RULES),CHILDAPI&(ADMIN|RULES)
+# hub_get_app_config reads pages with the rules helper's form code. From the admin helper every call would go main > admin > main > rules,
+# which overflows the hub's small thread stack. So the tool, and whatever only it uses, lives in the rules helper.
+PAGE={'toolGetAppConfig','_appConfigPageSecrets','_appConfigStoredSecrets','_appStatusSecrets'}; assert PAGE<=ADMIN,PAGE-ADMIN
+while True:
+    callers={}
+    for n in names:
+        for t in by[n]:
+            for r in refs(body(t),ADMIN)-{n}: callers.setdefault(r,set()).add(n)
+    more={n for n in ADMIN-PAGE if callers.get(n) and callers[n]<=PAGE|RULES}
+    if not more: break
+    PAGE|=more
+print('moved to the rules helper',sorted(PAGE)); ADMIN-=PAGE; RULES|=PAGE
 G={'rules':dict(own=RULES,name='MCP Rules Helper',link='_rules()',what='rule'),'admin':dict(own=ADMIN,name='MCP Admin Helper',link='_admin()',what='admin')}
 owner={n:g for g in G for n in G[g]['own']}
 IMPURE=re.compile(r'(?<![.\w"\'])(atomicState|state|settings|app|location|callerClient|now|log|parent|hubInternal\w*|mcpLog\w*|httpGet|httpPost|asynchttp\w+|getChild\w*|addChild\w*|deleteChild\w*|runIn\w*|synchronized|uploadHubFile|downloadHubFile|deleteHubFile|getSetting|pauseExecution|sendEvent)\b(?!\s*:)|\b[A-Z][A-Z]+_[A-Z_]+\b')

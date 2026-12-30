@@ -7,7 +7,8 @@ definition(
     category: "Automation",
     parent: "mcp:MCP Rule Server",
     iconUrl: "",
-    iconX2Url: ""
+    iconX2Url: "",
+    importUrl: "https://raw.githubusercontent.com/neeravmodi/kingpanther13-Hubitat-local-MCP-server/trial/split-server/split-trial/built/mcp-rules-helper.groovy"
 )
 preferences { page(name: "mainPage") }
 def mainPage() {
@@ -19,8 +20,10 @@ def installed() { }
 def updated() { }
 @groovy.transform.Field def MAIN_LINK = null
 def linkMain(mainApp) { MAIN_LINK = mainApp; return this }
-String helperVersion() { return "6.2.4" }
-@groovy.transform.Field static final List ND_EXPRESSION_SUBTYPES = ['getIfThen', 'getElseIf', 'getWhile', 'getWaitRule']
+String helperVersion() { return "6.2.6" }
+@groovy.transform.Field static final Map NM_BLOCK_OPENS = [getIfThen: 'IF', getRepeat: 'repeat', getWhile: 'repeat']
+@groovy.transform.Field static final Map NM_BLOCK_ROWS = [getElse: ['ELSE', 'IF'], getElseIf: ['ELSE-IF', 'IF'], getEndIf: ['END-IF', 'IF'], getEndRepeat: ['END-REP', 'repeat'], getUntil: ['Until', 'repeat']]
+@groovy.transform.Field static final List ND_EXPRESSION_SUBTYPES = ['getIfThen', 'getElseIf', 'getWhile', 'getUntil', 'getWaitRule']
 @groovy.transform.Field static final Map ND_TERMINATOR_METHODS = [endIf: 'getEndIf', 'else': 'getElse', endRep: 'getEndRepeat']
 @groovy.transform.Field static final Map ND_CHANGE_KEYS = [condition: ['id', 'capability', 'fields'], trigger: ['id', 'capability', 'fields'],
     action: ['id', 'type', 'subtype', 'fields', 'expression', 'events', 'condition'], expression: ['id', 'tokens'],
@@ -28,6 +31,7 @@ String helperVersion() { return "6.2.4" }
 @groovy.transform.Field static final Map NATIVE_FORM_CONTEXTS = new java.util.concurrent.ConcurrentHashMap()
 @groovy.transform.Field static final Map NATIVE_FORM_BUSY = new java.util.concurrent.ConcurrentHashMap()
 @groovy.transform.Field static final Map NATIVE_FORM_OVERSIZED = new java.util.concurrent.ConcurrentHashMap()
+@groovy.transform.Field Map nfHubMarks = null
 private Map _vrbAppExistence(Integer appId) {
     def text
     try {
@@ -572,6 +576,299 @@ String stripAppConfigHtml(value) {
     }
     return s.trim()
 }
+private Map _appConfigNotFound(Exception e, String path, String appIdStr) {
+    Integer st = null
+    try { st = e.response?.status as Integer } catch (Exception ignored) { st = null }
+    if (st != 404 && st != 410) return null
+    mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr} not found (HTTP ${st} from ${path})")
+    return [success: false, error: "App ${appIdStr} not found (HTTP ${st} from ${path}).", note: _appConfigNote("Check the id with hub_get_app_config(summary=true) or hub_list_apps(scope='instances')"), appId: appIdStr as Integer, fingerprint: 'app not found (404)', status: st]
+}
+private String _appConfigNote(String step) {
+    return "${step}; see hub_get_tool_guide(section='builtin_app_tools_apps').".toString()
+}
+def toolGetAppConfig(args) {
+    return { wrapped ->
+        if (args?.appId == null || args.appId.toString().trim() == "") {
+            throw new IllegalArgumentException("appId is required")
+        }
+        def appIdStr = args.appId.toString().trim()
+        if (!appIdStr.isInteger()) {
+            throw new IllegalArgumentException("appId must be numeric: ${appIdStr}")
+        }
+        def pageName = args?.pageName?.toString()?.trim()
+        if (pageName && !pageName.matches(/[A-Za-z0-9_]+/)) {
+            throw new IllegalArgumentException("pageName must be alphanumeric/underscore only: ${pageName}")
+        }
+        boolean includeSettings = args?.includeSettings == true
+        boolean includeStatus = args?.includeStatus == true
+        if (args?.summary == true) {
+            def summaryPath = "/installedapp/json/${appIdStr}"
+            mcpLog("info", "hub-admin", "hub_get_app_config appId=${appIdStr} summary mode")
+            def summaryText
+            try {
+                summaryText = hubInternalGet(summaryPath, null, 30)
+            } catch (Exception e) {
+                Map gone = _appConfigNotFound(e, summaryPath, appIdStr)
+                if (gone) return gone
+                mcpLogError("hub-admin", "hub_get_app_config summary fetch failed", e)
+                return [success: false, error: "Failed to fetch app summary [${e.class.simpleName}]: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the hub answers with hub_get_info'), appId: appIdStr as Integer]
+            }
+            if (!summaryText) {
+                return [success: false, error: "Empty response from ${summaryPath}.", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer]
+            }
+            def summaryParsed
+            try {
+                summaryParsed = new groovy.json.JsonSlurper().parseText(summaryText)
+            } catch (Exception e) {
+                mcpLogError("hub-admin", "hub_get_app_config summary JSON parse failed", e)
+                return [success: false, error: "Failed to parse app summary JSON: ${e.message}", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer]
+            }
+            if (!(summaryParsed instanceof Map)) {
+                return [success: false, error: "Unexpected response shape: the app summary is not a JSON object.", note: _appConfigNote('Retry once; if it fails again, read the app without summary=true'), appId: appIdStr as Integer, fingerprint: "top-level not a Map"]
+            }
+            def summaryResult = [:]
+            summaryResult.putAll(summaryParsed)
+            try { summaryResult.namespace = getAppByAppId(appIdStr as Long)?.appType?.namespace?.toString() }
+            catch (Exception lookup) { mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: type namespace unreadable: ${lookup.message}") }
+            summaryResult.success = true
+            summaryResult.endpoint = summaryPath
+            if (includeStatus) _appConfigAttachStatus(summaryResult, appIdStr as Integer)
+            return summaryResult
+        }
+        def path = "/installedapp/configure/json/${appIdStr}"
+        if (pageName) path += "/${pageName}"
+        mcpLog("info", "hub-admin", "hub_get_app_config appId=${appIdStr} page=${pageName ?: 'main'} includeSettings=${includeSettings}")
+        def responseText
+        try {
+            responseText = hubInternalGet(path, null, 30)
+        } catch (Exception e) {
+            Map gone = _appConfigNotFound(e, path, appIdStr)
+            if (gone) return gone
+            mcpLogError("hub-admin", "hub_get_app_config fetch failed", e)
+            return [success: false, error: "Failed to fetch app config [${e.class.simpleName}]: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the hub answers with hub_get_info'), appId: appIdStr as Integer]
+        }
+        if (!responseText) {
+            return [success: false, error: "Empty response from ${path}.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer]
+        }
+        def parsed
+        try {
+            parsed = new groovy.json.JsonSlurper().parseText(responseText)
+        } catch (Exception e) {
+            mcpLogError("hub-admin", "hub_get_app_config JSON parse failed", e)
+            return [success: false, error: "Failed to parse app config JSON: ${e.message}", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer]
+        }
+        if (!(parsed instanceof Map)) {
+            return [success: false, error: "Unexpected response shape: the page is not a JSON object.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer, fingerprint: "top-level not a Map"]
+        }
+        if (!(parsed.app instanceof Map)) {
+            return [success: false, error: "Unexpected response shape: the page names no app.", note: _appConfigNote("Check the id with hub_list_apps(scope='instances')"), appId: appIdStr as Integer, fingerprint: "missing app"]
+        }
+        if (!(parsed.configPage instanceof Map)) {
+            return [success: false, error: "Unexpected response shape: the page has no configPage.", note: _appConfigNote('Retry once; if it fails again, check that the app still exists with hub_get_app_config(summary=true)'), appId: appIdStr as Integer, fingerprint: "missing configPage"]
+        }
+        if (!(parsed.configPage.sections instanceof List)) {
+            return [success: false, error: "This page has no sections to read.", note: _appConfigNote("Read the app's default page (omit pageName) and read another page from its page.hrefs"), appId: appIdStr as Integer, fingerprint: "sections not a list"] +
+                (parsed.configPage.error ? _appConfigErrorMasked(appIdStr as Integer, parsed.configPage.error, parsed.settings instanceof Map ? parsed.settings : [:], [:],
+                    [:], _rmIsEditableRuleType(parsed.app.appType instanceof Map ? parsed.app.appType.namespace : null, parsed.app.appType instanceof Map ? parsed.app.appType.name : null)) : [:])
+        }
+        def appTypeRaw = parsed.app.appType
+        def appObj = [
+            id: parsed.app.id,
+            label: stripAppConfigHtml(parsed.app.trueLabel ?: parsed.app.label),
+            name: parsed.app.name,
+            appType: appTypeRaw instanceof Map ? [namespace: appTypeRaw.namespace, name: appTypeRaw.name, system: appTypeRaw.system == true, menu: appTypeRaw.menu] : null,
+            disabled: parsed.app.disabled == true,
+            parentAppId: parsed.app.parentAppId,
+            installed: parsed.app.installed == true
+        ]
+        def appTypeNamespace = appTypeRaw instanceof Map ? appTypeRaw.namespace : null
+        List typeNames = [appTypeRaw instanceof Map ? appTypeRaw.name : null, parsed.app.name]
+        boolean isRmRule = typeNames.any { _rmIsRuleAppType(appTypeNamespace, it) }
+        boolean rmHasDisabled = isRmRule
+        if (isRmRule && typeNames.any { _rmIsEditableRuleType(appTypeNamespace, it) }) {
+            try {
+                Map rmState = _nrState(appIdStr as Long)
+                rmHasDisabled = [rmState.disabledActions, rmState.disabledTriggers].any { it instanceof Collection && !it.isEmpty() }
+            } catch (Exception unreadable) {
+                mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: rule state unreadable (${unreadable.class.simpleName}: ${unreadable.message}); disabled rows read from the page")
+            }
+        }
+        Map formFields = null
+        Map form = null
+        String formError = null
+        try {
+            form = _nfPublic(_nfContext(appIdStr as Long, parsed as Map), [])
+            formFields = form.get('fields').collectEntries { [(it.name): it] }
+        } catch (IllegalStateException unmodelled) {
+            mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: page form unreadable: ${unmodelled.message}")
+            formError = unmodelled.message
+        } catch (Exception unexpected) {
+            mcpLogError("hub-admin", "hub_get_app_config app ${appIdStr}: page form read failed", unexpected)
+            formError = "${unexpected.class.simpleName}: ${unexpected.message}".toString()
+        }
+        def passwordInputNames = [] as Set
+        Map pageInputTypes = [:]
+        def sections = []
+        def pageHrefs = []
+        for (s in parsed.configPage.sections) {
+            if (!(s instanceof Map)) continue
+            def section = [title: stripAppConfigHtml(s.title), inputs: []]
+            def paragraphs = []
+            def components = []
+            List elements = (s.body instanceof List ? s.body : []) + (s.input instanceof List ? s.input.findAll { it instanceof Map && (it.element ?: 'input') == 'input' } : [])
+            Set seen = [] as Set
+            for (b in elements) {
+                if (!(b instanceof Map)) continue
+                String element = b.element?.toString() ?: 'input'
+                if (element == 'input' && b.name && b.type != 'button') {
+                    if (!seen.add(b.name.toString())) continue
+                    if (b.type == 'password') passwordInputNames << b.name.toString()
+                    if (b.type) pageInputTypes.put(b.name.toString(), b.type.toString())
+                    section.inputs << _appConfigInput(b, formFields?.get(b.name.toString()), parsed.settings)
+                } else if (element in ['label', 'mode']) {
+                    Map appField = formFields?.get(element == 'mode' ? 'mode[mode]' : 'label')
+                    if (appField) section.inputs << appField
+                } else if (element == 'component' && b.name) {
+                    components << [name: b.name, title: stripAppConfigHtml(b.title), description: stripAppConfigHtml(b.description)].findAll { k, v -> v }
+                } else if (element == 'href' && (b.page || b.url)) {
+                    Map link = b.url ? [url: b.url.toString()] : [page: b.page.toString()]
+                    link.title = _uiPlainTitle(b.title)
+                    def description = _appConfigShownText(b.description)
+                    if (description) link.description = description
+                    List disabled = rmHasDisabled ? _appConfigDisabledRows(b.description) : []
+                    if (disabled) link.disabled = disabled
+                    pageHrefs << link
+                } else if (element == 'paragraph') {
+                    def rawHtml = (b.description ?: b.title)?.toString()
+                    def text = args?.includeHtml == true ? rawHtml : _appConfigShownText(rawHtml)
+                    if (!text) continue
+                    List disabled = rmHasDisabled ? _appConfigDisabledRows(rawHtml) : []
+                    paragraphs << (disabled ? [text: text, disabled: disabled] : text)
+                }
+            }
+            if (paragraphs) section.paragraphs = paragraphs
+            if (components) section.components = components
+            sections << section
+        }
+        def children = (parsed.childApps instanceof List ? parsed.childApps : []).findAll { it instanceof Map }.collect { c ->
+            [id: c.id, label: stripAppConfigHtml(c.label ?: c.name), name: c.name]
+        }
+        def childDevices = (parsed.childDevices instanceof List ? parsed.childDevices : []).findAll { it instanceof Map }.collect { d ->
+            [id: d.id, name: stripAppConfigHtml(d.label ?: d.name)]
+        }
+        Map modeNames = parsed.modeMap instanceof Map ? parsed.modeMap : [:]
+        appObj.restrictedModes = _nfAppValue(parsed as Map, true).collect { id -> [value: id, label: modeNames.get(id)?.toString()] }
+        def result = [
+            success: true,
+            app: appObj,
+            page: [
+                name: parsed.configPage.name,
+                title: stripAppConfigHtml(parsed.configPage.title),
+                install: parsed.configPage.install == true,
+                refreshInterval: parsed.configPage.refreshInterval,
+                sections: sections
+            ],
+            childApps: children,
+            childDevices: childDevices,
+            endpoint: path
+        ]
+        if (parsed.configPage.error) result.configPageError = parsed.configPage.error
+        if (pageHrefs) result.page.hrefs = pageHrefs
+        if (pageName && parsed.configPage.name != null && parsed.configPage.name.toString() != pageName) {
+            String formTool = isRmRule ? "hub_set_rule" : "hub_set_native_app"
+            result.pageNote = "The hub rendered '${parsed.configPage.name}' instead of '${pageName}'; this app reaches that page only through its own link: open it with ${formTool}(operation:'form') and activate the href.".toString()
+        }
+        if (form != null) {
+            result.controls = form.get('controls')
+            if (form.get('unsupported')) result.unsupported = form.get('unsupported')
+        } else {
+            result.formError = formError
+            result.note = _appConfigNote("Input values and controls are withheld: ${formError}. Read the stored values with includeSettings=true")
+        }
+        Map lock = _ruleLockParams(parsed.settings instanceof Map ? parsed.settings : [:])
+        result.page = _ruleSecretsMasked(result.page, _ruleLockOnPage(lock, [result.page, result.controls]))
+        if (result.controls != null) result.controls = _ruleSecretsMasked(result.controls, lock)
+        Map fetched = [:]
+        int settingsCount = (parsed.settings instanceof Map) ? parsed.settings.size() : 0
+        result.settingsKeyCount = settingsCount
+        if (includeSettings) {
+            def rawSettings = (parsed.settings instanceof Map) ? parsed.settings : [:]
+            if (!rawSettings || !_redactsCredentials()) {
+                result.settings = rawSettings
+            } else {
+                Map settingTypes = _appConfigSettingTypes(appIdStr as Integer, fetched)
+                List untyped = settingTypes == null ? [] : rawSettings.findAll { k, v ->
+                    String key = k?.toString()
+                    !passwordInputNames.contains(key) && !settingTypes.containsKey(key) && !_appConfigEmptyValue(v) && !(v instanceof Boolean) && (isRmRule || !_appConfigSecretName(key))
+                }.keySet().collect { it.toString() }
+                if (settingTypes == null) {
+                    result.settingsNote = "Raw settings withheld: the app's setting types could not be read from /installedapp/statusJson/${appIdStr}, so password values could not be identified for redaction. Retry; the config page above is unaffected.".toString()
+                } else if (untyped) {
+                    mcpLog("warn", "hub-admin", "hub_get_app_config: statusJson for app ${appIdStr} types none of ${untyped}; raw settings withheld")
+                    result.settingsNote = "Raw settings withheld: /installedapp/statusJson/${appIdStr} carries no type for ${untyped.take(5).join(', ')}${untyped.size() > 5 ? " and ${untyped.size() - 5} more" : ''}, so a password among them could not be told apart. Retry; the config page above is unaffected.".toString()
+                } else {
+                    def redactedPw = _appConfigRedactedMarker()
+                    def redacted = [:]
+                    rawSettings.each { k, v ->
+                        String key = k?.toString()
+                        String type = passwordInputNames.contains(key) ? "password" : settingTypes.get(key)
+                        redacted.put(k, _appConfigIsSecretSetting(key, type, v, isRmRule) ? redactedPw : v)
+                    }
+                    result.settings = _ruleSecretsMasked(redacted, lock)
+                    result.settingsRedactionNote = "Secret values read ${redactedPw}: every setting the hub types as a password, on any page of the app, plus free-text settings whose names look like credentials (not in a Rule Machine rule or Button Rule, whose setting names come from the app: password, passwd, pwd, psw, pass, passphrase, passcode, secret, token, API/access/private key, credential, psk, cookie, session, bearer, a PIN, or a code named for a lock, user, alarm, keypad, installer or similar), the value of a URL query parameter named like one (an HTTP action's apikey= or token=; key= or sig= is shown), the password in a URL's user:password@, and every parameter of a lock-code custom action (setCode) and any of four or more digits on another lock or keypad action, here and in the page text. Other free-text values are not recognised, so masking is best effort; harmless page text equal to a hidden value is hidden too. OAuth accessToken settings follow the Hide access tokens setting instead. Empty values are shown as-is. Turn off Hide passwords and credentials in the MCP app's settings to read them.".toString()
+                }
+            }
+        } else if (settingsCount > 0) {
+            result.settingsNote = "Raw settings omitted; pass includeSettings=true to include them."
+        }
+        if (includeStatus && fetched.status == null && fetched.statusError == null) {
+            try { fetched.status = _rmFetchStatusJson(appIdStr as Integer) }
+            catch (Exception unread) { fetched.statusError = unread }
+        }
+        if (includeStatus) _appConfigAttachStatus(result, appIdStr as Integer, fetched.statusError ?: fetched.status)
+        Map hidden = [:]
+        boolean maskTokens = _redactsAccessTokens()
+        _appConfigMaskedLeaves(parsed.settings, result.settings, hidden)
+        Map pageTypes = pageInputTypes + (formFields ?: [:]).findAll { k, f -> f?.type }.collectEntries { k, f -> [(k): f.type] } + passwordInputNames.collectEntries { [(it): 'password'] }
+        if (parsed.settings instanceof Map) {
+            String unchecked = _appConfigPageSecrets(appIdStr as Integer, parsed.settings, pageTypes, fetched, hidden, isRmRule)
+            if (unchecked) result.pageTextNote = unchecked
+        }
+        if (maskTokens && parsed.settings instanceof Map) _appConfigMaskedLeaves(parsed.settings, _redactAccessTokens(parsed.settings), hidden)
+        def rawState = fetched.status instanceof Map ? fetched.status.appState : null
+        Map rawRows = rawState instanceof Map ? rawState : (rawState instanceof List ? rawState.findAll { it instanceof Map }.collectEntries { [(it.name?.toString()): it.value] } : [:])
+        if (includeStatus) rawRows.each { name, raw ->
+            def masked = _appStateMasked(name?.toString(), raw)
+            _appConfigMaskedLeaves(raw, maskTokens ? _redactAccessTokens([(name): masked]).get(name) : masked, hidden)
+        }
+        if (typeNames.any { _rmIsEditableRuleType(appTypeNamespace, it) }) {
+            try { _nfLocalSecrets(appIdStr as Long, hidden) }
+            catch (Exception unread) { mcpLog("warn", "hub-admin", "hub_get_app_config app ${appIdStr}: local variables unreadable (${unread.message}); page text not checked for them") }
+        }
+        if (result.configPageError) result.putAll(_appConfigErrorMasked(appIdStr as Integer, result.configPageError, parsed.settings instanceof Map ? parsed.settings : [:], fetched, hidden))
+        else if (fetched.status instanceof Map) _appStatusSecrets(appIdStr as Integer, fetched, hidden, parsed.settings)
+        if (args?.includeHtml == true && result.page instanceof Map) {
+            String html = (result.page.sections ?: []).collectMany { it.paragraphs ?: [] }.collect { it instanceof Map ? it.text : it }.join('\n')
+            Map spelled = [:]
+            hidden.each { text, marker ->
+                def written = (html =~ _appConfigHtmlSpellings(text.toString()))
+                while (text && written.find()) spelled.put(written.group(), marker)
+            }
+            hidden.putAll(spelled)
+        }
+        if (hidden) result.putAll(_appConfigDisplayMasked(result.findAll { k, v -> !(k in ['settings', 'appState', 'settingsNote', 'settingsRedactionNote', 'pageTextNote', 'note']) }, [names: [], codes: [], texts: hidden], null))
+        return _nfGroupButtons(result)
+    }.call(null)
+}
+private Object _appConfigDisplayMasked(Object node, Map mask, String key, boolean choice = false) {
+    if (!(node instanceof Map) && (key in ['id', 'controlId', 'name', 'type', 'kind', 'page', 'stateAttribute', 'endpoint', 'namespace'] || (choice && key == 'value'))) return node
+    if (node instanceof Map) {
+        boolean picks = key in ['options', 'selected', 'restrictedModes', 'controls'] || _appConfigChoiceInput(node)
+        return node.collectEntries { k, v -> [(k): _appConfigDisplayMasked(v, mask, k?.toString(), picks)] }
+    }
+    if (node instanceof List) return node.collect { _appConfigDisplayMasked(it, mask, key, choice) }
+    node instanceof CharSequence ? _ruleSecretsMasked(node, mask) : node
+}
 boolean _appConfigChoiceInput(Map field) {
     String type = field.type?.toString()
     type in ['enum', 'mode', 'menu', 'bool'] || _nrIsDeviceType(type) || field.selected != null
@@ -585,6 +882,148 @@ private void _appConfigMaskedLeaves(Object raw, Object masked, Map out, int minL
         leaves.call(raw)
     } else if (raw instanceof Map && masked instanceof Map) masked.each { k, v -> _appConfigMaskedLeaves(raw.get(k), v, out, minLength) }
     else if (raw instanceof List && masked instanceof List && raw.size() == masked.size()) for (i in 0..<raw.size()) _appConfigMaskedLeaves(raw.get(i), masked.get(i), out, minLength)
+}
+String _appConfigPageSecrets(Integer appId, Map stored, Map types, Map fetched, Map hidden, boolean ruleMachine) {
+    Closure body = { wrapped ->
+        boolean offPage = _redactsCredentials() && stored.any { k, v -> !types.containsKey(k?.toString()) && v instanceof CharSequence && !_appConfigEmptyValue(v) }
+        Map statusTypes = offPage ? _appConfigSettingTypes(appId, fetched) : [:]
+        Map known = (statusTypes ?: [:]) + types
+        _appConfigStoredSecrets(stored.findAll { k, v -> known.containsKey(k?.toString()) || v instanceof CharSequence }, known, hidden, ruleMachine)
+        statusTypes != null ? null : "The types of settings on this app's other pages could not be read from /installedapp/statusJson/${appId}, so a password among them can show in the page text, and a toggle's true or false can read as hidden. Retry for a full check."
+    }
+    body.call(null)
+}
+void _appConfigStoredSecrets(Map stored, Map types, Map hidden, boolean ruleMachine = false) {
+    if (!_redactsCredentials()) return
+    stored?.each { k, v -> if (_appConfigIsSecretSetting(k?.toString(), types.get(k?.toString()), v, ruleMachine)) _appConfigMaskedLeaves(v, _appConfigRedactedMarker(), hidden, 1) }
+}
+String _appStatusSecrets(Integer appId, Map fetched, Map hidden, Map known = null) {
+    if (!_redactsCredentials()) return null
+    if (fetched.status == null && fetched.statusError == null) {
+        try { fetched.status = _rmFetchStatusJson(appId) }
+        catch (Exception unread) { fetched.statusError = unread }
+    }
+    if (fetched.statusError != null) return (fetched.statusError.message ?: fetched.statusError.toString()).toString()
+    def rows = fetched.status instanceof Map ? fetched.status.appSettings : null
+    if (!(rows instanceof List)) return 'its App Status page carried no settings'
+    rows = rows.findAll { it instanceof Map && it.name != null }
+    def type = fetched.status.installedApp?.appType
+    _appConfigStoredSecrets(rows.collectEntries { [(it.name.toString()): it.value != null ? it.value : known?.get(it.name.toString())] },
+        rows.collectEntries { [(it.name.toString()): it.type?.toString()] }, hidden, _rmIsRuleAppType(type?.namespace, type?.name))
+    null
+}
+private Map _appConfigErrorMasked(Integer appId, Object error, Map known, Map fetched, Map hidden, boolean rule = false) {
+    if (rule) {
+        try { _nfLocalSecrets(appId as Long, hidden) }
+        catch (Exception unreadLocals) { mcpLog("warn", "hub-admin", "hub_get_app_config app ${appId}: local variables unreadable (${unreadLocals.message}); the page error not checked for them") }
+    }
+    String unread = _appStatusSecrets(appId, fetched, hidden, known)
+    if (unread) mcpLog("warn", "hub-admin", "hub_get_app_config app ${appId}: stored secrets could not be checked against the page error (${unread})")
+    [configPageError: _ruleSecretsMasked(error, _ruleLockParams(known) + [texts: hidden])] + (unread ? [configPageErrorNote: _nfUncheckedNote(unread)] : [:])
+}
+private void _appConfigAttachStatus(Map result, Integer appId, Object fetched = null) {
+    try {
+        if (fetched instanceof Exception) throw fetched
+        Map status = _appStatusRead(appId, fetched)
+        result.appState = status.appState
+        result.eventSubscriptions = status.eventSubscriptions
+        result.scheduledJobs = status.scheduledJobs
+        if (status.appStateMissing) result.appStateMissing = true
+        List redaction = []
+        if (MAIN_LINK.linkCaller() != null) redaction << "This client's token always reads credential-named appState values, URL secrets and lock codes inside appState strings and access tokens as redacted, whatever the MCP app's settings say."
+        else if (_redactsCredentials()) redaction << "appState values whose names look like credentials, at any depth, read ${_appConfigRedactedMarker()}, as settings do, and so does a credential-named URL query value or a URL's user:password@ password inside any appState string, and the code of a rule's lock or keypad action (every appState row carrying a marker has redacted: true; do not write its value back); turn off Hide passwords and credentials in the MCP app's settings to read them.".toString()
+        List held = MAIN_LINK.linkCaller() == null ? status.appState.findAll { it.name?.toString() in ['accessToken', 'clientTokens'] }*.name*.toString() : []
+        if (held && _redactsAccessTokens()) redaction << "The app's access tokens read as redacted (Hide access tokens is on)."
+        else if (held) {
+            List shown = _redactsCredentials() ? held - ['clientTokens'] : held
+            if (shown) redaction << "The app's ${shown.join(' and ')} ${shown.size() > 1 ? 'are' : 'is'} shown, because Hide access tokens is off in the MCP app's settings.".toString()
+            if (shown.size() < held.size()) redaction << "Its clientTokens read as redacted under Hide passwords and credentials."
+        }
+        if (redaction) result.statusRedactionNote = redaction.join(' ')
+        _appConfigFitStatus(result)
+    } catch (Exception e) {
+        mcpLog("warn", "hub-admin", "hub_get_app_config app ${appId}: status read failed (${e.message})")
+        result.statusNote = "The app's status page could not be read (${e.message ?: e.toString()}), so appState, eventSubscriptions and scheduledJobs are omitted. Retry; the rest of this read is unaffected.".toString()
+    }
+}
+private void _appConfigFitStatus(Map result) {
+    int budget = _responseSizeLimitBytes() - 1024
+    if (_toolResultEnvelopeBytes(result) <= budget) return
+    result.appState = result.appState.collect { row -> [name: row?.name] }
+    result.statusTruncated = true
+    List cut = []
+    ['eventSubscriptions', 'scheduledJobs'].each { key ->
+        List full = result.get(key)
+        int keep = full.size()
+        while (keep > 0 && _toolResultEnvelopeBytes(result) > budget) {
+            keep = keep.intdiv(2)
+            result.put(key, full.take(keep))
+        }
+        if (keep < full.size()) {
+            result.put("${key}Total".toString(), full.size())
+            cut << "${key} lists the first ${keep} of ${full.size()}".toString()
+        }
+    }
+    String stateText = "appState lists names only, its values omitted"
+    if (_toolResultEnvelopeBytes(result) > budget) {
+        result.appStateTotal = result.appState.size()
+        result.remove('appState')
+        stateText = "appState is omitted (${result.appStateTotal} entries)".toString()
+    }
+    result.statusTruncatedNote = ("The status lists were too large for one response, so ${stateText}" +
+        (cut ? "; ${cut.join('; ')}" : "") + ". The app's App Status page in the Hubitat UI shows the values. " +
+        "See hub_get_tool_guide(section='builtin_app_tools_apps').").toString()
+}
+private List _appConfigDisabledRows(Object html) {
+    List disabled = []
+    if (!html) return disabled
+    def rows = html.toString() =~ /(?is)<span\s+(?:style=['"]\s*color:\s*red;?\s*['"]|class=['"]text-hubitat-danger['"])\s*>\s*<i>(.*?)<\/i>\s*<\/span>/
+    while (rows.find()) {
+        String row = stripAppConfigHtml(rows.group(1))?.trim()
+        if (row && !(row ==~ /(?i)Disabled (?:Action|Trigger)s?/)) disabled << row
+    }
+    return disabled
+}
+private String _appConfigHtmlSpellings(String text) {
+    Map names = ['&': 'amp', '<': 'lt', '>': 'gt', '"': 'quot', "'": 'apos']
+    text.collect { String mark ->
+        int code = mark.codePointAt(0)
+        "(?:${java.util.regex.Pattern.quote(mark)}|&#0*${code};|&#[xX]0*(?i:${Integer.toHexString(code)});${names.containsKey(mark) ? '|&' + names.get(mark) + ';' : ''})"
+    }.join('')
+}
+private String _appConfigShownText(Object html) {
+    String text = stripAppConfigHtml(html)
+    return (text && !(text in ["Click to set", "Click to show"])) ? text : null
+}
+private Map _appConfigInput(Map element, Map field, Object storedSettings) {
+    if (field == null) return [name: element.name, type: element.type, title: stripAppConfigHtml(element.title)]
+    Map input = [:] + field
+    def description = _appConfigShownText(field.description)
+    if (description) input.description = description
+    else input.remove('description')
+    def stored = storedSettings instanceof Map ? storedSettings.get(field.name) : null
+    if (_nrIsDeviceType(field.type?.toString()) && stored instanceof Map) input.selected = stored.collect { id, label -> [value: id.toString(), label: stripAppConfigHtml(label)] }
+    return input
+}
+private Map _appConfigSettingTypes(Integer appId, Map fetched = [:]) {
+    if (fetched.status == null && fetched.statusError == null) {
+        try { fetched.status = _rmFetchStatusJson(appId) }
+        catch (Exception e) {
+            fetched.statusError = e
+            mcpLog("warn", "hub-admin", "App Status read for app ${appId} failed (${e.message}); setting types unread")
+        }
+    }
+    if (fetched.statusError != null) return null
+    def status = fetched.status
+    if (!(status?.appSettings instanceof List)) {
+        mcpLog("warn", "hub-admin", "App Status for app ${appId} carried no appSettings list; setting types unread")
+        return null
+    }
+    Map types = [:]
+    for (rec in (status.appSettings as List)) {
+        if (rec instanceof Map && rec.name != null && rec.type != null) types.put(rec.name.toString(), rec.type.toString())
+    }
+    return types
 }
 private Map _appClonerFailed(Exception e, boolean sent = false) {
     return { wrapped ->
@@ -1266,11 +1705,16 @@ Map _rmPriorNativeCopy(Map entry, Integer savedId, boolean exists, String fileNa
     } else {
         out.success = true
         out.note = "This backup was already restored as app ${priorCopy}; nothing was created. To restore it again, delete app ${priorCopy} first.${_rmIsAppDisabled(priorCopy) == true ? stopLater : ''}".toString()
-        try { _rmUnfinishedNoted(out, _rmUnfinishedModel(priorCopy.toLong(), [state: copyState, appSettings: _rmNativeCurrentSettings(priorCopy.toLong())], false)) }
-        catch (Exception unread) {
-            mcpLog("warn", "rm-native", "App ${priorCopy}: whether the restored rule is finished could not be read (${unread.message})")
-            out.note = "${out.note} Whether it is finished could not be read (${unread.message}): check its health with hub_get_rule.".toString()
-        }
+    }
+    if (exists) return out
+    try {
+        _rmUnfinishedNoted(out,_rmUnfinishedModel([state: copyState, appSettings: _rmNativeCurrentSettings(priorCopy.toLong())], false))
+        String blockHint = copyState instanceof Map ? _nmBlockHint(copyState) : null
+        if (blockHint) out.note = "${out.note} ${blockHint}".toString()
+    }
+    catch (Exception unread) {
+        mcpLog("warn", "rm-native", "App ${priorCopy}: whether the restored rule is finished could not be read (${unread.message})")
+        out.note = "${out.note} Whether it is finished could not be read (${unread.message}): check its health with hub_get_rule.".toString()
     }
     return out
 }
@@ -1287,7 +1731,7 @@ private Map _rmRestoreViaNativeImport(Map snapshot, Integer savedId, boolean exi
         return [fallback: "the backup's App Cloner export could not be parsed: ${e.message}".toString()]
     }
     Map models = parsed instanceof Map && parsed.appData instanceof Map ? parsed.appData : [:]
-    List unfinished = _rmUnfinishedModel(savedId.toLong(), models.get(savedId.toString()), exists)
+    List unfinished = _rmUnfinishedModel(models.get(savedId.toString()), exists)
     def gone = [:]
     def deadDevices = ((parsed?.deviceReplacements instanceof Map) ? (parsed.deviceReplacements as Map).keySet() : [])
         .collect { it.toString() }.findAll { _rmDeviceGone(it, gone) }
@@ -1429,6 +1873,9 @@ private Map _rmRestoreViaNativeImport(Map snapshot, Integer savedId, boolean exi
         (liveDisabled ? " Rule ${savedId} was disabled, so app ${newId} is left disabled too." : "") +
         (stopFailed ? " App ${newId} is enabled and may be running: stop it now with hub_call_rule(action='stop')." : "") +
         (copyDisabled ? stopLater : "")).toString()
+    def saved = models.get(savedId.toString())
+    String blockHint = saved?.state instanceof Map ? _nmBlockHint(saved.state) : null
+    if (blockHint) out.note = "${out.note} ${blockHint}".toString()
     _rmUnfinishedNoted(out, unfinished)
     _rmReportPasswords(out, snapshot, newId)
     return out
@@ -1561,6 +2008,7 @@ private Map _rmNativeModelSignature(Map state) {
                 'actNdx', 'ndx', 'ruleNdx', 'waitCondNdx', 'predCapabs', 'hasPredicate']
     Map result = state.findAll { key, value -> key in keys }
     ['actions', 'capabstrue', 'capabsfalse', 'eval'].each { key -> result[key] = state.get(key) instanceof Map ? state.get(key) : [:] }
+    result.actions = result.actions.collectEntries { id, row -> [(id): row instanceof Map ? row.findAll { it.key != 'quick' } : row] }
     result.actionList = state.actionList instanceof List ? state.actionList : []
     result
 }
@@ -1590,17 +2038,17 @@ private String _rmRestoredRuleName(List plan, Map identity) {
 }
 private Map _rmUnfinishedNoted(Map out, List unfinished) {
     if (unfinished) {
-        out.structuralIssues = unfinished
-        out.note = "${out.note} The restored rule is unfinished, as it was backed up: repair what structuralIssues lists with hub_set_rule(operation='update'), enabling the rule first if it is disabled.".toString()
+        out.structuralIssues = ((out.structuralIssues ?: []) + unfinished).unique()
+        out.note = "${out.note ? out.note + ' ' : ''}The restored rule is unfinished, as it was backed up: repair what structuralIssues lists with hub_set_rule(operation='update'), enabling the rule first if it is disabled.".toString()
     }
     out
 }
-private List _rmUnfinishedModel(Long id, Object data, boolean refuse) {
+private List _rmUnfinishedModel(Object data, boolean refuse) {
     return { wrapped ->
         if (!(data?.state instanceof Map)) return []
-        List unfinished = _ndStructuralIssues(data.state, data.appSettings.any { it.name == 'useST' && it.value?.toString() == 'true' }) + (_nmValidateStructure(id, data.state).structuralIssues - 'An IF block remains open')
+        List unfinished = _ndExpressionIssues(data.state, data.appSettings.any { it.name == 'useST' && it.value?.toString() == 'true' })
         if (unfinished && refuse) throw new IllegalArgumentException("Recovery contains an unfinished native rule model (${unfinished.join('; ')}), so nothing was restored. Use an older backup, or repair the rule itself with hub_set_rule(operation='update').")
-        unfinished
+        unfinished + _nmBlockNotices(data.state)
     }.call(null)
 }
 Map _rmRestoreNativeEdit(Map snapshot, String sourceBackupKey) {
@@ -1614,7 +2062,7 @@ Map _rmRestoreNativeEdit(Map snapshot, String sourceBackupKey) {
         target.parentAppId?.toString() != identity.parentAppInstalledAppId?.toString()) throw new IllegalArgumentException('Recovery target must be the original native rule under its original parent')
     if (target.disabled == true) throw new IllegalArgumentException('Enable the native rule before restoring its configuration')
     Map expectedState = data.state as Map
-    _rmUnfinishedModel(id, data, true)
+    _rmUnfinishedModel(data, true)
     List plan = _rmNativeSettingPlan(data.appSettings)
     List redacted = _rmRedactedSettings(snapshot)
     def deviceIds = payload.deviceReplacements.keySet().collect { it.toString() }
@@ -1682,7 +2130,9 @@ Map _rmRestoreNativeEdit(Map snapshot, String sourceBackupKey) {
          stateVerified: true, settingsVerified: true, localVariablesVerified: true, broken: rebuilt.broken, stopped: rebuilt.stopped, paused: rebuilt.paused,
          eventSubscriptions: rebuilt.eventSubscriptions, scheduledJobs: rebuilt.scheduledJobs]
         _rmReportPasswords(restored, snapshot, id.toInteger()) { _rmNativeCurrentSettings(id) }
-        restored
+        String hint = _nmBlockHint(actual)
+        if (hint) restored.note = ([restored.note, hint] - null).join(' ')
+        _rmUnfinishedNoted(restored, rebuilt.structuralIssues)
     } catch (Exception failure) {
         if (!attempted) throw failure
         mcpLogError('rm-native', "native restore of rule ${id} failed after changes: ${failure.message}".toString(), failure)
@@ -1791,7 +2241,7 @@ private Map _rmButtonRuleResult(controllerId, Map made, Map restored) {
         out.remove('backup')
         out.remove('ruleId')
         if (out.success == true) return out + [ruleId: made.appId, recreated: true,
-            note: "The Button Rule was deleted; Button Controller ${controllerId} made it again as app ${made.appId}, an exact copy of the backup. Update anything that referenced the old id.".toString()]
+            note: "The Button Rule was deleted; Button Controller ${controllerId} made it again as app ${made.appId}, an exact copy of the backup. Update anything that referenced the old id.${out.note ? ' ' + out.note : ''}".toString()]
         try {
             _rmForceDeleteApp(made.appId as Integer)
             return out + [partial: false, note: "The new rule was removed again, so the hub is as it was before this call."]
@@ -1869,10 +2319,11 @@ Map _rmRestoreFromBackup(Map entry, Map preparedSnapshot = null, boolean preserv
         } else if ((!preserveRuleId || !exists) && snapshot?.nativeExportSkipped) {
             nativeSkipped = "the backup holds none (${snapshot.nativeExportSkipped})".toString()
         }
+        List openBlocks = []
         if (exists && savedAppType in ['rule_machine', 'button_rule']) {
             def saved = snapshot.statusJson?.appState
             if (saved instanceof List) saved = saved.findAll { it instanceof Map }.collectEntries { [(it.name): it.value] }
-            _rmUnfinishedModel(savedId.toLong(), [state: saved, appSettings: snapshot.statusJson?.appSettings], true)
+            openBlocks = _rmUnfinishedModel([state: saved, appSettings: snapshot.statusJson?.appSettings], true)
         }
         def ruleId
         if (exists) {
@@ -2024,6 +2475,8 @@ Map _rmRestoreFromBackup(Map entry, Map preparedSnapshot = null, boolean preserv
         }
         if (reOutcome) out.putAll(reOutcome)
         if (structure) out.putAll(structure)
+        def hint = out.remove('blockHint')
+        if (hint) out.note = "${out.note} ${hint}".toString()
         _rmReportPasswords(out, snapshot, ruleId as Integer)
         if (out.leftoverConditionIds && structure?.removedConditionIds) {
             def gone = (structure.removedConditionIds as List)*.toString()
@@ -2061,7 +2514,7 @@ Map _rmRestoreFromBackup(Map entry, Map preparedSnapshot = null, boolean preserv
                 out.note = "${out.note} Rule ${ruleId} may be running: ${action} it now with hub_call_rule(action='${action}').".toString()
             }
         }
-        return out
+        return _rmUnfinishedNoted(out, openBlocks)
     }.call(null)
 }
 private boolean _rmSnapshotFlag(Map snapshot, String name) {
@@ -2935,9 +3388,8 @@ void _rmRejectDisabledAppEdit(Integer appId, String opName) {
     if (_rmIsAppDisabled(appId) != true) return
     throw new IllegalArgumentException("${opName} blocked: app ${appId} is DISABLED. Hubitat does not allow editing a disabled app -- its configuration page renders only \"App is disabled\", so there is no page to drive. To edit it: hub_set_app_disabled(appId=${appId}, disabled=false), make the change, then disable it again if you want it left parked. Nothing was changed.")
 }
-Map _rmDeleteAction(Integer appId, Integer actionIdx, boolean skipStructuralCheck = false) {
+Map _rmDeleteAction(Integer appId, Integer actionIdx) {
     def status = _rmFetchStatusJson(appId)
-    def settingsByName = (status?.appSettings ?: []).collectEntries { [(it?.name?.toString()): it] }
     def beforeIndices = _rmActionIndicesFromSettings(status)
     if (!beforeIndices.contains(actionIdx)) {
         throw new IllegalArgumentException("removeAction.index ${actionIdx} not found in rule ${appId}. Existing indices: ${beforeIndices.sort().join(', ')}")
@@ -2946,32 +3398,6 @@ Map _rmDeleteAction(Integer appId, Integer actionIdx, boolean skipStructuralChec
     def stuckEditAct = editActEntry?.value
     if (stuckEditAct != null) {
         throw new IllegalStateException("removeAction(${actionIdx}) blocked: rule ${appId} has state.editAct=${stuckEditAct} set from a prior interrupted action edit. RM 5.1 silently no-ops delAct clicks until this clears. Recovery options: (a) wait ~60s and retry (RM's stale-state timeout -- UNVERIFIED for this marker: an artificially-set editAct observed live did NOT clear after 5+ minutes); (b) open the rule in the Hubitat UI and finish or cancel the open action editor. Verified live on fw 2.5.1.135: cancelBtn/cancelAct clicks, updateRule, and an in-place hub_restore_backup do NOT clear a stuck editAct (restore-in-place rewrites settings, not app state) -- if (a) and (b) fail, delete the rule, then hub_restore_backup(scope='source', backupKey='<a recent rm-rule snapshot for this rule>', confirm=true), which RECREATES it with fresh state.")
-    }
-    def sType = settingsByName["actSubType.${actionIdx}".toString()]?.value?.toString()
-    if (_rmActTypeForStructuralSubType(sType) != null && !skipStructuralCheck) {
-        def humanKind = [
-            "getIfThen": "IF",
-            "getElseIf": "ELSE-IF",
-            "getElse": "ELSE",
-            "getEndIf": "END-IF",
-            "getRepeat": "Repeat",
-            "getWhile": "Repeat-While",
-            "getUntil": "Repeat-Until",
-            "getRepeatWhile": "Repeat-While",
-            "getEndRepeat": "END-REP"
-        ][sType] ?: sType
-        def orderedIndices = _rmOrderedActionIndices(appId)
-        if (orderedIndices == null) {
-            throw new IllegalStateException("removeAction(${actionIdx}) blocked: action ${actionIdx} is a structural ${humanKind} row and the rule's compiled action order (ruleBuilderJson actionList) is unavailable, so the deletion's effect on block balance cannot be verified -- the settings scan can be masked by leftover rows. Retry once ruleBuilderJson answers (hub_get_rule lists the read failure under health.checkErrors). RM is not touched.")
-        }
-        def currentIssues = _rmStructuralIssuesFromSequence(
-            _rmStructuralSequenceFromSettings(settingsByName, ([] as Set), orderedIndices))
-        def projectedIssues = _rmStructuralIssuesFromSequence(
-            _rmStructuralSequenceFromSettings(settingsByName, ([actionIdx] as Set), orderedIndices))
-        def newIssues = projectedIssues - currentIssues
-        if (newIssues) {
-            throw new IllegalArgumentException("removeAction(${actionIdx}) blocked: action ${actionIdx} is a structural ${humanKind}; removing it would introduce a new structural-balance issue (${newIssues.first()}). Removing either half of a balanced pair alone is refused, so remove both together: one hub_set_rule(operation:'update') batch that deletes both rows (its balance is checked once, after the batch), or the Hubitat UI. RM is not touched.")
-        }
     }
     _rmClickAppButton(appId, actionIdx.toString(), "delAct", "selectActions")
     def afterIndices = null
@@ -3782,21 +4208,6 @@ Map _rmReconcileRuleStructure(Integer appId, Map snapshot) {
         catch (Exception e) { failures << "trigger ${idx} (${e.message})".toString() }
     }
     def extraActs = acts(live) - acts(snap)
-    boolean setBalanced = false
-    if (extraActs) {
-        try {
-            def ordered = _rmOrderedActionIndices(appId)
-            if (ordered != null) {
-                def byName = (_rmFetchStatusJson(appId)?.appSettings ?: []).collectEntries { [(it?.name?.toString()): it] }
-                def removing = extraActs.collect { it as Integer } as Set
-                def issuesNow = _rmStructuralIssuesFromSequence(_rmStructuralSequenceFromSettings(byName, ([] as Set), ordered))
-                def after = _rmStructuralIssuesFromSequence(_rmStructuralSequenceFromSettings(byName, removing, ordered))
-                setBalanced = (after - issuesNow).isEmpty()
-            }
-        } catch (Exception e) {
-            mcpLog("warn", "rm-native", "restore: block balance check for app ${appId} failed (${e.message}); extra rows are removed one by one under the per-row check")
-        }
-    }
     boolean actionDeleteFailed = false
     extraActs.reverse().each { idx ->
         Map held = [:]
@@ -3806,7 +4217,7 @@ Map _rmReconcileRuleStructure(Integer appId, Map snapshot) {
                 held = _nmSettingsInventory(appId as Long)
                 binding = _nmTriggerBinding(live.capabstrue, held, idx)
             }
-            _rmDeleteAction(appId, idx as Integer, setBalanced)
+            _rmDeleteAction(appId, idx as Integer)
             removed.actions << idx
         } catch (Exception e) { failures << "action ${idx} (${e.message})".toString(); actionDeleteFailed = true }
         String lost
@@ -3819,18 +4230,7 @@ Map _rmReconcileRuleStructure(Integer appId, Map snapshot) {
         }
         if (binding && lost) unbound << "removing action ${idx} also removed the condition of trigger ${idx}, which has the same number, and it could not be put back: ${lost}".toString()
     }
-    def blockIssues = []
-    if (setBalanced && actionDeleteFailed) {
-        try {
-            def ordered = _rmOrderedActionIndices(appId)
-            if (ordered != null) {
-                def byName = (_rmFetchStatusJson(appId)?.appSettings ?: []).collectEntries { [(it?.name?.toString()): it] }
-                blockIssues = _rmStructuralIssuesFromSequence(_rmStructuralSequenceFromSettings(byName, ([] as Set), ordered))
-            }
-        } catch (Exception e) {
-            mcpLog("warn", "rm-native", "restore: re-checking block balance on app ${appId} failed (${e.message})")
-        }
-    }
+    List blockIssues = actionDeleteFailed ? _nmBlockNotices(_rmReadRuleState(appId) ?: [:]) : []
     def inExpr = ((live.eval instanceof Map) ? (live.eval as Map).values() : []).collectMany { v ->
         (v instanceof List) ? _rmTokenConditionIds(v as List).collect { it.toString() } : []
     }
@@ -3864,6 +4264,8 @@ Map _rmReconcileRuleStructure(Integer appId, Map snapshot) {
     if (removed.triggers) out.removedTriggers = removed.triggers
     if (removed.actions) out.removedActions = removed.actions
     if (removed.conditions) out.removedConditionIds = removed.conditions
+    String hint = _nmBlockHint(after)
+    if (hint) out.blockHint = hint
     def problems = []
     def missingTrigs = trigs(snap) - trigs(after)
     def missingActs = acts(snap) - acts(after)
@@ -4658,7 +5060,6 @@ private Map _naCreate(Map args) {
         return result
     } finally { _nfForgetApp(parentId, createSent); _nfRelease(parentId) }
 }
-private Map _naSetBut(Map context, String name) { context.controls.values().find { it.kind == 'button' && it.stateAttribute == 'setBut' && it.name == name } }
 Map _naCreateButtonRule(Map args) {
     Long controllerId = args.controllerId.toString().toLong()
     Integer number = args.buttonNumber as Integer
@@ -4675,63 +5076,32 @@ Map _naCreateButtonRule(Map args) {
     catch (IllegalStateException busy) { return _naBusy(busy, [appType: 'button_rule', controllerId: controllerId], guide) }
     Map backup = null
     boolean attempted = false
-    Long openedId = null
-    List posted = [], rejected = []
+    Closure own = { getChildAppsByParentId(controller.parentAppId as Long).find { it.id?.toString() == controllerId.toString() } }
+    Closure held = { def id = own().getState().childApps?.get("${number}.${event}".toString()); id == null ? null : getAppByAppId(id as Long) }
     try {
+        def app = own()
+        List numbers = app.getAllButtons()*.toString(), events = app.getAllButtonPushedTypes() - (app.getState().removedActs ?: [])
+        if (!numbers) throw new IllegalArgumentException("Button Controller ${controllerId} has no buttons. Assign its button device first: hub_set_native_app(operation:'update', appId:${controllerId}, args:{fields:{buttonDev:['<device id>']}}, confirm:true).".toString())
+        if (!(number.toString() in numbers) || !(event in events)) throw new IllegalArgumentException("Button Controller ${controllerId} has buttons ${numbers} with events ${events}, not ${wanted}".toString())
+        def existing = held()
+        if (existing != null) throw new IllegalArgumentException("Button ${wanted} on controller ${controllerId} already has rule ${existing.id}".toString())
         backup = _nfBackup(controllerId, controller, null, 'pre-native-create', args.protectedBackupKey?.toString())
-        Map context = _nfContext(controllerId, _nfPage(controllerId))
-        Map setBut = _naSetBut(context, wanted)
-        if (!setBut) {
-            List defined = context.controls.values().findAll { it.kind == 'button' && it.stateAttribute == 'setBut' && it.name.toString().startsWith("${number} ") }*.name
-            if (defined) throw new IllegalArgumentException("Button ${number} on controller ${controllerId} offers no rule to create for ${event}; it offers ${defined}. That event may already have a rule.".toString())
-            Map add = context.controls.values().find { it.kind == 'button' && it.stateAttribute == 'addBut' }
-            if (!add) throw new IllegalArgumentException("Button Controller ${controllerId} renders no Add Button control. Assign its button device first: hub_set_native_app(operation:'update', appId:${controllerId}, args:{fields:{buttonDev:['<device id>']}}, confirm:true).".toString())
-            Map addPlan = _nfPrepare(controllerId, context, [:], add.controlId, 'hub_set_native_app')
-            attempted = true
-            context = _nfContext(controllerId, _nfRun(controllerId, addPlan, posted, rejected).model)
-            List offered = context.get('fields').newBut?.options*.value
-            if (!(number.toString() in offered)) {
-                Map cancel = context.controls.values().find { it.kind == 'button' && it.name == 'cancelBtn' }
-                if (!cancel) throw new IllegalStateException("The Add Button picker does not offer button ${number} and the page renders no Cancel".toString())
-                _nfRun(controllerId, _nfPrepare(controllerId, context, [:], cancel.controlId, 'hub_set_native_app'), posted, rejected)
-                Map after = _nfContext(controllerId, _nfPage(controllerId))
-                String refusal = "The controller's Add Button picker offers buttons ${offered ?: 'none'}, not ${number}; a button already defined is not offered again."
-                if (after.get('fields').containsKey('newBut')) throw new IllegalStateException("${refusal} Its Cancel was pressed, but the controller still renders the Add Button picker".toString())
-                if (!after.controls.values().any { it.kind == 'button' && it.stateAttribute == 'addBut' }) {
-                    throw new IllegalStateException("${refusal} Its Cancel was pressed, but the controller no longer renders its Add Button".toString())
-                }
-                return [success: false, appType: 'button_rule', controllerId: controllerId, buttonNumber: number, event: event, backup: backup,
-                        error: "${refusal} The controller was left unchanged${posted ? ', apart from the page defaults in defaultsPosted' : ''}.".toString(),
-                        note: "Cancel was pressed; the controller renders as before. Choose a button number the picker offers.${guide}".toString()] + _nfDefaultsReport(posted, rejected)
-            }
-            _nfRun(controllerId, _nfPrepare(controllerId, context, [newBut: [number.toString()]], null, 'hub_set_native_app'), posted, rejected)
-            context = _nfContext(controllerId, _nfPage(controllerId))
-            setBut = _naSetBut(context, wanted)
-            if (!setBut) throw new IllegalStateException("Button ${number} was added, but the controller offers no rule to create for ${event}".toString())
-        }
-        Map rulePlan = _nfPrepare(controllerId, context, [:], setBut.controlId, 'hub_set_native_app')
         attempted = true
-        Map answer = _nfRun(controllerId, rulePlan, posted, rejected)
-        Map opened = answer.navigation ?: _nfNavigation(controllerId, answer.model)
-        Long ruleId = opened?.appId == controllerId ? null : opened?.appId
-        openedId = ruleId
-        def rule = ruleId == null ? null : getAppByAppId(ruleId)
-        if (rule?.parentAppId?.toString() != controllerId.toString() || rule?.appType?.name != _appTypeRegistry().button_rule.appName) {
-            throw new IllegalStateException('The controller did not open a new Button Rule')
-        }
-        return [success: true, appId: ruleId, appType: 'button_rule', label: rule.label?.toString(), controllerId: controllerId, buttonNumber: number, event: event, backup: backup,
-         note: "Created button rule ${ruleId}; the controller seeded its trigger (button ${number} ${event}). Author its actions with hub_set_rule(operation:'update', ruleId:${ruleId}, args:{changes:[...]}, confirm:true); it shows as not installed until it has one.${guide}".toString()] + _nfDefaultsReport(posted, rejected)
+        _nfPost('/installedapp/btn', [id: controllerId, name: wanted, stateAttribute: 'setBut', ("settings[${wanted}]".toString()): 'clicked', ("${wanted}.type".toString()): 'button'])
+        _nfPage(controllerId)
+        def rule = held()
+        if (rule?.parentAppId?.toString() != controllerId.toString()) throw new IllegalStateException('The controller did not make a new Button Rule')
+        return [success: true, appId: rule.id as Long, appType: 'button_rule', label: rule.label?.toString(), controllerId: controllerId, buttonNumber: number, event: event, backup: backup,
+         note: "Created button rule ${rule.id}; the controller seeded its trigger (button ${number} ${event}). Author its actions with hub_set_rule(operation:'update', ruleId:${rule.id}, args:{changes:[...]}, confirm:true); it shows as not installed until it has one.${guide}".toString()]
     } catch (Exception failure) {
         if (failure instanceof IllegalArgumentException && !attempted) throw failure
         Map masked = _nfFailureLogged(controllerId, "hub_set_native_app create: button rule under controller ${controllerId} failed".toString(), failure)
         String unchecked = masked.unchecked ? ' ' + masked.unchecked : ''
         if (!attempted) return [success: false, appType: 'button_rule', controllerId: controllerId, error: masked.error, backup: backup, note: "Nothing was changed.${guide}${unchecked}".toString()]
         Map partial = [success: false, partial: true, appType: 'button_rule', controllerId: controllerId, buttonNumber: number, event: event, error: masked.error, backup: backup]
-        if (openedId != null) partial.openedAppId = openedId
-        partial.note = ("The controller may now hold button ${number} or a new rule" + (openedId != null ? " (it opened app ${openedId})" : '') +
-            ". Open it with hub_set_native_app(operation:'form', appId:${controllerId}, args:{steps:[{kind:'open'}]}, confirm:true) before retrying" +
+        partial.note = ("The controller may now hold button ${number} or a new rule. Open it with hub_set_native_app(operation:'form', appId:${controllerId}, args:{steps:[{kind:'open'}]}, confirm:true) before retrying" +
             (backup?.backupKey ? "; hub_restore_backup(backupKey:'${backup.backupKey}') returns it to its state before this call." : '.') + guide + unchecked).toString()
-        return partial + _nfDefaultsReport(posted, rejected)
+        return partial
     } finally { _nfForgetApp(controllerId, attempted); _nfRelease(controllerId) }
 }
 private Map _naUpdate(Long id, Map args) {
@@ -4838,7 +5208,7 @@ hub_set_native_app works on classic Hubitat apps (dynamicPage apps), user and co
 
 operation:"create" with args:{appType,name?,fields?} does what Apps does: it opens the type's parent app (installing it first when the hub lacks it), presses that page's Create control, fills the new app's first page with fields and presses its Done, which installs the app. name goes to the label input the first page renders (origLabel, name, or the hub's own label field); a type whose first page renders none of them (Button Controller, Basic Rule, Thermostat Scheduler and Controller) refuses name. appType button_controller requires fields.buttonDev and is refused without it before anything is installed. fields are checked against that page before anything is saved: an input it does not render, a button, a disabled input, a bad value or device ID, or a required input left empty for the Done is refused with success:false, and the new app is removed; if removing it fails, the reply names it in appId with the defaults reports of its posts. Inputs that a choice reveals belong to update or form. The result reports appId, label, fieldsApplied, and fieldsNotLanded (with success:false) for any field the hub did not store as written, and, as update does, defaultsPosted and defaultsNotPosted (as counts when the reply is too long). installed:false means the first page has no Done (Basic Rule: finish it with form). A Done the hub answers by rendering the first page again returns success:false with what that page asks for, and the new app is removed. appType rule_machine makes only an empty rule. Only the appType values listed are created here; another built-in type that discovery lists (Mirror, for one) is added in the hub's Apps page first, then edited with update or form when it has a classic page.
 
-A button_rule takes args:{appType:"button_rule",controllerId,buttonNumber,event} and no name or fields. It runs the Button Controller's own Add Button, the button number, then that event's Create Button Rule control. The controller needs its button device assigned first. A button number the controller does not offer returns success:false after its page's Cancel, with the controller as before and the recovery point taken before the call rendered anything. The controller seeds the trigger; add the actions with hub_set_rule(operation:"update",ruleId:<returned appId>). defaultsPosted and defaultsNotPosted report the defaults the controller's own page posts sent, on success and failure alike.
+A button_rule takes args:{appType:"button_rule",controllerId,buttonNumber,event} and no name or fields. It presses the Button Controller's own Create Button Rule for that button and event. The controller needs its button device assigned first. A button or event the controller does not have, or one that already holds a rule, is refused before anything is written; the error lists the buttons and events. The controller seeds the trigger; add the actions with hub_set_rule(operation:"update",ruleId:<returned appId>).
 
 ### update
 
@@ -4852,7 +5222,7 @@ operation:"form" with args:{steps:[...],optionsFor?,controlsFor?} runs the nativ
 
 ### Room Lighting
 
-The devices are the mainPage input roomDevsL: a list of device IDs, or the {id:label} map hub_get_app_config returns for it. Lighting periods are set on onDevicesPage: schedTypeL picks No Periods, Hub Modes or Time Periods, and Hub Modes reveals modes (required, mode IDs). What each device does in each period is not a setting but buttons on onDevicesPage, kept in the app's state, so update cannot set them. A form open of onDevicesPage returns each of them as a control: its controlId, and a title naming the device and what the button sets, with the current state where the app shows it ("... Will Be Activated" or "... Will Not Be Activated"); the controlId names the device ID and the period, which under Hub Modes is the mode ID (sw%7E<device>%7E<mode>|| is the button that switches whether a device is activated in a mode). Each press flips the setting. When the reply shortens the titles or lists only controlIds, open the page again with the buttons you need, and its Done, named in controlsFor. Run them with form: open onDevicesPage with from:"mainPage", activate the controls, then _action_previous|Done| (expectPage onDevicesPage) and _action_update|Done| (expectPage mainPage), activating those exact controlIds. When that open's step has retained:false (and the reply notRetained), the page is not kept between calls (see Native Rule Forms), so send all of those steps in one call; a call holds at most 16 steps, so more than 13 presses go in several calls, each with its own open and both Dones. After an interrupted call, read the page again before pressing: a press that already landed would be undone by pressing it again.'''
+The devices are the mainPage input roomDevsL: a list of device IDs, or the {id:label} map hub_get_app_config returns for it. Lighting periods are set on onDevicesPage: schedTypeL picks No Periods, Hub Modes or Time Periods, and Hub Modes reveals modes (required, mode IDs). What each device does in each period is not a setting but buttons on onDevicesPage, kept in the app's state, so update cannot set them. A form open of onDevicesPage lists each of them in buttons: a title naming the device and what the button sets, with the current state where the app shows it ("... Will Be Activated" or "... Will Not Be Activated"); the controlId names the device ID and the period, which under Hub Modes is the mode ID (sw%7E<device>%7E<mode>|| is the button that switches whether a device is activated in a mode). Each press flips the setting. When the reply shortens the titles or lists only controlIds, open the page again with the buttons you need, and its Done, named in controlsFor. Run them with form: open onDevicesPage with from:"mainPage", activate the controls, then _action_previous|Done| (expectPage onDevicesPage) and _action_update|Done| (expectPage mainPage), activating those exact controlIds. When that open's step has retained:false (and the reply notRetained), the page is not kept between calls (see Native Rule Forms), so send all of those steps in one call; a call holds at most 16 steps, so more than 13 presses go in several calls, each with its own open and both Dones. After an interrupted call, read the page again before pressing: a press that already landed would be undone by pressing it again.'''
 }
 private Long _nrCreatedAppId(Object response) {
     String location = response?.location?.toString()?.trim()?.replaceFirst(/(?i)^Location:\s*/, '')
@@ -5024,17 +5394,6 @@ Map _nrPage(Long ruleId, String page, Map params = [:]) {
     }
     [verificationNeeded: true, result: result]
 }
-private List _nrChoiceKeys(Object options) {
-    if (options instanceof Map) return options.keySet().collect { it.toString() }.unique()
-    if (!(options instanceof List)) return null
-    List keys = []
-    for (Object option in options) {
-        if (option instanceof Map) keys.addAll(option.keySet().collect { it.toString() })
-        else if (option instanceof String || option instanceof Number || option instanceof Boolean) keys << option.toString()
-        else return null
-    }
-    keys.unique()
-}
 private List _nrDeviceChoices(Map field) {
     def raw = hubInternalGet('/device/listJson', [capability: field.capability ?: field.type])
     def devices = raw instanceof List ? raw : new groovy.json.JsonSlurper().parseText(raw?.toString() ?: '')
@@ -5043,42 +5402,33 @@ private List _nrDeviceChoices(Map field) {
     List excluded = (ignored instanceof List ? ignored : (ignored?.toString()?.tokenize(',') ?: [])).collect { it.toString() }
     devices.findAll { device -> device instanceof Map && device.id && !(device.id.toString() in excluded) }
 }
-private void _nrValidateScalar(Map field, Object value, boolean allowClear = false) {
-    if (field.type == 'bool' && !(value instanceof Boolean)) throw new IllegalArgumentException("Boolean required for ${field.name}")
-    if (field.type == 'time' && !(allowClear && value == '')) {
-        String clock = ''
-        try { clock = _nrClock(value) } catch (Exception ignored) { }
-        if (!clock) throw new IllegalArgumentException("Time required as HH:mm in hub time for ${field.name}")
-    }
-    if (field.type in ['number', 'decimal'] && !(allowClear && value.toString() == '') && !value.toString().isBigDecimal()) throw new IllegalArgumentException("Numeric value required for ${field.name}")
-    if (field.type == 'date' && !(allowClear && value == '')) {
-        boolean valid = value instanceof String && value ==~ /\d{4}-\d{2}-\d{2}/
-        try { valid = valid && Date.parse('yyyy-MM-dd', value).format('yyyy-MM-dd') == value }
-        catch (Exception ignored) { valid = false }
-        if (!valid) throw new IllegalArgumentException("Date required as yyyy-MM-dd for ${field.name}")
-    }
+private List _nrChoiceKeys(Object options) {
+    if (options instanceof Map) return options.keySet().collect { it.toString() }
+    options instanceof List ? options.collectMany { it instanceof Map ? it.keySet().collect { key -> key.toString() } : [it.toString()] } : null
 }
-private void _nrValidateInput(Map field, Object value, boolean allowClear = false) {
+private void _nrValidateInput(Map field, Object value) {
     if (value == null) throw new IllegalArgumentException("Use an empty string or list to clear ${field.name}")
     if (field.multiple != (value instanceof List)) throw new IllegalArgumentException("Incorrect cardinality for ${field.name}")
     List values = value instanceof List ? value : [value]
     if (values.any { !(it instanceof String || it instanceof Number || it instanceof Boolean) }) throw new IllegalArgumentException("Scalar values are required for ${field.name}")
-    if (field.required && (!values || values.any { it.toString() == '' })) throw new IllegalArgumentException("Required field: ${field.name}")
-    boolean device = _nrIsDeviceType(field.type)
-    boolean choice = field.type in ['enum', 'mode', 'menu']
-    List options = device ? _nrDeviceChoices(field).collect { it.id.toString() } : (!choice ? null : (field.containsKey('optionKeys') ? field.optionKeys : _nrChoiceKeys(field.options)))
-    if ((device || choice) && options == null) throw new IllegalArgumentException("Native choices are unavailable for ${field.name}")
-    if (options != null && values.any { !(allowClear && it.toString() == '') && !(it.toString() in options) }) throw new IllegalArgumentException("Invalid native choice for ${field.name}")
-    _nrValidateScalar(field, value, allowClear)
-    boolean clearing = allowClear && value.toString() == ''
-    if (field.type in ['number', 'decimal'] && !clearing) {
-        BigDecimal number = value.toString().toBigDecimal()
-        List range = field.range?.toString()?.split(/\.\./)?.toList() ?: []
-        def minimum = field.min != null ? field.min : (range.size() == 2 ? range.get(0) : null)
-        def maximum = field.max != null ? field.max : (range.size() == 2 ? range.get(1) : null)
-        if (minimum?.toString()?.isBigDecimal() && number < minimum.toString().toBigDecimal()) throw new IllegalArgumentException("Below minimum for ${field.name}")
-        if (maximum?.toString()?.isBigDecimal() && number > maximum.toString().toBigDecimal()) throw new IllegalArgumentException("Above maximum for ${field.name}")
-    }
+    List given = values*.toString().findAll { it != '' }
+    if (!given) return
+    List options = null
+    if (_nrIsDeviceType(field.type)) options = _nrDeviceChoices(field).collect { it.id.toString() }
+    else if (_uiDraws(field.type, 'options')) options = (field.containsKey('optionKeys') ? field.optionKeys : _nrChoiceKeys(field.options)) ?: []
+    List unknown = options == null ? [] : given - options
+    if (unknown) throw new IllegalArgumentException("The page does not offer ${unknown.join(', ')} for ${field.name}")
+    values.each { _nrValidateScalar(field, it) }
+}
+private void _nrValidateScalar(Map field, Object value) {
+    String text = value?.toString()
+    if (!text) return
+    String takes = null
+    if (field.type == 'bool') takes = value instanceof Boolean ? null : 'only true or false'
+    else if (_uiPageRules().numbers?.get(field.type)) takes = text.isBigDecimal() ? null : 'only a number'
+    else if (field.type == 'time') { try { _nrClock(value) } catch (Exception ignored) { takes = 'only a time, HH:mm in hub time' } }
+    else if (field.type == 'date') { try { java.time.LocalDate.parse(text) } catch (Exception ignored) { takes = 'only a calendar date, yyyy-MM-dd' } }
+    if (takes) throw new IllegalArgumentException("The page's box for ${field.name} takes ${takes}")
 }
 private String _nmId(Object value, boolean allowZero = false) {
     if (!_nmCanonicalId(value) || value.toString().toInteger() < (allowZero ? 0 : 1)) throw new IllegalArgumentException("A ${allowZero ? 'native row ID of 0 or more' : 'positive native row ID'} is required, written as a plain number with no sign or leading zero".toString())
@@ -5123,8 +5473,6 @@ Map _nmValidateInputs(Object page, List fields) {
             else if (descriptor.containsKey('multiple') && !(descriptor.multiple instanceof Boolean)) reason = 'native input cardinality metadata is unsupported'
             else if (!descriptor.containsKey('multiple') && row.value instanceof List) reason = 'native list cardinality is not exposed'
             else if (descriptor.containsKey('multiple') && descriptor.multiple != (row.value instanceof List)) reason = descriptor.multiple ? 'native input requires a list' : 'native input requires a scalar'
-            else if (descriptor.required == true && (row.value == null || (row.value instanceof List && row.value.isEmpty()) || (row.value instanceof String && !row.value.trim()))) reason = 'required native input is empty'
-            else if (!(descriptor.type in ['bool', 'number', 'decimal', 'enum', 'mode', 'menu']) && !_nrIsDeviceType(descriptor.type) && !(row.value instanceof String)) reason = 'native text input requires a string value'
             else {
                 try { _nrValidateInput([:] + descriptor + [multiple: descriptor.multiple == true], row.value) }
                 catch (Exception failure) { reason = failure.message ?: 'native descriptor validation failed' }
@@ -5169,7 +5517,8 @@ private Map _nmWriteExposed(Long ruleId, List fields, List selectors, Object pag
             Map validation = _nmValidateInputs(page, batch ?: pending)
             if (!batch || validation.success != true) return [success: false, partial: true, error: validation.error ?: 'Native inputs are not exposed; no authoring progress is possible', fieldErrors: validation.fieldErrors]
             Map written = _nrWriteSettings(ruleId, batch)
-            if (written.success != true) return [success: false, partial: true, error: 'Native input persistence failed', settings: written]
+            if (written.success != true) return [success: false, partial: true, settings: written, error: (written.error ? "Writing ${written.attempted.join(', ')} failed; settings.error has the hub's message" :
+                written.attempted ? "Rule Machine did not keep ${written.rejected.join(', ')} as sent" : "${written.rejected.join(', ')} was not written: the rule stores it with another type").toString()]
             pending.removeAll(batch)
             page = render.call()
         }
@@ -5431,8 +5780,8 @@ private Map _nmRejectEdit(Long ruleId, String id, Map baseline, Map savedSetting
             else remove << name
         }
         _nrStatePatch(ruleId, values, remove)
-        _nmRefreshHealth(ruleId, baseline)
         Map fresh = _nrState(ruleId)
+        _nmRefreshHealth(ruleId, baseline)
         verified = consumed && _nmSettingsInventory(ruleId) == savedSettings && keys.every { key -> fresh.containsKey(key) == baseline.containsKey(key) && fresh.get(key) == baseline.get(key) } && entries.every { name, targets ->
             Map actual = fresh.get(name) instanceof Map ? fresh.get(name) : [:]
             Map original = baseline.get(name) instanceof Map ? baseline.get(name) : [:]
@@ -5482,14 +5831,14 @@ private Map _nmRejectAction(Long ruleId, String id, Map baseline, Map savedSetti
     _nmRejectEdit(ruleId, id, baseline, savedSettings, fields, keys,
         [firstR: expressionIds.unique(), waitNdx: [".${id}".toString()], waitDone: [".${id}".toString()]], cancel, failure)
 }
-private String _nmIncomplete(Long ruleId, Object page, String id) {
+private String _nmIncomplete(Long ruleId, Object page, String id, String done = 'hasAll') {
     return { wrapped ->
         Map inputs = [:]
         _nmCollectInputs(page, inputs)
-        if (inputs.containsKey('hasAll')) return null
+        if (inputs.containsKey(done)) return null
         Map stored = _nmSettingsInventory(ruleId)
         List empty = inputs.findAll { name, input -> name ==~ /[A-Za-z]+_?${id}/ && !(input.type in ['bool', 'button']) && !stored.get(name)?.value?.toString() && !stored.get(name)?.deviceList }.keySet().toList()
-        "Rule Machine does not offer Done for this row, so it is incomplete${empty ? "; without a value: ${empty.join(', ')}" : ''}".toString()
+        "Rule Machine does not offer Done for this row, so it is incomplete${empty ? "; without a value: ${empty.collect { "${it} (${inputs.get(it).type})" }.join(', ')}" : ''}".toString()
     }.call(null)
 }
 Map _nmUpsertCondition(Long ruleId, boolean trigger, Map row) {
@@ -5547,6 +5896,7 @@ Map _nmUpsertAction(Long ruleId, Map row) {
         if (row == null || row.keySet().any { !(it in ['id', 'type', 'subtype', 'fields', 'expression', 'events', 'condition']) } || !(row.type instanceof String) || !row.type.trim() || !(row.subtype instanceof String) || !row.subtype.trim()) throw new IllegalArgumentException('Action type, subtype and typed fields are required')
         boolean waitEvents = row.subtype == 'getWaitEvents'
         boolean waitRule = row.subtype == 'getWaitRule'
+        boolean ownDone = waitRule || row.subtype == 'getUntil'
         if (row.subtype.toString().toLowerCase().contains('wait') && !waitEvents && !waitRule) throw new IllegalArgumentException('Unsupported native wait action')
         if (waitEvents) {
             if (!(row.events instanceof List) || row.events.empty || row.events.size() > 16) throw new IllegalArgumentException('Wait actions require between one and sixteen events')
@@ -5573,14 +5923,14 @@ Map _nmUpsertAction(Long ruleId, Map row) {
         String conditionId = row.containsKey('condition') ? _nmId(row.condition) : (editing && prior.cond ? prior.cond.toString() : null)
         if (row.containsKey('condition')) {
             _nmTokens([conditionId], before.capabsfalse instanceof Map ? before.capabsfalse : [:])
-            if (row.containsKey('expression') || row.type in ['condActs', 'repeatActs', 'delayActs']) throw new IllegalArgumentException('A simple condition requires an ordinary native action')
+            if (row.containsKey('expression')) throw new IllegalArgumentException('An action takes a simple condition or an expression, not both')
         }
         List fields = _nmFields(row.get('fields') as List, id)
         if (fields.any { it.name in ["actType.${id}".toString(), "actSubType.${id}".toString()] }) throw new IllegalArgumentException('Action selectors must not be repeated')
         List settings = [[name: "actType.${id}".toString(), type: 'enum', value: row.type], [name: "actSubType.${id}".toString(), type: 'enum', value: row.subtype]] + fields
         String editToken = 'N'
         if (editing) {
-            boolean expressionAction = prior.method in ['getIfThen', 'getWhile', 'getUntil', 'getWaitRule']
+            boolean expressionAction = prior.method in ['getIfThen', 'getWhile', 'getUntil']
             editToken = "${id}.${conditionId ?: 0}.${expressionAction}".toString()
         }
         Map savedSettings = _nmSettingsInventory(ruleId)
@@ -5613,6 +5963,7 @@ Map _nmUpsertAction(Long ruleId, Map row) {
             Map inputValidation = _nmWriteExposed(ruleId, waitRule ? settings.take(2) : settings.findAll { !(it.name in freed) }, settings.take(2).collect { it.name }, render.call(), render,
                 row.subtype == 'getDefinedAction' ? { List pending -> _nmOpenParameter(ruleId, id, pending, savedSettings, render) } : null)
             if (inputValidation.success != true) return reject.call(inputValidation)
+            def drawn = inputValidation.page
             if (row.subtype == 'getDefinedAction') {
                 _nmCloseParameter(ruleId, render)
                 String empty = _nmEmptyParameter(ruleId, id, fields)
@@ -5635,14 +5986,14 @@ Map _nmUpsertAction(Long ruleId, Map row) {
                     if (durationInputs.success != true) return reject.call(durationInputs)
                 }
                 _nrHandle(ruleId).appButtonHandler('hasRule')
-                _nrHandle(ruleId).doActPage()
-                if (waitRule) _nrHandle(ruleId).doActPage()
+                drawn = _nrHandle(ruleId).doActPage()
+                if (ownDone) _nrHandle(ruleId).doActPage()
             }
             if (waitRule && fields && !row.containsKey('expression')) {
                 Map durationInputs = _nmWriteExposed(ruleId, fields, [], render.call(), render)
                 if (durationInputs.success != true) return reject.call(durationInputs)
             }
-            if (!(waitRule && row.containsKey('expression'))) {
+            if (!(ownDone && row.containsKey('expression'))) {
                 _nrHandle(ruleId).appButtonHandler('actionDone')
                 _nrHandle(ruleId).doActPage()
             }
@@ -5658,7 +6009,7 @@ Map _nmUpsertAction(Long ruleId, Map row) {
             boolean conditionVerified = conditionId == null || (action instanceof Map && action.cond?.toString() == conditionId)
             Map echoed = _nrSettings(ruleId, settings.collect { it.name })
             boolean persisted = settings.every { echoed.get(it.name)?.type?.toString() == it.type && _nrComparableSetting(it.type, echoed.get(it.name)?.value) == _nrComparableSetting(it.type, it.value) }
-            if (!(listed && ordered && compiled && persisted && expressionVerified && waitsVerified && conditionVerified)) return reject.call([error: 'Native action compilation or input verification failed', settingsVerified: persisted, expressionVerified: expressionVerified, waitsVerified: waitsVerified, conditionVerified: conditionVerified])
+            if (!(listed && ordered && compiled && persisted && expressionVerified && waitsVerified && conditionVerified)) return reject.call([error: (compiled ? null : _nmIncomplete(ruleId, drawn, "\\.${id}", 'actionDone')) ?: 'Native action compilation or input verification failed', settingsVerified: persisted, expressionVerified: expressionVerified, waitsVerified: waitsVerified, conditionVerified: conditionVerified])
             if (_nmActionLabel(ruleId, id) != null) {
                 Map rejected = reject.call([:])
                 rejected.error = rejected.rolledBack == true ?
@@ -5733,6 +6084,20 @@ private boolean _nmWaitDuration(Long ruleId, String eventId) {
     List parts = formatted.tokenize(':')
     parts.size() == 3 && parts.every { it.isBigDecimal() } && parts.collect { new BigDecimal(it) } == expected
 }
+void _nmCloserFits(Long ruleId, String subtype, List order, Map actions) {
+    Map kept = _nrState(ruleId), now
+    try {
+        _nrStatePatch(ruleId, [actionList: order.collect(), actions: [:] + actions])
+        _nrHandle(ruleId).getInsertContext('N')
+        now = _nrState(ruleId)
+    } finally {
+        Map after = _nrState(ruleId)
+        _nrStatePatch(ruleId, kept.findAll { key, value -> after.get(key) != value }, (after.keySet() - kept.keySet()) as List)
+    }
+    boolean repeat = now.inRepeat == true && !now.nestedRepIf, open = now.inRepeat == true || now.nestedInIf || now.inIf == true
+    if (subtype in ['endRep', 'getUntil'] ? repeat : (open && !repeat)) return
+    throw new IllegalArgumentException("${subtype} does not fit here: ${!open ? 'Rule Machine has no IF or repeat open at the end of the actions' : 'the innermost block Rule Machine has open is ' + (repeat ? 'a repeat, which takes endRep or getUntil' : 'an IF, which takes else or endIf')}".toString())
+}
 Map _nmAddTerminator(Long ruleId, String subtype) {
     if (!ND_TERMINATOR_METHODS.containsKey(subtype)) throw new IllegalArgumentException('Unsupported structural action')
     Map before = _nrState(ruleId)
@@ -5742,15 +6107,44 @@ Map _nmAddTerminator(Long ruleId, String subtype) {
     Map after = _nrState(ruleId)
     def action = _nmEntry(after.actions instanceof Map ? after.actions : [:], id)
     boolean verified = action instanceof Map && action.method == ND_TERMINATOR_METHODS.get(subtype) && after.actionList instanceof List && after.actionList.collect { it.toString() } == priorOrder + [id]
-    [success: verified, id: id, action: action, partial: !verified, verificationNeeded: !verified]
+    if (verified) return [success: true, id: id, action: action, partial: false, verificationNeeded: false]
+    if (!action) _nrHandle(ruleId).removeSetting("actSubType.${id}".toString())
+    [success: false, id: id, action: action, partial: action != null, verificationNeeded: true,
+     error: "Rule Machine did not add ${subtype}. An ELSE, END-IF or END-REP left over earlier in the actions can stop it: delete that row, then add ${subtype} again.".toString()]
 }
-Map _nmValidateStructure(Long ruleId, Map renderedState = null) {
-    if (renderedState == null) _nrPage(ruleId, _nrRulePages(ruleId).actions)
-    Map fresh = renderedState == null ? _nrState(ruleId) : renderedState
-    List issues = []
-    if (fresh.inIf == true) issues << 'An IF block remains open'
-    if (fresh.inRepeat == true) issues << 'A repeat block remains open'
-    [success: issues.isEmpty(), structuralIssues: issues, nativeFlags: [inIf: fresh.inIf, inRepeat: fresh.inRepeat]]
+private List _nmPageTexts(Object node) {
+    if (node instanceof Map) return node.values().collectMany { _nmPageTexts(it) }
+    if (node instanceof List) return node.collectMany { _nmPageTexts(it) }
+    node instanceof CharSequence ? [node.toString()] : []
+}
+List _nmBlockNotices(Map nativeState, Object page = null) {
+    List notices = []
+    if (nativeState.inIf == true) notices << 'Rule Machine shows an IF block still open: it needs END-IF'
+    if (nativeState.inRepeat == true) notices << 'Rule Machine shows a repeat still open: it needs END-REP'
+    _nmPageTexts(page).findAll { it.contains('***') }.each {
+        String text = stripAppConfigHtml(it)
+        if (text?.startsWith('***') && text.endsWith('***')) notices << text
+    }
+    notices.unique()
+}
+String _nmBlockHint(Map nativeState) {
+    Map opens = NM_BLOCK_OPENS, rows = NM_BLOCK_ROWS
+    List open = [], stray = []
+    (nativeState.actionList instanceof List ? nativeState.actionList : []).each { id ->
+        def action = _nmEntry(nativeState.actions instanceof Map ? nativeState.actions : [:], id.toString())
+        String method = action instanceof Map ? action.method?.toString() : null
+        if (opens.containsKey(method)) open << opens.get(method)
+        List row = rows.get(method)
+        if (!row) return
+        if (!open || !open.last().startsWith(row[1])) stray << "action ${id} (${row[0]}) has no open ${row[1]} right before it".toString()
+        else if (method == 'getElse') {
+            if (open.last() != row[1]) stray << "action ${id} (ELSE) is a second ELSE in its IF".toString()
+            open.set(open.size() - 1, 'IF with its ELSE')
+        }
+        int closed = method.startsWith('getEnd') || method == 'getUntil' ? open.findLastIndexOf { it.startsWith(row[1]) } : -1
+        if (closed >= 0) open.remove(closed)
+    }
+    stray ? "Hint: ${stray.join('; ')}. Check that the actions still run as meant, and delete or move the row if not.".toString() : null
 }
 private String _nmFailureLogged(Long ruleId, String what, Exception failure, Map saved, List sent) {
     Map before = saved.collectEntries { name, row -> [(name): row.value] }
@@ -5829,9 +6223,10 @@ Map _nmDeleteRow(Long ruleId, String part, Object rowId) {
         List binding = part == 'action' ? _nmTriggerBinding(before.capabstrue, settingsBefore, id) : []
         List requiredRemoved = part == 'action' ? settingsBefore.keySet().findAll { it.endsWith(".${id}".toString()) && !(it in binding) }.toList() :
             [part == 'trigger' ? "tCapab${id}".toString() : "rCapab_${id}".toString()]
+        List warnings = []
         if (part == 'action') {
             _nrStatePatch(ruleId, [delAct: id])
-            _nrPage(ruleId, _nrRulePages(ruleId).actions)
+            warnings = _nmBlockNotices([:], _nrPage(ruleId, _nrRulePages(ruleId).actions).result)
         } else {
             _nrStatePatch(ruleId, [deleteCon: id.toInteger()])
             if (part == 'trigger') _nrHandle(ruleId).selectTriggers()
@@ -5873,7 +6268,7 @@ Map _nmDeleteRow(Long ruleId, String part, Object rowId) {
         boolean verified = deleted && preserved && ordered && cleaned && settingsPreserved && callbackConsumed && referencesPreserved && !unbound
         [success: verified, partial: !verified, deleted: deleted, part: part, id: id,
          settingsVerified: cleaned && settingsPreserved && !unbound, rowsPreserved: preserved, referencesPreserved: referencesPreserved, callbackConsumed: callbackConsumed, removedSettings: removedNames, remainingSettingCount: settingsAfter.size(), verificationNeeded: !verified] +
-            (!unbound ? [:] : [error: "Deleting action ${id} also removed the condition of trigger ${id}, which has the same number, and it could not be put back: ${unbound}. Trigger ${id} may now fire whether or not its condition is true: edit it with its isCondTrig.# and condTrig.# fields to set the condition again.".toString()])
+            (warnings ? [warnings: warnings] : [:]) + (!unbound ? [:] : [error: "Deleting action ${id} also removed the condition of trigger ${id}, which has the same number, and it could not be put back: ${unbound}. Trigger ${id} may now fire whether or not its condition is true: edit it with its isCondTrig.# and condTrig.# fields to set the condition again.".toString()])
     }.call(null)
 }
 Map _nmOrderActions(Long ruleId, List ids) {
@@ -5902,15 +6297,14 @@ Map _nmOrderActions(Long ruleId, List ids) {
     Map after = _nrState(ruleId)
     boolean orderVerified = after.actionList instanceof List && after.actionList.collect { it.toString() } == requested
     boolean retained = actionsHold.call(after)
-    Map structure = _nmValidateStructure(ruleId, after)
-    Map checks = [orderVerified: orderVerified, actionsPreserved: retained, ids: requested, structuralIssues: structure.structuralIssues]
-    if (orderVerified && retained && structure.success) return [success: true, partial: false] + checks + [verificationNeeded: false]
+    Map checks = [orderVerified: orderVerified, actionsPreserved: retained, ids: requested]
+    if (orderVerified && retained) return [success: true, partial: false] + checks + [verificationNeeded: false]
     _nmWriteActionOrder(ruleId, originalActionList)
     Map restored = _nrState(ruleId)
     boolean rolledBack = restored.actionList instanceof List && restored.actionList.collect { it.toString() } == original
     String outcome = rolledBack ? 'the original order was restored' : 'the original order could NOT be restored'
     [success: false, partial: !rolledBack, rolledBack: rolledBack,
-     error: "Action order did not verify (order:${orderVerified}, actions preserved:${retained}, structure:${structure.structuralIssues}); ${outcome}".toString()] + checks + [verificationNeeded: true]
+     error: "Action order did not verify (order:${orderVerified}, actions preserved:${retained}); ${outcome}".toString()] + checks + [verificationNeeded: true]
 }
 private void _nmWriteActionOrder(Long ruleId, List actionList) {
     _nrStatePatch(ruleId, [actionList: actionList])
@@ -5945,39 +6339,14 @@ private List _ndSettings(Long id, Map out = null, boolean ruleMachine = false) {
         setting
     }
 }
-private List _ndBlockIssues(List order, Map actions) {
-    def issues = []
-    def blocks = []
-    order.each { id ->
-        def action = _nmEntry(actions, id.toString())
-        if (!(action instanceof Map)) issues << 'Native action order references a missing action'
-        else {
-            if (action.method == 'getIfThen') blocks << 'if'
-            else if (action.method in ['getRepeat', 'getWhile', 'getUntil', 'getRepeatWhile']) blocks << 'repeat'
-            else if (action.method in ['getElse', 'getElseIf']) {
-                if (!blocks || blocks.last() != 'if') issues << 'Native ELSE has no matching IF'
-            } else if (action.method == 'getEndIf') {
-                if (!blocks || blocks.last() != 'if') issues << 'Native END-IF has no matching IF'
-                else blocks.remove(blocks.size() - 1)
-            } else if (action.method == 'getEndRepeat') {
-                if (!blocks || blocks.last() != 'repeat') issues << 'Native END-REP has no matching REPEAT'
-                else blocks.remove(blocks.size() - 1)
-            }
-        }
-    }
-    if (blocks.contains('if')) issues << 'Native IF block has no END-IF'
-    if (blocks.contains('repeat')) issues << 'Native REPEAT block has no END-REP'
-    issues
-}
-List _ndStructuralIssues(Map nativeState, boolean requiredEnabled) {
+private List _ndExpressionIssues(Map nativeState, boolean requiredEnabled) {
     Closure check = {
         def actions = nativeState.actions instanceof Map ? nativeState.actions : [:]
         def order = nativeState.actionList instanceof List ? nativeState.actionList : []
         def conditions = nativeState.capabsfalse instanceof Map ? nativeState.capabsfalse : [:]
         def expressions = nativeState.eval instanceof Map ? nativeState.eval : [:]
         def expressionIds = []
-        def issues = _ndBlockIssues(order, actions)
-        if (nativeState.inIf == true) issues << 'Native editor has an unfinished IF block'
+        def issues = []
         order.each { id ->
             def action = _nmEntry(actions, id.toString())
             if (action instanceof Map && action.rule != null) expressionIds << action.rule.toString()
@@ -6176,11 +6545,11 @@ private void _ndValidateChange(Object change) {
         if (change.part == 'action') {
             if (!(value.type instanceof String) || !value.type.trim() || !(value.subtype instanceof String) || !value.subtype.trim() || (value.subtype.toLowerCase().contains('wait') && !(value.subtype in ['getWaitEvents', 'getWaitRule']))) throw new IllegalArgumentException('A supported native action type and subtype are required')
             _ndValidateFields(value.get('fields'), ['actType.1', 'actSubType.1'], 'Action selectors must not be repeated')
-            if (value.containsKey('expression') && (!(value.expression instanceof List) || !value.expression || !(value.subtype in ND_EXPRESSION_SUBTYPES))) throw new IllegalArgumentException('Invalid action expression')
+            if (value.containsKey('expression') && (!(value.expression instanceof List) || !value.expression || !(value.subtype in ND_EXPRESSION_SUBTYPES))) throw new IllegalArgumentException("Invalid action expression: send the token list itself, such as expression:[\"2\",\"AND\",\"3\"], on ${ND_EXPRESSION_SUBTYPES.join(', ')} only".toString())
             if (!value.containsKey('id') && value.subtype in ND_EXPRESSION_SUBTYPES && !value.containsKey('expression')) throw new IllegalArgumentException('New expression actions require expression tokens')
             if (value.containsKey('condition')) {
                 _nmId(value.condition)
-                if (value.containsKey('expression') || value.type in ['condActs', 'repeatActs', 'delayActs']) throw new IllegalArgumentException('A simple condition requires an ordinary native action')
+                if (value.containsKey('expression')) throw new IllegalArgumentException('An action takes a simple condition or an expression, not both')
             }
             if (value.subtype == 'getWaitEvents') {
                 if (!(value.events instanceof List) || !value.events || value.events.size() > 16) throw new IllegalArgumentException('Wait events require between 1 and 16 events')
@@ -6256,6 +6625,9 @@ private void _ndDropRow(Map rows, String rowId, String missing) {
     else { rows.predicted.remove(rowId); rows.added-- }
     rows.deleted << rowId
 }
+private boolean _ndCloser(Map change) {
+    change.part == 'terminator' || (change.part == 'action' && change.value.subtype == 'getUntil' && !change.value.containsKey('id'))
+}
 private void _ndPreflight(Long id, List changes, Map marked = null) {
     List inUse = marked?.inUse
     List emptied = (marked?.emptied ?: []).collect { it.toString() }
@@ -6317,7 +6689,7 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
             }
             List named = change.part in ['expression', 'required'] ? value.tokens :
                 (change.part == 'action' ? (value.expression instanceof List ? value.expression : []) + (value.containsKey('condition') ? [value.condition] : []) : [])
-            named.findAll { it != null && it.toString().isInteger() }.each { token -> _ndKnownRow(rows.condition, token.toString(), 'Expression references an unknown condition') }
+            named.findAll { it != null && it.toString().isInteger() }.each { token -> _ndKnownRow(rows.condition, token.toString(), "Expression references an unknown condition: ${token}. Triggers and conditions share one count of IDs; the conditions here are ${((rows.condition.ids + rows.condition.predicted) - rows.condition.deleted).join(', ') ?: 'none'}".toString()) }
             def gone = named.find { it?.toString() in emptied }
             if (gone != null) throw new IllegalArgumentException("${change.part == 'action' ? 'Action' : 'Expression'} names condition ${gone}, whose device is gone, so Rule Machine would mark it broken; name another condition, or give condition ${gone} a device first (earlier in the same batch works)".toString())
             def kept = change.part == 'action' && value.containsKey('id') ? projectedActions.get(value.id.toString()) : null
@@ -6342,6 +6714,7 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
                     } else locals.remove(value.name)
                 }
             }
+            if (id != null && _ndCloser(change)) _nmCloserFits(id, value.subtype, projectedOrder, projectedActions)
             String appended = change.part in ['condition', 'trigger'] && !value.containsKey('id') ? _ndPredictAppend(rows, counters, change.part) : null
             if (change.part in ['action', 'terminator']) {
                 boolean newRow = !value.containsKey('id')
@@ -6405,8 +6778,6 @@ private void _ndPreflight(Long id, List changes, Map marked = null) {
             throw new IllegalArgumentException("changes[${index}]: ${failure.message}".toString())
         }
     }
-    List blockIssues = _ndBlockIssues(projectedOrder, projectedActions)
-    if (blockIssues) throw new IllegalArgumentException(blockIssues.join('; '))
     Closure checkExpressions = {
         Map stored = before.eval instanceof Map ? before.eval : [:]
         List ids = projectedOrder.collect { projectedActions.get(it) }.findAll { it instanceof Map && it.rule != null && !it.containsKey('tokens') }*.rule*.toString()
@@ -6479,8 +6850,9 @@ private Map _ndApply(Long id, List changes, boolean created, Map before = null) 
         ['selectTriggers', pages.actions, pages.primary].unique().each { page -> _ndRender(id, page) }
         def health = _ndRuleHealth(id)
         Map renderedState = _nrState(id) + (health instanceof Map ? health : [:])
-        def structuralIssues = _ndStructuralIssues(renderedState, _nrHandle(id).getSetting('useST') == true)
-        structuralIssues.addAll(_nmValidateStructure(id, renderedState).structuralIssues ?: [])
+        def structuralIssues = _ndExpressionIssues(renderedState, _nrHandle(id).getSetting('useST') == true)
+        List warned = outcomes.findAll { it.part == 'delete' && it.result.part == 'action' }.with { it ? it.last().result.warnings ?: [] : [] }
+        List blockNotices = _nmBlockNotices(renderedState) + (_nmBlockHint(renderedState)?.contains('no open IF') ? warned : [])
         List marked = before != null ? before.rows : (created ? [] : null)
         List added = marked == null ? [] : _ndMarkedNow(id).rows.findAll { row -> !marked.any { it.kind == row.kind && it.id == row.id } }.collect { "${it.kind} ${it.id}".toString() }
         if (added) structuralIssues << "The write adds rows Rule Machine marks broken: ${added.join('; ')}".toString()
@@ -6550,6 +6922,9 @@ private Map _ndApply(Long id, List changes, boolean created, Map before = null) 
         if (created && getAppByAppId(id)?.installed != true) throw new IllegalStateException('Native rule is not installed after Done')
         Map lists = _appStatusLists(subscriptions, jobs)
         Map written = [success: true, ruleId: id, created: created, results: outcomes, broken: false, stopped: stopped, paused: paused, eventSubscriptions: lists.eventSubscriptions, scheduledJobs: lists.scheduledJobs, verification: 'Native persistence, compilation and activation checks passed; verify intended device behavior independently.']
+        if (blockNotices) written.structuralIssues = blockNotices
+        List notes = [blockNotices ? "The rule was saved with its blocks unfinished, as the rule editor allows. Add what is missing with a {part:'terminator'} change, or delete the row left over, before relying on the rule." : null, _nmBlockHint(renderedState)] - null
+        written.putAll(_uiUncheckedNote())
         if (suppressed) written.subscriptionSettle = 'SUPPRESSED: Required Expression is false'
         int budget = _responseSizeLimitBytes() - 3072
         if (_toolResultEnvelopeBytes(written) > budget) {
@@ -6570,6 +6945,7 @@ private Map _ndApply(Long id, List changes, boolean created, Map before = null) 
             written.documentOmitted = true
             written.note = "The changes were written and verified; the rule's document is too large to return with them. Do not send them again: read it one section at a time with hub_set_rule(operation:'read', args:{sections:['actions'], cursor:'', limit:50}) and follow nextCursor. See hub_get_tool_guide(section='set_rule_reference')."
         } else written.document = document
+        if (notes) written.note = (([written.note] - null) + notes).join(' ')
         written
     } catch (Exception failure) {
         Map masked = _nfFailureLogged(id, "hub_set_rule ${created ? 'create' : 'update'} failed for rule ${id}".toString(), failure, writeLock, true, true)
@@ -6707,6 +7083,13 @@ Map toolCreateRuleDocument(Map args) {
         _nrHandle(id).initState()
         _nrHandle(id).updateSetting('origLabel', [type: 'text', value: name])
         _nrHandle(id).updateLabel(name)
+        if (changes.any { _ndCloser(it) }) {
+            try { _ndPreflight(id, changes) }
+            catch (IllegalArgumentException misfit) {
+                _rmForceDeleteApp(id.toInteger())
+                return [success: false, partial: false, error: misfit.message]
+            }
+        }
         _ndApply(id, changes, true)
     } catch (Exception failure) {
         Map masked = _nfFailureLogged(verifiedChild ? id : null, "hub_set_rule create failed for rule ${id} under parent ${parentId}".toString(), failure, null, true, true)
@@ -6737,7 +7120,7 @@ private Map _ndOperationSchema(String operation) {
         required = ['changes']
     } else if (operation == 'form') {
         properties = [steps: [type: 'array', minItems: 1, maxItems: 16, items: [type: 'object', additionalProperties: false,
-            properties: [kind: [type: 'string', enum: ['open', 'submit']], page: [type: 'string'], from: [type: 'string'], expectPage: [type: 'string'], fields: [type: 'object'], activate: [type: 'string']], required: ['kind']]],
+            properties: [kind: [type: 'string', enum: ['open', 'submit']], page: [type: 'string'], from: [type: 'string'], expectPage: [type: 'string'], fields: [type: 'object'], activate: [type: 'string'], confirmation: [type: 'string']], required: ['kind']]],
             optionsFor: [type: 'array', maxItems: 32, items: [type: 'string']], controlsFor: [type: 'array', maxItems: 32, items: [type: 'string'], description: 'controlIds of the final page, exactly as a reply returns them, to return whole when the reply is shortened to fit the response limit (left out only when even they cannot fit; a reply that shortens or drops control titles, short of the minimal reply, says in its note when none matched)']]
         required = ['steps']
     } else throw new IllegalArgumentException('Unknown rule operation; use read, create, update or form')
@@ -6808,16 +7191,16 @@ For large rules, read one section with args:{sections:["settings"],cursor:"",lim
 Writes require confirm=true and a recent hub backup. Automatic pre-edit recovery is enabled by default: an update captures one recovery point for its whole changes batch, and a rule form captures one before its first render and reuses it through that workflow. Recovery metadata is returned as backup, including after partial failure; capture failure stops the requested edit. Rule Machine parent creation/navigation has no existing child configuration to recover; opening the child starts its own protected workflow. hub_set_rule(operation:"update",ruleId,args:{changes:[...]},confirm:true) applies changes in order. hub_set_rule(operation:"create",args:{parentId,name,changes:[...]},confirm:true) creates a Rule-5.1 child under native Rule Machine; parentId is the installed Rule Machine app's id, which hub_list_apps(scope:"instances") lists. A failed creation can leave a native child: inspect returned ruleId and parent before retrying. A partial update can leave preceding changes committed; inspect before resubmitting. An update first reads the same health and, before any backup or write, refuses a rule that is already broken (its own broken() check), naming each marked row by kind and native id (trigger 2), or a rule whose broken flag, compiled state or marked rows cannot be read, with checkErrors saying why: repair broken rows with operation:"form" or in the Hubitat UI. A rule whose page marks rows without being broken (a condition whose device was deleted) is updated: brokenRowsBefore lists the rows marked before the write, and the write fails only if it adds a newly marked row, so it can also repair them. An expression or action that names a condition whose device is gone, or an action edit that keeps its simple condition on one (sent without condition), is refused before any backup. An action change whose action comes back marked or with no label is refused and rolled back, even when it was marked before: its results entry reads {part:"action",result:{success:false,rolledBack:true}}. An action left gated on a marked condition turns the rule's own broken() check true, so move the action to another condition, or repair or delete that condition, first. If that rollback does not verify (result.rolledBack:false in that entry, and the update reads partial:true), read the rule and repair it, or restore the pre-edit backup if one was returned. After a check that follows the writes fails, every change is on the rule: do not send them again, read the rule and repair it or restore the backup.
 
 Each change is {part,value}. Supported parts:
-- condition or trigger: {id?,capability,fields:[{name,type,value}]}. A row Rule Machine's page offers no Done for is refused as incomplete, naming its inputs that hold no value; so is a new wait event.
-- action: {id?,type,subtype,fields:[{name,type,value}],expression?,events?,condition?}. condition is an existing native condition ID for a Simple Conditional Action. An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of a row with no stored type (ELSE, END-IF, END-REP, or an ELSE-IF saved by Rule Machine's page). To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch). On an active rule, pause it first with hub_call_rule(action:'pause') and resume it after the order call, so the new action cannot run outside its block in between.
+- condition or trigger: {id?,capability,fields:[{name,type,value}]}. A row Rule Machine's page offers no Done for is refused as incomplete, naming its inputs that hold no value; so are an action and a new wait event. New triggers and conditions take their IDs from one count, in the order sent: after one trigger in a new rule, the first condition is 2.
+- action: {id?,type,subtype,fields:[{name,type,value}],expression?:["2","AND","3"],events?,condition?}. expression is the token list itself. condition is an existing native condition ID for a Simple Conditional Action; Rule Machine's own list decides which action types can have one (Exit Rule and Delay can). An edit (with id) keeps the action's type and subtype, also for an action added earlier in the same batch; one that changes either is refused before any backup or write, and so is any edit of a row with no stored type (ELSE, END-IF, END-REP, or an ELSE-IF saved by Rule Machine's page). To change them, delete the action and add the new one without id; it is appended last, so move it with order in a later call (order cannot follow new actions in the same batch). On an active rule, pause it first with hub_call_rule(action:'pause') and resume it after the order call, so the new action cannot run outside its block in between.
 - expression: {id,tokens}, id 1 or more; required: {tokens} sets the Required Expression (expression 0, which an expression change refuses). Switched on but left empty, Rule Machine runs the rule as if it had none, and updates are accepted. One left unfinished in the editor keeps the rule from running. An update to a rule with an unfinished expression, the Required Expression or an action's, is refused before any backup or write unless its batch rewrites it (the Required Expression ahead of any action change; an action's expression by its id, anywhere), edits that action with a whole new expression, or deletes the action; the backup that repair takes holds the unfinished rule, so hub_restore_backup refuses it while the rule exists.
 - getWaitEvents actions accept events:[{capability,fields}] (1 through 16 native event rows); an edit preserves the event count. Duration fields remain native typed fields.
-- getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF, Repeat While (repeatActs getWhile, closed by an endRep terminator) and Wait for Expression actions require expression tokens.
+- getWaitRule actions accept expression tokens, with optional native timeout/duration fields. New IF, ELSE-IF, Repeat While (repeatActs getWhile, closed by an endRep terminator), Repeat Until (repeatActs getUntil, which closes the open repeat itself) and Wait for Expression actions require expression tokens.
 - Fields take Rule Machine's stored values, which for some flags are the inverse of what the page shows: Set Private Boolean pvTF.# false sets it True and true sets it False; pause/resume pR.# false pauses and true resumes. Read the rule's page with hub_get_app_config to confirm the wording.
 - Run Custom Action (modeActs getDefinedAction) parameters are cpType1.# (number, decimal or string) with cpVal1.# (text), then cpType2.#, cpVal2.# and so on. For a hub variable, send cpType1.# number or decimal with uVar1.#:true and xVar1.# (its name) instead of cpVal1.#; a string parameter takes no variable. cpVal1.# alone, or with a new cpType1.#, goes back to a value. Number a new action's parameters from 1 without gaps. An edit keeps every parameter it does not name, also when it changes the command, and uses the stored numbers, which start at 2 for some actions made in Rule Machine's page; a parameter it adds takes the next number, 1 when the action has none. To delete a parameter, open the action with operation:"form" and submit its number in delParam.
 - A Certain Time trigger's atTime# keeps only the time of day, so it runs every day whatever date the value carries. For one date, add date#:true and atDate#:"yyyy-MM-dd" (trigger capability "Certain Time (and optional date)").
 - variable: {operation:create|set|delete,name,type?,value?}. Rule Machine decides which names it takes. Create types: integer,bigdecimal,boolean,string,datetime. DateTime uses native ISO text, e.g. 2026-01-01T12:30:00.000-0500; native date-only/time-only sentinels are accepted.
-- terminator: {subtype:endIf|else|endRep}.
+- terminator: {subtype:endIf|else|endRep}, closing the innermost open block first; an IF takes one ELSE. A rule with an unfinished block is saved, as in the rule editor: structuralIssues and note in the result say what is left open or left over.
 - delete: {part:action|condition|trigger,id}; a condition still in use (Rule Machine lists it, a ticked Conditional Trigger, the Required Expression, an IF or wait expression or a conditional action uses it) must be detached first. Detaching and deleting can share a batch. Delete actions this way, not with Rule Machine's own delete button through operation:"form": that button also removes the isCondTrig and condTrig fields, the condition, of the trigger with the action's number, and only this change puts them back.
 - order: {ids:[native action IDs]}; a complete exact permutation is required.
 - A Button Rule takes conditions and actions like any rule. Its trigger 1 is its own button, which an update refuses to edit or delete, and it has no Required Expression (use an IF action). Its first condition is also number 1.
@@ -6832,15 +7215,15 @@ A read and a write's per-change results mask secrets as hub_get_rule does (a cre
 
 hub_set_rule(operation:"form",ruleId,args:{steps:[{kind:"open"}]},confirm:true) operates an enabled Rule-5.1 or Button Rule-5.1 rule, or its Rule Machine parent; hub_set_native_app(operation:"form",appId,...) runs the same steps, with the same keys, on any other classic app. Read action variants, input names and option values from the returned forms instead of guessing them. Even open renders execute app code and can change state or cause side effects. An open's optional page names a registered native page, and from names the page that links to it, so a sub-page opened directly offers its Done back to that parent. Follow returned controls for page parameters and breadcrumbs. A create_child control creates the parent's native child type, returns createdAppId and closes the parent context; open the child separately to configure it. Apps are deleted with hub_delete_native_app.
 
-Submit with {kind:"submit",expectPage:"last returned page",fields:{"native field name":value},activate:"returned controlId"}; without activate it saves the fields and refreshes the page. Control IDs tell apart native buttons that share a name, such as editing and deleting the same variable. Same-named buttons that differ only in title are one control titled with both: Rule Machine's 'Cancel editing Action / Done editing Action' closes the editor and keeps what was submitted. Form results mask the page much as hub_get_app_config does. With Hide passwords and credentials on (the default), password-typed fields and, outside a Rule Machine rule or Button Rule, text or number fields whose names look like credentials (API keys, tokens, passwords, PINs, lock codes) read the same marker (a toggle or picker reads as stored), and so do, in field values (not a choice field's option keys, which are sent back as they are), option and device labels, control titles, messages, unsupported entries and a failed step's error, a credential-named URL parameter, a URL's user:password@ password, a lock-code action's parameters (outside their own fields, those of four or more digits), a rule's credential-named local variable values and the stored value of any such field, on this page or another of the app's pages, wherever else the page prints it (a value under four characters only where it stands as a whole word, and a local's value that short not at all); with it off they read as stored, except for a per-client token. Unlike hub_get_app_config, a form does not search the page text for App Status values other than a rule's locals. Access tokens, an accessToken local's value included, follow Hide access tokens. A field whose value carries a marker has redacted:true. When a rule's local variables cannot be read the form still returns, and localVariablesError says their values are not masked in the page text. A field value that contains a marker, whole or inside a URL, is refused: send the real value, or omit the field to keep the stored one. A page with both a next page and a done page renders its Done as the _action_done control, which the hub answers by saving the page and rendering that same page again. An app without pages also shows the hub's default fields, label (the app's name) and mode[mode] (a list of mode IDs from its options), and a page's own label and mode elements are the same two fields; the hub does not always keep the label posted with mode[mode], so after such a submit the label is checked and posted again on its own when the hub put back an older one (labelRestored). Native enum keys, device IDs, booleans and single/multiple cardinality are checked before the request. A file-text input takes the file's text, not a path. Each submit posts the supplied settings and, as the browser does, the shown default of every other input with no stored value; a password's default is never posted, and page code can still change its own settings. args.optionsFor:["field name"] expands a device field's choices on the final returned page and, on a compact page, keeps any named field's whole option list. args.controlsFor:["controlId"] keeps each named control whole (its full title, kind and flags) in a reply shortened to fit the response limit.
+Submit with {kind:"submit",expectPage:"last returned page",fields:{"native field name":value},activate:"returned controlId"}; without activate it saves the fields and refreshes the page. Plain buttons are listed in buttons as {title:[controlIds]}, everything else in controls. A control with a confirmation is one the hub asks the user about first: show the user that text, get their OK, then activate it with the step's confirmation set to that exact text; without it the press is refused. Control IDs tell apart native buttons that share a name, such as editing and deleting the same variable. Same-named buttons that differ only in title are one control titled with both: Rule Machine's 'Cancel editing Action / Done editing Action' closes the editor and keeps what was submitted. Form results mask the page much as hub_get_app_config does. With Hide passwords and credentials on (the default), password-typed fields and, outside a Rule Machine rule or Button Rule, text or number fields whose names look like credentials (API keys, tokens, passwords, PINs, lock codes) read the same marker (a toggle or picker reads as stored), and so do, in field values (not a choice field's option keys, which are sent back as they are), option and device labels, control titles, messages, unsupported entries and a failed step's error, a credential-named URL parameter, a URL's user:password@ password, a lock-code action's parameters (outside their own fields, those of four or more digits), a rule's credential-named local variable values and the stored value of any such field, on this page or another of the app's pages, wherever else the page prints it (a value under four characters only where it stands as a whole word, and a local's value that short not at all); with it off they read as stored, except for a per-client token. Unlike hub_get_app_config, a form does not search the page text for App Status values other than a rule's locals. Access tokens, an accessToken local's value included, follow Hide access tokens. A field whose value carries a marker has redacted:true. When a rule's local variables cannot be read the form still returns, and localVariablesError says their values are not masked in the page text. A field value that contains a marker, whole or inside a URL, is refused: send the real value, or omit the field to keep the stored one. A page with both a next page and a done page renders its Done as the _action_done control, which the hub answers by saving the page and rendering that same page again. An app without pages also shows the hub's default fields, label (the app's name) and mode[mode] (a list of mode IDs from its options), and a page's own label and mode elements are the same two fields; the hub does not always keep the label posted with mode[mode], so after such a submit the label is checked and posted again on its own when the hub put back an older one (labelRestored). A value the page's own control cannot hold (a choice or device it does not offer, text in a number box, a list where it takes one value) is refused before the request. Required fields and a number's limits are checked when the page checks them, only when a step leaves the page (Done, Next, Back or a sub-page link), so an out-of-range number can be saved by a step that stays. The rules come from the hub's own page; pageChecksNote says when they could not be read and the values went unchecked. A file-text input takes the file's text, not a path. Each submit posts the supplied settings and, as the browser does, the shown default of every other input with no stored value; a password's default is never posted, and page code can still change its own settings. args.optionsFor:["field name"] expands a device field's choices on the final returned page and, on a compact page, keeps any named field's whole option list. args.controlsFor:["controlId"] keeps each named control whole (its full title, kind and flags) in a reply shortened to fit the response limit.
 
 A batch holds 1 through 16 steps, each using the form the step before it returned, so dependent fields require another submit after they appear. A button handler runs before its step's fields are saved, as in the browser: submit the fields it needs in an earlier step. A button without submitOnChange reloads and needs a separate field submission.
 
 The context expires after five minutes or an app reload and keeps no messages or option labels, and of field values only the app's label and each input's default; all callers' contexts together are limited to 96 KiB and eight caller workflows, and a page that would pass that is not kept either but runs for the rest of its call, as a page too large to keep does: its step has retained:false, and when it is the last page the result has oversizedNote and notRetained with full:true, the reason (which limit), the page's field and control counts and bytes, and cachedBytes and cachedCallers (the other callers' kept pages), and the page is put in compact form only as far as the response limit needs. A full cache first gives up the kept pages of apps deleted since; a revoked client token's kept page goes with it. A page with more than 256 fields or controls, or whose kept descriptors would pass 24 KiB, still runs for the rest of the call that returned it but is not kept for a later call: its step in completed has retained:false, and when it is the last page the result has notRetained (the reason and the counts), compact:true and oversizedNote (in the minimal reply, its text ends responseLimitNote instead), and no closed:true, since the form did not close. Send the open, the submits and the Done (or Dones) that save such a page in one call; a call holds at most 16 steps, so a larger change goes in several such calls, each with its own open and Dones. A later submit is refused and says why.
 
-A reply that would pass the response limit is shortened rather than replaced, so completed always arrives, with remainingSteps when an error stopped the steps. A reply with a page says what it left out in oversizedNote for a page not kept between calls, otherwise in responseLimitNote; the minimal reply, the last step, always says it in responseLimitNote. A reply without a page first gives the defaults reports as counts, then, as far as it must, cuts a long note or error in the middle, marking the cut in that text, before it becomes the minimal reply. compact:true means fields without descriptions and controls with only what using them needs; on its own it does not mean the page was dropped (notRetained does). A shortened reply can give optionCount in place of an option list of more than 32 entries (a field named in optionsFor keeps its list), valueLength in place of a long text value or a download-only file's content (which also has supported:false), defaultsPostedCount and defaultsNotPostedCount in place of the defaults reports, a page title over 360 characters and control titles cut in the middle, and controlIds (a list) in place of the controls; a control named in controlsFor keeps its title, kind and flags, and the page title is left out (page has only its name) before a named control is. A control title shows a button's state only where the app puts it there, as Room Lighting's per-mode activation buttons do at its end. When titles are cut or missing, open the page again with the controls you need named in controlsFor (at most 32, matching a reply's controlIds exactly) and read them before pressing any; when even those cannot fit, name fewer, or change the page in the hub's own UI. A reply that shortens or drops control titles, short of the minimal reply, says in its note when none of the named controlIds is on the page. For a button that switches a setting its title does not show, change that setting in the hub's own UI.
+A reply that would pass the response limit is shortened rather than replaced, so completed always arrives, with remainingSteps when an error stopped the steps. A reply with a page says what it left out in oversizedNote for a page not kept between calls, otherwise in responseLimitNote; the minimal reply, the last step, always says it in responseLimitNote. A reply without a page first gives the defaults reports as counts, then, as far as it must, cuts a long note or error in the middle, marking the cut in that text, before it becomes the minimal reply. compact:true means fields without descriptions; on its own it does not mean the page was dropped (notRetained does). A shortened reply can give optionCount in place of an option list of more than 32 entries (a field named in optionsFor keeps its list), valueLength in place of a long text value or a download-only file's content (which also has supported:false), defaultsPostedCount and defaultsNotPostedCount in place of the defaults reports, a page title over 360 characters and control titles cut in the middle, and controlIds (a list) in place of the controls; a control named in controlsFor keeps its title, kind and flags, and the page title is left out (page has only its name) before a named control is. A control title shows a button's state only where the app puts it there, as Room Lighting's per-mode activation buttons do at its end. When titles are cut or missing, open the page again with the controls you need named in controlsFor (at most 32, matching a reply's controlIds exactly) and read them before pressing any; when even those cannot fit, name fewer, or change the page in the hub's own UI. A reply that shortens or drops control titles, short of the minimal reply, says in its note when none of the named controlIds is on the page. For a button that switches a setting its title does not show, change that setting in the hub's own UI.
 
-Opening another app replaces only that caller's context; reopen the previous app before submitting it again. A form submit (not a local link, which writes nothing), a native app update, a hub_set_native_app create (on the parent it creates under), a Button Rule creation that writes to the app, a rule document update or a restore drops every caller's context of that app (a submit then keeps the page it returns for its own caller); a hub variable create, rename, delete or Hub Mesh link made with hub_create_variable, hub_set_variable newName or meshSourceName, or hub_delete_variable, and a mode create, rename or delete made with hub_manage_mode, drop every caller's context of every app, since a variable or mode selector on any page lists them. A submit with no context left is refused with reopenRequired:true: open the page again. A create, rename or delete made any other way (the hub's own UI, another app) drops nothing. expectPage guards the caller's latest context, not edits in a browser, so avoid editing concurrently. After an error, completed operations stay and the last can be uncertain: inspect the app and reopen instead of replaying buttons. When an error stops the steps, partial says whether any step was attempted (an open included), reopenRequired:true means open the page again before submitting, and reopenRequired:false means no step was attempted and the kept page is still kept, so correct the submit and send it again. A call refused before its steps start (a bad argument, a disabled or protected app, or another operation already running for this caller or on this app) has neither field and changed nothing. defaultsNotPosted lists each rejected default as its name and reason, once per distinct pair. Terminal navigation closes the context without following redirects; a local link or script navigation to the same app or its direct child returns navigatedAppId and navigatedPage with closed:true, to open separately. No script is evaluated: app JavaScript, custom HTML inputs, external links and other unsupported browser controls are listed in unsupported. Success means the native form operation returned, not that the app's intended runtime behavior was independently verified.'''
+Opening another app replaces only that caller's context; reopen the previous app before submitting it again. A form submit, a native app update, a hub_set_native_app create (on the parent it creates under), a Button Rule creation that writes to the app, a rule document update or a restore drops every caller's context of that app (a submit then keeps the page it returns for its own caller); a hub variable create, rename, delete or Hub Mesh link made with hub_create_variable, hub_set_variable newName or meshSourceName, or hub_delete_variable, and a mode create, rename or delete made with hub_manage_mode, drop every caller's context of every app, since a variable or mode selector on any page lists them. A submit with no context left is refused with reopenRequired:true: open the page again. A create, rename or delete made any other way (the hub's own UI, another app) drops nothing. expectPage guards the caller's latest context, not edits in a browser, so avoid editing concurrently. After an error, completed operations stay and the last can be uncertain: inspect the app and reopen instead of replaying buttons. When an error stops the steps, partial says whether any step was attempted (an open included), reopenRequired:true means open the page again before submitting, and reopenRequired:false means no step was attempted and the kept page is still kept, so correct the submit and send it again. A call refused before its steps start (a bad argument, a disabled or protected app, or another operation already running for this caller or on this app) has neither field and changed nothing. defaultsNotPosted lists each rejected default as its name and reason, once per distinct pair. Terminal navigation closes the context without following redirects. childApps lists the app's children (appId and label): open one with its own appId instead of following a link on the page. A press that makes a child app returns its createdAppId. No script is evaluated: app JavaScript, links to other sites and other browser-only controls are listed in unsupported as {label, reason}, label being the page's own words. A link or input box that an app writes into its own text shows only as text in messages; hub_get_app_config(includeHtml:true) returns the HTML. Success means the native form operation returned, not that the app's intended runtime behavior was independently verified.'''
 }
 private String _nfEncode(Object value) { java.net.URLEncoder.encode(value == null ? '' : value.toString(), 'UTF-8') }
 private String _nfBody(Map values) { values.collect { key, value -> "${_nfEncode(key)}=${_nfEncode(value)}" }.join('&') }
@@ -6901,90 +7284,79 @@ private List _nfOptions(Object options) {
     }
     null
 }
-private Map _nfAttrs(String html) {
-    Map attrs = [:]
-    def matches = html =~ /([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/
-    while (matches.find()) attrs.put(matches.group(1).toLowerCase(), _nfEntities(matches.group(2) != null ? matches.group(2) : matches.group(3)))
-    attrs
+private Map _nfButtonMarks() {
+    String drawn = buttonLink('@name@', '@text@', '@class@', '@state@', '@title@', '@size@')
+    String asked = buttonLinkWithConfirm('@name@', '@text@', '@ask@')
+    int name = drawn.indexOf('@name@'), text = drawn.indexOf('@text@')
+    Closure click = { String html -> int call = html.indexOf('(this)'); html.substring(html.lastIndexOf(' ', call) + 1, call + 6) }
+    [named: drawn.substring(name + 6, drawn.indexOf('>', name) + 1), end: drawn.substring(drawn.lastIndexOf('<'), drawn.lastIndexOf('@name@')),
+     tagEnd: drawn.substring(text - 2, text), click: click(drawn), askClick: click(asked),
+     state: _nfMarkBefore(drawn, '@state@'), title: _nfMarkBefore(drawn, '@title@'), ask: _nfMarkBefore(asked, '@ask@'),
+     label: _nfMarkBefore(buttonLinkDisabled('@text@', '@label@', '@title@'), '@label@')]
 }
-private Map _nfLocalPath(String path) {
-    def match = path =~ /^\/installedapp\/configure\/([1-9][0-9]*)\/([A-Za-z_][A-Za-z0-9_.-]*)\?resetScroll=true$/
-    match.matches() && match.group(1).isLong() ? [appId: match.group(1).toLong(), page: match.group(2)] : null
+private String _nfMarkBefore(String drawn, String placeholder) {
+    String before = drawn.substring(0, drawn.indexOf(placeholder))
+    before.substring(before.lastIndexOf(' ') + 1)
 }
-private Map _nfLocalNavigation(String html) {
-    def match = html =~ /(?s)^\s*<script>\s*\{\s*window\.open\('\/installedapp\/configure\/([1-9][0-9]*)\/([A-Za-z_][A-Za-z0-9_.-]*)\?resetScroll=true',\s*'_self'\)\s*;?\s*\}\s*<\/script>\s*$/
-    match.matches() && match.group(1).isLong() ? [appId: match.group(1).toLong(), page: match.group(2)] : null
+private int _nfMarkAt(String html, String mark, int from = 0) {
+    int at = html.indexOf(mark, from), other = html.indexOf(mark.replace("'", '"'), from)
+    at < 0 || (other >= 0 && other < at) ? other : at
 }
-private void _nfNavigationTargets(Object node, List targets) {
-    if (node instanceof List) { node.each { _nfNavigationTargets(it, targets) }; return }
-    if (!(node instanceof Map)) return
-    if (node.element == 'paragraph') ['title', 'description', 'text'].each { key ->
-        def value = node[key]
-        Map target = value instanceof String ? _nfLocalNavigation(value) : null
-        if (target) targets << target
-    }
-    ['sections', 'input', 'body', 'children'].each { key ->
-        if (node[key] instanceof Map || node[key] instanceof List) _nfNavigationTargets(node[key], targets)
-    }
-}
-private Map _nfNavigation(Long sourceId, Map model) {
-    List targets = []
-    _nfNavigationTargets(model.configPage, targets)
-    if (!targets) return null
-    if (model.app?.id?.toString() != sourceId.toString()) throw new IllegalStateException('Native navigation response does not identify the requested app')
-    if (targets.unique().size() != 1) throw new IllegalStateException('Native form returned ambiguous app navigation')
-    _nfVerifyNavigation(sourceId, targets[0])
-}
-private Map _nfVerifyNavigation(Long sourceId, Map target) {
-    def nativeApp = getAppByAppId(target.appId as Long)
-    if (nativeApp?.id?.toString() != target.appId.toString() || nativeApp.disabled == true ||
-        (target.appId != sourceId && nativeApp.parentAppId?.toString() != sourceId.toString())) {
-        throw new IllegalStateException('Native navigation target must be the enabled app or its direct child')
-    }
-    _requireUnprotectedAppMutation(target.appId, 'open native form navigation')
-    target
+private String _nfMarked(String tag, String mark) {
+    int at = tag.lastIndexOf(mark)
+    if (at < 0) return null
+    int from = at + mark.length(), to = tag.indexOf(mark.substring(mark.length() - 1), from)
+    _nfEntities(tag.substring(from, to < 0 ? tag.length() : to))
 }
 private void _nfHtml(String html, Map controls, List unsupported) {
-    def inputs = html =~ /(?is)<input\b[^>]*>/
-    List buttons = []
-    while (inputs.find()) {
-        Map attrs = _nfAttrs(inputs.group())
-        if (attrs.type == 'hidden' && attrs.name?.endsWith('.type') && attrs.value == 'button') {
-            buttons << [name: attrs.name[0..-6], end: inputs.end()]
-        } else if (attrs.type != 'hidden') unsupported << 'Custom HTML input'
-    }
-    buttons.eachWithIndex { button, index ->
-        String fragment = html.substring(button.end as int, index + 1 < buttons.size() ? buttons[index + 1].end as int : html.length())
-        def click = fragment =~ /(?is)<(a|div|button)\b([^>]*\bonclick\s*=\s*(?:"[^"]*"|'[^']*')[^>]*)>(.*?)<\/\1>/
-        boolean found = false
-        while (click.find() && !found) {
-            Map attrs = _nfAttrs(click.group(2))
-            boolean known = attrs.onclick?.trim() ==~ /buttonClick\(this\)\s*;?\s*(?:return false;?)?/
-            def hidden = fragment =~ /(?is)<input\b[^>]*>/
-            boolean paired = false
-            while (hidden.find()) {
-                Map input = _nfAttrs(hidden.group())
-                if (input.type == 'hidden' && input.name == "settings[${button.name}]") paired = true
-            }
-            if (known && paired) {
-                Map control = [name: button.name, kind: 'button', title: attrs['aria-label'] ?: attrs.title ?: _nfText(click.group(3)), disabled: attrs.containsKey('disabled') || (click.group(2) =~ /(?i)(?:^|\s)disabled(?:\s|$)/).find(),
-                               stateAttribute: attrs['data-stateattribute'], submitOnChange: (attrs.get('class') ?: '').tokenize().contains('submitOnChange')]
-                if (attrs['data-confirm']) control.confirmation = attrs['data-confirm']
-                _nfControl(controls, control)
-                found = true
-            }
+    Map hubMarks = nfHubMarks ?: (nfHubMarks = _nfButtonMarks())
+    Map doubled = hubMarks.collectEntries { key, mark -> [(key): mark.replace("'", '"')] }
+    int known = 0
+    int at = _nfMarkAt(html, hubMarks.named)
+    while (at >= 0) {
+        int next = _nfMarkAt(html, hubMarks.named, at + 1)
+        boolean twice = html.startsWith(doubled.named, at)
+        Map marks = twice ? doubled : hubMarks
+        String name = html.substring(html.lastIndexOf(twice ? '"' : "'", at - 1) + 1, at)
+        String drawn = html.substring(at + marks.named.length(), next < 0 ? html.length() : next)
+        int end = drawn.indexOf("${marks.end}${name}]".toString())
+        if (end >= 0) drawn = drawn.substring(0, end)
+        int asked = _nfMarkAt(drawn, hubMarks.askClick), click = asked < 0 ? _nfMarkAt(drawn, hubMarks.click) : asked
+        boolean asks = asked >= 0
+        if (name && end >= 0 && click >= 0) {
+            int tagEnd = drawn.indexOf(marks.tagEnd, click)
+            String tag = tagEnd < 0 ? drawn : drawn.substring(0, tagEnd)
+            Map control = [name: _nfEntities(name), kind: 'button', title: _nfMarked(tag, marks.label) ?: _nfMarked(tag, marks.title) ?: _nfText(drawn), stateAttribute: _nfMarked(tag, marks.state), disabled: false, submitOnChange: tag.contains('submitOnChange')]
+            if (asks) control.confirmation = _nfMarked(tag, marks.ask) ?: 'Are you sure?'
+            _nfControl(controls, control)
+            known++
+        } else {
+            unsupported << [label: _nfMarked(drawn, marks.label) ?: _nfMarked(drawn, marks.title) ?: (end >= 0 ? _nfText(drawn) : null) ?: _nfEntities(name),
+                            reason: "This button only runs the page's own script in a browser. hub_get_app_config(includeHtml=true) shows what the script does."]
+            if (end >= 0) known += drawn.count('onclick=')
         }
-        if (!found) unsupported << "Unrecognized HTML button: ${button.name}"
+        at = next
     }
-    if (html =~ /(?is)<script\b|\bonclick\s*=\s*["'](?!buttonClick\(this\))/) unsupported << 'Custom browser script'
-    def links = html =~ /(?is)<a\b([^>]*)>(.*?)<\/a>/
-    while (links.find()) {
-        Map attrs = _nfAttrs(links.group(1))
-        Map target = attrs.href instanceof String ? _nfLocalPath(attrs.href) : null
-        if (target && !attrs.onclick) _nfControl(controls, [name: '_native_app', value: target.appId.toString(),
-            stateAttribute: target.page, page: target.page, kind: 'local_app', title: _nfText(links.group(2))])
-        else if (attrs.href && attrs.href != '#') unsupported << 'HTML navigation link'
+    if (html.contains('<script') || html.count('onclick=') > known) unsupported << [label: 'Page script', reason: 'The page has a script that only runs in a browser.']
+}
+Map _nfGroupButtons(Map reply) {
+    if (!(reply.controls instanceof List)) return reply
+    Map buttons = [:]
+    List others = []
+    reply.controls.each { Map control ->
+        if (control.size() > 2) { others << control; return }
+        String title = (_redactsAccessTokens() ? _redactAccessTokens(control.title) : control.title) ?: ''
+        if (!buttons.containsKey(title)) buttons.put(title, [])
+        buttons.get(title) << control.controlId
     }
+    reply.controls = others
+    if (buttons) reply.buttons = buttons
+    if (others.any { it.confirmation }) reply.confirmationNote = "The hub asks the user before it presses a control that has a confirmation. You MUST show the user that confirmation text and get their OK before you activate it, then pass the text as the step's confirmation."
+    reply
+}
+private Long _nfNewChild(Map context, Map model) {
+    List made = (model.childApps ?: [])*.id*.toString() - context.children
+    made.size() == 1 ? made[0].toLong() : null
 }
 private void _nfControl(Map controls, Map control) {
     String key = [control.name, control.value ?: '', control.stateAttribute ?: ''].collect { _nfEncode(it) }.join('|')
@@ -7071,9 +7443,9 @@ private void _nfWalk(Object node, Map fields, Map controls, List messages, List 
             String name = "_action_href_${node.name ?: 'name'}|${node.page}|${position + 1}"
             _nfControl(controls, [name: name, kind: 'href', title: _nfText(node.title), page: node.page.toString(),
                                   value: '', params: node.params instanceof Map ? node.params : null])
-        } else unsupported << "Navigation requires a browser: ${_nfText(node.title)}"
+        } else unsupported << [label: _nfText(node.title), reason: 'This link opens in a browser.']
     } else if (node.element && !(node.element in ['paragraph', 'section', 'input'])) {
-        unsupported << "Native element: ${node.element}"
+        unsupported << [label: node.element.toString(), reason: 'A form cannot drive this page element.']
     }
     ['title', 'description', 'text'].each { key ->
         def value = node[key]
@@ -7088,7 +7460,8 @@ private boolean _nfRuleMachine(Map model) {
     def type = model?.app?.appType instanceof Map ? model.app.appType : [:]
     [type.name, model?.app?.name].any { _rmIsRuleAppType(type.namespace, it) }
 }
-Map _nfContext(Long id, Map model, String from = null, Map earlier = null) {
+private Map _nfContext(Long id, Map model, String from = null, Map earlier = null) {
+    if (!nfHubMarks) nfHubMarks = _nfButtonMarks()
     Closure body = { wrapped ->
     if (model.app?.id?.toString() != id.toString() || !(model.configPage instanceof Map)) throw new IllegalStateException('Native response does not identify the requested app and classic form')
     Map page = model.configPage
@@ -7106,7 +7479,7 @@ Map _nfContext(Long id, Map model, String from = null, Map earlier = null) {
     else if (page.nextPage && page.donePage) _nfControl(controls, [name: '_action_done', value: 'Done', kind: 'navigation', title: 'Done'])
     else if (trail != '%5B%5D') _nfControl(controls, [name: '_action_previous', value: 'Done', kind: 'navigation', title: 'Done (previous page)'])
     if (model.cancelButton) _nfControl(controls, [name: '_action_update', value: 'Cancel', kind: 'navigation', title: 'Cancel'])
-    if (model.removeButton) unsupported << 'Remove app: use the dedicated native-app deletion tool'
+    if (model.removeButton) unsupported << [label: 'Remove', reason: 'Use hub_delete_native_app.']
     Map envelope = [id: id.toString(), currentPage: page.name ?: '', pageBreadcrumbs: trail]
     ['returnPath', 'referrer', 'url', 'formAction'].each { key -> if (model.containsKey(key)) envelope[key] = model[key] }
     ['nextPage', 'donePage'].each { key -> if (page[key]) envelope[key] = page[key] }
@@ -7115,7 +7488,7 @@ Map _nfContext(Long id, Map model, String from = null, Map earlier = null) {
     if (model.app.containsKey('version')) envelope.version = model.app.version
     if (model.cancelButton != null) envelope._cancellable = model.cancelButton
     if (model.paramsForPage instanceof Map) envelope.paramsForPage = _nfEncode(groovy.json.JsonOutput.toJson(model.paramsForPage))
-    Map context = [appId: id, page: [name: page.name ?: '', title: _nfText(page.title)], fields: fields, controls: controls, messages: messages.unique(),
+    Map context = [appId: id, children: (model.childApps ?: [])*.id*.toString(), childApps: (model.childApps ?: []).collect { [appId: it.id, label: _nfText(it.label ?: it.name)] }, page: [name: page.name ?: '', title: _nfText(page.title)], fields: fields, controls: controls, messages: messages.unique(),
                    unsupported: unsupported.unique(), envelope: envelope, expires: now() + 300000L, ruleMachine: _nfRuleMachine(model),
                    lock: _nfPageLock(model.settings, earlier)]
     if (model.settings instanceof Map) _appConfigStoredSecrets(model.settings.findAll { k, v -> fields.containsKey(k?.toString()) }, fields.collectEntries { k, f -> [(k): f.type] }, context.lock.texts, context.ruleMachine)
@@ -7139,7 +7512,7 @@ private Map _nfCache(String key, Map context) {
     if (info.get('fields') > 256 || info.controls > 256) return _nfNotRetained(key, context, [reason: 'more than 256 fields or controls'] + info)
     String label = context.get('fields').get('label')?.value?.toString() ?: ''
     Map texts = (context.lock?.texts ?: [:]).findAll { text, marker -> label.contains(text.toString()) }
-    Map cached = [appId: context.appId, page: [name: context.page.name], envelope: context.envelope, expires: context.expires,
+    Map cached = [appId: context.appId, children: context.children, page: [name: context.page.name], envelope: context.envelope, expires: context.expires,
                   fields: [:], controls: [:], backup: context.backup] + (context.lock?.codes || texts ? [lock: [names: [], codes: context.lock.codes, texts: texts]] : [:])
     context.get('fields').each { name, field ->
         Map descriptor = field.findAll { k, v -> v != null && (v != false || k == 'defaultValue') && k in ['type', 'multiple', 'required', 'device', 'disabled', 'present', 'capability', 'ignore', 'range', 'min', 'max', 'step', 'pattern', 'defaultValue', 'appField', 'sidecars', 'navProblem'] }
@@ -7149,7 +7522,7 @@ private Map _nfCache(String key, Map context) {
         cached.get('fields').put(name, descriptor)
     }
     context.controls.each { id, control ->
-        cached.controls.put(id, control.findAll { k, v -> v != null && v != false && !(k == 'kind' && v == 'button') && k in ['kind', 'submitOnChange', 'params', 'disabled', 'page'] })
+        cached.controls.put(id, control.findAll { k, v -> v != null && v != false && !(k == 'kind' && v == 'button') && k in ['kind', 'submitOnChange', 'params', 'disabled', 'page', 'confirmation'] })
     }
     int size = groovy.json.JsonOutput.toJson(cached).getBytes('UTF-8').length
     if (size > 24576) return _nfNotRetained(key, context, [reason: 'execution descriptors over 24 KiB'] + info + [bytes: size])
@@ -7230,8 +7603,8 @@ private String _nfValue(Map field, Object value) {
         value = field.multiple ? ids : (ids.size() == 1 ? ids[0] : ids)
     }
     Map descriptor = [:] + field
-    descriptor.optionKeys = field.containsKey('optionKeys') ? field.optionKeys : (field.options == null ? null : field.options*.value)
-    _nrValidateInput(descriptor, value, true)
+    if (!field.containsKey('optionKeys') && field.options != null) descriptor.optionKeys = field.options*.value
+    _nrValidateInput(descriptor, value)
     List values = value instanceof List ? value : [value]
     if (field.device) return values.collect { it.toString() }.join(',')
     if (field.multiple) return groovy.json.JsonOutput.toJson(values.collect { it.toString() })
@@ -7243,7 +7616,7 @@ private String _nfValue(Map field, Object value) {
     }
     value.toString()
 }
-Map _nfPublic(Map context, List optionsFor) {
+private Map _nfPublic(Map context, List optionsFor) {
     List fields = context.get('fields').values().collect { field ->
         Map result = [:] + field
         ['device', 'ignore', 'capability', 'present', 'defaultValue', 'appField', 'sidecars', 'navProblem'].each { result.remove(it) }
@@ -7255,8 +7628,13 @@ Map _nfPublic(Map context, List optionsFor) {
         result
     }
     [page: context.page, fields: fields, controls: context.controls.values().collect { control ->
-        control.findAll { key, value -> !(key in ['params', 'stateAttribute']) }
-    }, messages: context.messages, unsupported: context.unsupported]
+        Map out = [controlId: control.controlId, title: control.title]
+        if (control.kind != 'button') out.kind = control.kind
+        else if (!control.submitOnChange) out.submitOnChange = false
+        ['page', 'confirmation'].each { key -> if (control[key]) out[key] = control[key] }
+        if (control.disabled) out.disabled = true
+        out
+    }, messages: context.messages, unsupported: context.unsupported] + (context.childApps ? [childApps: context.childApps] : [:])
 }
 void _nfLocalSecrets(Long id, Map hidden) {
     def locals = _nrHandle(id).getAllLocalVars()
@@ -7353,28 +7731,19 @@ private Map _nfMaskPage(Map pub, Map pageMask) {
         if (out.options instanceof List) out.options = out.options.collect { it instanceof Map ? it + _ruleSecretsMasked([label: it.label], mask) : it }
         out
     })
-    pub.controls = pub.controls.collect { scrub(it, ['title', 'confirmation']) }
+    pub.controls = pub.controls.collect { scrub(it, ['title']) }
+    if (pub.childApps) pub.childApps = pub.childApps.collect { it + _ruleSecretsMasked([label: it.label], mask) }
     pub.page = scrub(pub.page, ['title'])
     pub.messages = _ruleSecretsMasked(pub.messages, _ruleLockOnPage(mask, [pub.get('fields')*.name, pub.messages]))
     pub.unsupported = _ruleSecretsMasked(pub.unsupported, mask)
     pub
 }
-private Map _nfOversizedReply(Map pub, Map notRetained, List optionsFor, List controlsFor) {
+private Map _nfOversizedReply(Map pub, Map notRetained, List optionsFor) {
     if (!notRetained) return pub
     String note = "${notRetained.full ? 'The shared form cache is full, so this page is not kept between calls and' : 'This page is too large to keep between calls, so it'} ran within this call only. To change it: ${_nfOneCallAdvice()}".toString()
-    notRetained.full ? pub + [notRetained: notRetained, oversizedNote: note] : _nfCompactPage(pub, optionsFor, controlsFor) + [notRetained: notRetained, compact: true, oversizedNote: note]
+    notRetained.full ? pub + [notRetained: notRetained, oversizedNote: note] : _nfCompactPage(pub, optionsFor) + [notRetained: notRetained, compact: true, oversizedNote: note]
 }
-private Map _nfCompactPage(Map pub, List optionsFor, List controlsFor) {
-    pub.controls = pub.controls.collect { Map control ->
-        if (controlsFor && control.controlId in controlsFor) return control
-        Map out = [controlId: control.controlId, title: control.title]
-        if (control.kind != 'button') out.kind = control.kind
-        if (control.kind == 'button' && !control.submitOnChange) out.submitOnChange = false
-        if (control.page) out.page = control.page
-        if (control.confirmation) out.confirmation = control.confirmation
-        if (control.disabled) out.disabled = true
-        out
-    }
+private Map _nfCompactPage(Map pub, List optionsFor) {
     pub.put('fields', pub.get('fields').collect { Map field ->
         Map out = new LinkedHashMap(field)
         out.remove('description')
@@ -7402,6 +7771,8 @@ private Map _nfFit(Map result, String idKey, List optionsFor, shape, List contro
         Closure fits = { Map reply -> _toolResultEnvelopeBytes(reply) <= budget }
         if (fits(result)) return result
         known = true
+        Map grouped = shape == 0 ? [:] : _nfGroupButtons(new LinkedHashMap(result))
+        if (grouped.buttons && fits(grouped)) return grouped
         if (shape == 0) {
             Map base = _nfCountDefaults(result)
             Map error = base.error == null ? [:] : [error: _cutTextMiddle(base.error, 3000, 500, 500, null)]
@@ -7416,11 +7787,11 @@ private Map _nfFit(Map result, String idKey, List optionsFor, shape, List contro
             if (candidate) return candidate
         }
         if (shape == 2) {
-            Map compact = _nfCompactPage(new LinkedHashMap(result), optionsFor, controlsFor) + [compact: true]
+            Map compact = _nfCompactPage(new LinkedHashMap(result), optionsFor) + [compact: true]
             Map trimmed = new LinkedHashMap(compact), base = new LinkedHashMap(result)
             trimmed.remove('messages')
             base.remove('messages')
-            String summary = 'gives the page in compact form (no field descriptions, long option lists or download contents; each control keeps only what a caller needs, except those named in controlsFor)'
+            String summary = 'gives the page in compact form (no field descriptions, long option lists or download contents)'
             def messages = result.messages instanceof List && !result.messages.isEmpty()
             Map candidate = _nfFirstFit([[result, titleCut ? 'cuts the middle of the page title' : null], messages ? [base, "leaves out the page's messages${cutTitle}"] : null,
                 [compact, "${summary}${cutTitle}"], messages ? [trimmed, "${summary}, without its messages${cutTitle}"] : null],
@@ -7428,7 +7799,7 @@ private Map _nfFit(Map result, String idKey, List optionsFor, shape, List contro
             if (candidate) return candidate
             result = compact
         }
-        Map outcome = result.findAll { k, v -> k in ['success', idKey, 'completed', 'backup', 'closed', 'notRetained', 'compact', 'page', 'localVariablesError', 'defaultsPosted', 'defaultsNotPosted', 'labelRestored', 'note', 'fieldsNotLanded', 'error'] }
+        Map outcome = result.findAll { k, v -> k in ['success', idKey, 'completed', 'backup', 'closed', 'notRetained', 'compact', 'page', 'createdAppId', 'pageChecksNote', 'localVariablesError', 'defaultsPosted', 'defaultsNotPosted', 'labelRestored', 'note', 'fieldsNotLanded', 'error'] }
         List wanted = controlsFor ?: [], named = result.controls.findAll { it.controlId in wanted }
         Map titled = [controls: result.controls.collect { Map control ->
             control.title instanceof CharSequence && !(control.controlId in wanted) ? control + [title: _cutTextMiddle(control.title, 20, 40, 4, '...')] : control
@@ -7457,7 +7828,7 @@ private Map _nfFit(Map result, String idKey, List optionsFor, shape, List contro
         try { reply = known ? _nfMinimalReply(result, idKey, null, 'This reply could not be fitted to the response limit, so it keeps only') : result }
         catch (Exception again) {
             failed += "; the last-resort reply failed too: ${again.class.name}"
-            reply = result.findAll { k, v -> k in ['success', idKey, 'partial', 'remainingSteps', 'reopenRequired', 'closed', 'createdAppId', 'navigatedAppId', 'navigatedPage', 'labelRestored', 'fieldsNotLanded'] } +
+            reply = result.findAll { k, v -> k in ['success', idKey, 'partial', 'remainingSteps', 'reopenRequired', 'closed', 'createdAppId', 'pageChecksNote', 'labelRestored', 'fieldsNotLanded'] } +
                 [completed: (result.completed ?: []).collect { Map step -> [kind: step.kind] }, backup: [backupKey: result.backup instanceof Map ? result.backup.backupKey?.toString()?.take(200) : null],
                  error: result.error?.toString()?.take(1000), responseLimitNote: "This reply could not be fitted to the response limit, so it keeps only the status keys, each step's kind, the backup key and the start of the error. Inspect the app before acting again.${result.oversizedNote ? ' ' + result.oversizedNote : ''}".toString()]
         }
@@ -7489,11 +7860,10 @@ private Map _nfMinimalReply(Map result, String idKey, Closure fits, String why) 
     return { wrapped ->
     def full = fits != null
     Closure kept = { v -> v instanceof CharSequence && (full || v.length() <= 200) ? v.toString() : null }
-    Map reply = _nfCountDefaults(result.findAll { k, v -> k in ['success', idKey, 'partial', 'remainingSteps', 'reopenRequired', 'closed', 'notRetained', 'compact', 'createdAppId', 'navigatedAppId', 'labelRestored', 'fieldsNotLanded', 'defaultsPosted', 'defaultsNotPosted'] || (full && k in ['completed', 'backup']) })
+    Map reply = _nfCountDefaults(result.findAll { k, v -> k in ['success', idKey, 'partial', 'remainingSteps', 'reopenRequired', 'closed', 'notRetained', 'compact', 'createdAppId', 'pageChecksNote', 'labelRestored', 'fieldsNotLanded', 'defaultsPosted', 'defaultsNotPosted'] || (full && k in ['completed', 'backup']) })
     if (!full) reply.completed = (result.completed ?: []).collect { Map step -> [kind: step.kind] + (step.retained == false ? [retained: false] : [:]) }
-    def navigatedPage = kept(result.navigatedPage), pageName = kept(result.page instanceof Map ? result.page.name : null)
+    def pageName = kept(result.page instanceof Map ? result.page.name : null)
     def backupKey = full ? null : kept(result.backup instanceof Map ? result.backup.backupKey : null)
-    if (navigatedPage) reply.navigatedPage = navigatedPage
     if (pageName != null) reply.page = [name: pageName]
     if (backupKey) reply.backup = [backupKey: backupKey]
     for (key in ['error', 'note']) {
@@ -7501,7 +7871,7 @@ private Map _nfMinimalReply(Map result, String idKey, Closure fits, String why) 
         if (text != null) reply.put(key, _cutTextMiddle(text, 700, 300, 0, null))
     }
     def counted = result.containsKey('defaultsPosted') || result.containsKey('defaultsNotPosted')
-    reply.responseLimitNote = "${full ? "Even the outcome is too long for the response limit, so this reply leaves out the page's title and content and localVariablesError, if any, ${counted ? 'gives the defaults reports as counts, ' : ''}and cuts a long error or note in the middle; the steps listed in completed ran." : "${why} the kind of each step that ran, the page name, navigated page and backup key when short, the error and note cut in the middle, the label result, the defaults counts and the short status keys."} Inspect the app before acting again.${result.oversizedNote ? ' ' + result.oversizedNote : ''}".toString()
+    reply.responseLimitNote = "${full ? "Even the outcome is too long for the response limit, so this reply leaves out the page's title and content and localVariablesError, if any, ${counted ? 'gives the defaults reports as counts, ' : ''}and cuts a long error or note in the middle; the steps listed in completed ran." : "${why} the kind of each step that ran, the page name and backup key when short, the error and note cut in the middle, the label result, the defaults counts and the short status keys."} Inspect the app before acting again.${result.oversizedNote ? ' ' + result.oversizedNote : ''}".toString()
     full && !fits(reply) ? _nfMinimalReply(result, idKey, null, 'Even the minimal reply is too long for the response limit, so this reply keeps only') : reply
     }.call(null)
 }
@@ -7513,7 +7883,7 @@ private Map _nfBackup(Long id, def nativeApp, String page, String reason, String
     protectedKey == null ? _rmBackupBeforeEdit(id.toInteger(), reason, page) : _rmBackupBeforeEdit(id.toInteger(), reason, page, protectedKey)
 }
 private Map _nfDefaultsReport(List posted, List rejected) {
-    (posted ? [defaultsPosted: new LinkedHashSet(posted) as List] : [:]) + (rejected ? [defaultsNotPosted: new LinkedHashSet(rejected) as List] : [:])
+    (posted ? [defaultsPosted: new LinkedHashSet(posted) as List] : [:]) + (rejected ? [defaultsNotPosted: new LinkedHashSet(rejected) as List] : [:]) + _uiUncheckedNote()
 }
 private void _nfAcquire(Long id) {
     String key = _nfCallerKey()
@@ -7527,7 +7897,7 @@ private void _nfRelease(Long id) { NATIVE_FORM_BUSY.remove(_nfKey(id)); NATIVE_F
 private Map _nfPage(Long id, String page = null) {
     _nfJson(hubInternalGet("/installedapp/configure/json/${id}" + (page ? "/${_nfEncode(page)}" : '')))
 }
-private Map _nfPrepare(Long id, Map context, Map supplied, String activate, String toolName) {
+private Map _nfPrepare(Long id, Map context, Map supplied, String activate, String toolName, String confirmation = null) {
     return { wrapped ->
     Map body = [:] + context.envelope
     supplied.each { name, value ->
@@ -7558,7 +7928,7 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
         control = context.controls[activate]
         if (!control) throw new IllegalArgumentException('Choose one exact returned native controlId')
         if (control.disabled) throw new IllegalArgumentException('The native control is disabled')
-        if (control.kind == 'local_app' && supplied) throw new IllegalArgumentException('Submit fields separately before opening another native app form')
+        if (control.confirmation && confirmation != control.confirmation) throw new IllegalArgumentException("The hub asks the user before it presses this control: \"${control.confirmation}\" You MUST show the user that text and get their OK, then activate it again with the step's confirmation set to that exact text.".toString())
         if (control.kind == 'create_child' && supplied) throw new IllegalArgumentException('Submit parent fields separately before creating a child')
         if (control.kind == 'button' && !control.submitOnChange && supplied) throw new IllegalArgumentException('Submit fields separately before a button that reloads the native page')
         if (control.kind == 'button' && !control.submitOnChange) reloadPath = _nfReloadPath(id, context)
@@ -7575,10 +7945,10 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
                 values.put(name, body.containsKey(key) ? body[key] : null)
             }
             List problems = _uiNavigationViolations(schema, values) + stored
-            if (problems && problems.every { it.problem == 'required but empty' }) throw new IllegalArgumentException("Complete required native fields before navigating: ${problems*.name.join(', ')}")
-            if (problems) throw new IllegalArgumentException("Fix native fields before navigating: ${problems.collect { "${it.name}: ${it.problem}" }.join('; ')}")
+            if (problems) throw new IllegalArgumentException("The page refuses to leave until these are fixed: ${problems.collect { "${it.name}: ${it.problem}" }.join('; ')}")
         }
     }
+    if (confirmation && !control?.confirmation) throw new IllegalArgumentException("${control ? "${activate} asks for no confirmation" : 'A confirmation needs activate, the control that asks for it'}, so nothing was sent. Check that this is the control you meant; send a confirmation only with one that shows it.".toString())
     Map named = body.containsKey('label') && control?.value != 'Cancel' ? [field: label, value: body.label, supplied: supplied.containsKey('label')] : null
     Map relabel = body.containsKey('mode[mode]') ? named : null
     Map lock = _nfPageLock(null, context.lock)
@@ -7597,7 +7967,6 @@ private Map _nfPrepare(Long id, Map context, Map supplied, String activate, Stri
 private Map _nfExecute(Long id, Map plan) {
     Map control = plan.control
     Map body = plan.body
-    if (control?.kind == 'local_app') return [model: [location: 'local_app'], navigation: _nfVerifyNavigation(id, [appId: control.value.toString().toLong(), page: control.stateAttribute])]
     if (control?.kind == 'create_child') {
         Long createdId = _nrCreatedAppId(hubInternalGetRaw("/installedapp/createchild/hubitat/${control.value}/parent/${id}"))
         if (createdId == null) throw new IllegalStateException('Native child creation did not return an app ID; inspect the parent before retrying')
@@ -7720,13 +8089,14 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
     if (!(controlsFor instanceof List) || controlsFor.size() > 32 || controlsFor.any { !(it instanceof String) }) throw new IllegalArgumentException('controlsFor must contain at most 32 controlIds')
     args.steps.each { step ->
         if (!(step instanceof Map) || !(step.kind in ['open', 'submit'])) throw new IllegalArgumentException('Unknown form step')
-        List keys = step.kind == 'open' ? ['kind', 'page', 'from'] : ['kind', 'expectPage', 'fields', 'activate']
+        List keys = step.kind == 'open' ? ['kind', 'page', 'from'] : ['kind', 'expectPage', 'fields', 'activate', 'confirmation']
         def unknownKey = step.keySet().find { !(it in keys) }
         if (unknownKey != null) throw new IllegalArgumentException("Unknown form step property: ${unknownKey}. Valid for ${step.kind}: ${keys.join(', ')}.".toString())
         if (step.kind == 'open' && step.page != null && (!(step.page instanceof String) || !(step.page ==~ /[A-Za-z_][A-Za-z0-9_.-]*/))) throw new IllegalArgumentException('A registered native page name is required')
         if (step.kind == 'open' && step.from != null && (step.page == null || !(step.from instanceof String) || !(step.from ==~ /[A-Za-z_][A-Za-z0-9_.-]*/))) throw new IllegalArgumentException('from names the parent page of the opened page and requires page')
         if (step.kind == 'submit' && (!(step.get('expectPage') instanceof String) || (step.get('fields') != null && !(step.get('fields') instanceof Map)))) throw new IllegalArgumentException('Submit requires expectPage and an optional fields object')
         if (step.activate != null && !(step.activate instanceof String)) throw new IllegalArgumentException('activate requires a returned controlId string')
+        if (step.confirmation != null && !(step.confirmation instanceof String)) throw new IllegalArgumentException("confirmation takes the control's returned confirmation text")
         def marked = step.get('fields') instanceof Map ? step.get('fields').find { k, v -> _isRedactionMarker(v) } : null
         if (marked) throw new IllegalArgumentException("${marked.key} contains a redaction marker, not its real value; send the real value, or omit the field to keep the stored one")
     }
@@ -7745,7 +8115,6 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
     boolean attempted = false
     boolean reopen = false
     Long createdId = null
-    Map navigation = null
     Map labelOutcome = [:]
     Map stepLabel = [:]
     String pageError = null
@@ -7753,6 +8122,7 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
     Map backup = null
     Map pageLock = null
     Map pageSettings = null
+    Map pageMask = null
     Map notRetained = null
     try {
         if (context && context.expires < now()) { NATIVE_FORM_CONTEXTS.remove(key); context = null }
@@ -7775,23 +8145,21 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
                     throw new IllegalArgumentException(_nfNoContextError(key, id))
                 }
                 if (step.get('expectPage') != context.page.name) throw new IllegalArgumentException('expectPage does not match the last returned native page')
-                Map plan = _nfPrepare(id, context, step.get('fields') ?: [:], step.activate, toolName)
+                Map plan = _nfPrepare(id, context, step.get('fields') ?: [:], step.activate, toolName, step.confirmation)
                 pageLock = plan.lock
                 if (backup == null) backup = _nfBackup(id, nativeApp, context.page.name ?: null, 'pre-native-form')
                 attempted = true
-                if (plan.control?.kind != 'local_app') _nfForgetApp(id, true)
+                _nfForgetApp(id, true)
                 pageError = stepLabel.pageError ?: pageError
                 stepLabel = [:]
                 if (labelOutcome.labelLost && plan.named?.supplied) plan.relabel = plan.named
                 Map answer = _nfRun(id, plan + [locals: _rmIsEditableRuleType(nativeApp?.appType?.namespace, nativeApp?.appType?.name), labelSeen: stepLabel], defaultsPosted, defaultsNotPosted)
                 model = answer.model
-                if (answer.navigation) navigation = answer.navigation
-                if (answer.createdId != null) createdId = answer.createdId
+                createdId = answer.createdId ?: _nfNewChild(context, model) ?: createdId
                 if (answer.createdMismatch) throw new IllegalStateException(answer.createdMismatch)
                 labelOutcome = _nfLabelSettled(labelOutcome, stepLabel)
             }
-            if (!navigation) navigation = _nfNavigation(id, model)
-            if (model.location || navigation) {
+            if (model.location) {
                 NATIVE_FORM_CONTEXTS.remove(key); NATIVE_FORM_OVERSIZED.remove(key); context = null; notRetained = null
                 completed << [kind: step.kind, navigationEnded: true]
                 if (index + 1 < args.steps.size()) throw new IllegalStateException('Native navigation ended the form; remaining steps were not executed')
@@ -7800,21 +8168,27 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
                 pageSettings = model.settings instanceof Map ? model.settings : [:]
                 pageLock = context.lock
                 context.backup = backup
+                List asked = context.controls.values().findAll { it.confirmation }
+                pageMask = asked ? _nfPageMask(id, nativeApp, pageLock, context, pageSettings) : null
+                if (asked) {
+                    Map shown = pageMask.mask
+                    asked.each { it.confirmation = _redactsAccessTokens() ? _redactAccessTokens(_ruleSecretsMasked(it.confirmation, shown)) : _ruleSecretsMasked(it.confirmation, shown) }
+                }
                 notRetained = _nfCache(key, context)
                 completed << [kind: step.kind, page: context.page.name] + (notRetained ? [retained: false] : [:])
             }
         }
-        Map result = [success: true, (idKey): id, completed: completed, backup: backup] + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page] : [:]) + (createdId == null ? [:] : [createdAppId: createdId]) + (context ? _nfOversizedReply(_nfMaskPage(_nfPublic(context, optionsFor), _nfPageMask(id, nativeApp, pageLock, context, pageSettings)), notRetained, optionsFor, controlsFor) : [closed: true]) + _nfLabelReport(labelOutcome)
+        Map result = [success: true, (idKey): id, completed: completed, backup: backup] + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (createdId == null ? [:] : [createdAppId: createdId]) + (context ? _nfOversizedReply(_nfMaskPage(_nfPublic(context, optionsFor), pageMask ?: _nfPageMask(id, nativeApp, pageLock, context, pageSettings)), notRetained, optionsFor) : [closed: true]) + _nfLabelReport(labelOutcome)
         pageError = stepLabel.pageError ?: pageError
         if (pageError) result.note = ([result.note, pageError] - null).join(' ')
-        context ? (notRetained && !notRetained.full ? _nfFitReply(result, idKey, controlsFor) : _nfFitRetained(result, idKey, optionsFor, controlsFor)) : _nfFitPageless(result, idKey)
+        context ? _nfGroupButtons(notRetained && !notRetained.full ? _nfFitReply(result, idKey, controlsFor) : _nfFitRetained(result, idKey, optionsFor, controlsFor)) : _nfFitPageless(result, idKey)
     } catch (Exception failure) {
         if (attempted) { NATIVE_FORM_CONTEXTS.remove(key); NATIVE_FORM_OVERSIZED.remove(key) }
         String error
         String unread = null
         Map mask = null
         try {
-            Map pageMask = _nfPageMask(id, nativeApp, pageLock, context, pageSettings)
+            pageMask = _nfPageMask(id, nativeApp, pageLock, context, pageSettings)
             mask = pageMask.mask
             if (failure.message?.contains('Native form reported an error')) {
                 Map checked = _nfFailureMask(id, mask, pageSettings, pageMask.fetched)
@@ -7832,7 +8206,7 @@ Map toolCallAppForm(Map args, String toolName = 'hub_set_native_app') {
         String note = ([unread ? _nfUncheckedNote(unread) : null, labelled.note, stepLabel.pageError ?: pageError] - null).join(' ')
         if (labelled.error) labelled.error = ([error, labelled.error] - null).join(' ')
         _nfFitPageless([success: false, (idKey): id, partial: attempted, completed: completed, error: error,
-         reopenRequired: attempted || reopen, remainingSteps: args.steps.size() - completed.size()] + labelled + (note ? [note: note] : [:]) + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (backup == null ? [:] : [backup: backup]) + (navigation ? [navigatedAppId: navigation.appId, navigatedPage: navigation.page, closed: true] : [:]) + (createdId == null ? [:] : [createdAppId: createdId]), idKey)
+         reopenRequired: attempted || reopen, remainingSteps: args.steps.size() - completed.size()] + labelled + (note ? [note: note] : [:]) + _nfDefaultsReport(defaultsPosted, defaultsNotPosted) + (backup == null ? [:] : [backup: backup]) + (createdId == null ? [:] : [createdAppId: createdId]), idKey)
     } finally { _nfRelease(id) }
     }.call(null)
 }
@@ -7922,6 +8296,11 @@ private String _appConfigRedactedMarker() { return "***redacted (password)***" }
 private boolean _isRedactionMarker(value) {
     if (value instanceof Collection) return value.any { _isRedactionMarker(it) }
     value instanceof CharSequence && (value.toString().contains(_appConfigRedactedMarker()) || value.toString().contains(_accessTokenRedactedMarker()))
+}
+private boolean _appConfigEmptyValue(value) {
+    if (value == null) return true
+    if (value instanceof CharSequence && value.toString().isEmpty()) return true
+    (value instanceof Collection || value instanceof Map) && value.isEmpty()
 }
 private def _redactAccessTokens(value) {
     String marker = _accessTokenRedactedMarker()
@@ -8088,48 +8467,6 @@ private Map _appStatusFlag(Map status, String name) {
     def entry = (status?.appState ?: []).find { it?.name?.toString() == name }
     [present: entry != null, value: entry == null ? null : _appStateFlag(entry.value)]
 }
-private String _rmActTypeForStructuralSubType(String subType) {
-    switch (subType) {
-        case "getIfThen":
-        case "getElseIf":
-        case "getElse":
-        case "getEndIf":
-            return "condActs"
-        case "getRepeat":
-        case "getWhile":
-        case "getUntil":
-        case "getRepeatWhile":
-        case "getEndRepeat":
-            return "repeatActs"
-        default: return null
-    }
-}
-private String _rmActionSettingText(Map settingsByName, String prefix, Integer idx) {
-    def v = settingsByName["${prefix}.${idx}".toString()]?.value?.toString()
-    (v == null || v == "") ? null : v
-}
-private List _rmStructuralSequenceFromSettings(Map settingsByName, Set excludeIndices = ([] as Set), List orderedIndices = null) {
-    def indices = orderedIndices
-    if (indices == null) {
-        def scanned = [] as TreeSet
-        settingsByName?.keySet()?.each { name ->
-            def m = name?.toString() =~ /^act(?:Type|SubType)\.(\d+)$/
-            if (m.matches()) scanned << ((m[0] as List)[1] as Integer)
-        }
-        indices = scanned as List
-    }
-    def sequence = []
-    indices.each { idx ->
-        if (excludeIndices.contains(idx)) return
-        def aType = _rmActionSettingText(settingsByName, "actType", idx)
-        def sType = _rmActionSettingText(settingsByName, "actSubType", idx)
-        if (aType == null && sType != null) aType = _rmActTypeForStructuralSubType(sType)
-        def entry = [idx: idx, actType: aType, actSubType: sType]
-        if (aType in ["condActs", "repeatActs"] && sType == null) entry.partial = true
-        sequence << entry
-    }
-    sequence
-}
 private String _classicAppFormat(namespace, String typeName) {
     if (namespace?.toString() != 'hubitat') return "classic-app"
     if (typeName ==~ /Basic Rule-\d.*/) return "basic-rule"
@@ -8207,6 +8544,10 @@ private _devicePickerIds(v) {
     }
     return v
 }
+private String _uiPlainTitle(title) {
+    if (!title) return null
+    return title.toString().replaceAll(/<[^>]*>/, "").trim() ?: null
+}
 private Map _rmBuildSettingsBody(Integer appId, Map settingsMap, Map schema) {
     def body = [id: appId.toString()]
     settingsMap.each { rawKey, rawVal ->
@@ -8256,13 +8597,15 @@ def _appConfigIsSecretSetting(a0, a1, a2) { return MAIN_LINK._appConfigIsSecretS
 def _appConfigIsSecretSetting(a0, a1, a2, a3) { return MAIN_LINK._appConfigIsSecretSetting(a0, a1, a2, a3) }
 def _appConfigMasksSetting(a0, a1, a2) { return MAIN_LINK._appConfigMasksSetting(a0, a1, a2) }
 def _appConfigMasksSetting(a0, a1, a2, a3) { return MAIN_LINK._appConfigMasksSetting(a0, a1, a2, a3) }
-def _appConfigPageSecrets(a0, a1, a2, a3, a4, a5) { return MAIN_LINK._appConfigPageSecrets(a0, a1, a2, a3, a4, a5) }
-def _appConfigStoredSecrets(a0, a1, a2) { return MAIN_LINK._appConfigStoredSecrets(a0, a1, a2) }
-def _appConfigStoredSecrets(a0, a1, a2, a3) { return MAIN_LINK._appConfigStoredSecrets(a0, a1, a2, a3) }
+def _appConfigSecretName(a0) { return MAIN_LINK._appConfigSecretName(a0) }
+def _appStateMasked(a0, a1) { return MAIN_LINK._appStateMasked(a0, a1) }
+def _appStateMasked(a0, a1, a2) { return MAIN_LINK._appStateMasked(a0, a1, a2) }
+def _appStateMasked(a0, a1, a2, a3) { return MAIN_LINK._appStateMasked(a0, a1, a2, a3) }
+def _appStateMasked(a0, a1, a2, a3, a4) { return MAIN_LINK._appStateMasked(a0, a1, a2, a3, a4) }
 def _appStatusFlagsRead(a0) { return MAIN_LINK._appStatusFlagsRead(a0) }
 def _appStatusLists(a0, a1) { return MAIN_LINK._appStatusLists(a0, a1) }
-def _appStatusSecrets(a0, a1, a2) { return MAIN_LINK._appStatusSecrets(a0, a1, a2) }
-def _appStatusSecrets(a0, a1, a2, a3) { return MAIN_LINK._appStatusSecrets(a0, a1, a2, a3) }
+def _appStatusRead(a0) { return MAIN_LINK._appStatusRead(a0) }
+def _appStatusRead(a0, a1) { return MAIN_LINK._appStatusRead(a0, a1) }
 def _awaitHubState(a0, a1) { return MAIN_LINK._awaitHubState(a0, a1) }
 def _commitItemBackupManifest(a0) { return MAIN_LINK._commitItemBackupManifest(a0) }
 def _cutTextMiddle(a0, a1, a2, a3, a4) { return MAIN_LINK._cutTextMiddle(a0, a1, a2, a3, a4) }
@@ -8309,7 +8652,6 @@ def _rmPostSettings(a0, a1) { return MAIN_LINK._rmPostSettings(a0, a1) }
 def _rmPostSettings(a0, a1, a2) { return MAIN_LINK._rmPostSettings(a0, a1, a2) }
 def _rmReadRuleState(a0) { return MAIN_LINK._rmReadRuleState(a0) }
 def _rmRuntimeFlag(a0, a1) { return MAIN_LINK._rmRuntimeFlag(a0, a1) }
-def _rmStructuralIssuesFromSequence(a0) { return MAIN_LINK._rmStructuralIssuesFromSequence(a0) }
 def _rmTogglePaused(a0, a1) { return MAIN_LINK._rmTogglePaused(a0, a1) }
 def _rmToggleStopped(a0, a1) { return MAIN_LINK._rmToggleStopped(a0, a1) }
 def _rmUpdateAppSettings(a0, a1) { return MAIN_LINK._rmUpdateAppSettings(a0, a1) }
@@ -8319,7 +8661,10 @@ def _ruleCompiledState(a0) { return MAIN_LINK._ruleCompiledState(a0) }
 def _ruleSecretsMasked(a0, a1) { return MAIN_LINK._ruleSecretsMasked(a0, a1) }
 def _timeBudgetExceeded(a0) { return MAIN_LINK._timeBudgetExceeded(a0) }
 def _toolResultEnvelopeBytes(a0) { return MAIN_LINK._toolResultEnvelopeBytes(a0) }
+def _uiDraws(a0, a1) { return MAIN_LINK._uiDraws(a0, a1) }
 def _uiNavigationViolations(a0, a1) { return MAIN_LINK._uiNavigationViolations(a0, a1) }
+def _uiPageRules() { return MAIN_LINK._uiPageRules() }
+def _uiUncheckedNote() { return MAIN_LINK._uiUncheckedNote() }
 def _withBackupLock(a0, a1) { return MAIN_LINK._withBackupLock(a0, a1) }
 def hubInternalGet(a0) { return MAIN_LINK.hubInternalGet(a0) }
 def hubInternalGet(a0, a1) { return MAIN_LINK.hubInternalGet(a0, a1) }
