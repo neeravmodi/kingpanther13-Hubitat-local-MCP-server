@@ -109,7 +109,7 @@ class Issue490Firmware252Spec extends ToolSpecBase {
         then:
         r.platformUpdate.available == true
         r.platformUpdate.availableVersion == '2.5.2.134'
-        r.platformUpdate.currentVersion == '2.5.2.129'
+        !r.platformUpdate.containsKey('currentVersion')
     }
 
     @Unroll
@@ -206,16 +206,19 @@ class Issue490Firmware252Spec extends ToolSpecBase {
         r.healthAlerts.items[0].version == '2.5.2.134'
     }
 
-    def "includeSubscriptions projects the four subscriptions"() {
+    def "includeSubscriptions reports every service the hub lists, known or new"() {
         given:
         sharedLocation.hub = hubOnFirmware('2.5.2.129')
         hubGet.register('/hub2/hubData') { p -> HUB_DATA_252 }
         hubGet.register('/hub/subscriptions/json') { p ->
             JsonOutput.toJson([loaded: true, updatedAt: 1791442961968L,
                 hubProtect: [isActive: true, pendingCancellation: false, end_ts: '2027-08-13T20:51:56.000Z', trialAvailable: false],
-                remoteAdmin: [isActive: true, end_ts: '2027-08-13T20:51:56.000Z'],
-                cloudBackup: [isActive: false, end_ts: null, trialAvailable: true],
-                fullLocalBackup: [isActive: true, end_ts: '2027-08-13T20:51:56.000Z'],
+                remoteAdmin: [isActive: true, pendingCancellation: false, end_ts: '2027-08-13T20:51:56.000Z', trialAvailable: false],
+                cloudExtend: [isActive: false, pendingCancellation: false, end_ts: null, trialAvailable: true],
+                fullLocalBackup: [isActive: true, pendingCancellation: true, end_ts: '2027-08-13T20:51:56.000Z', trialAvailable: false],
+                remoteAccessOwner: false,
+                someFutureService: [isActive: true, pendingCancellation: false, end_ts: null, trialAvailable: false],
+                notAService: [colour: 'blue'],
                 hasAvailableTrial: true, fullLocalBackupSupported: false])
         }
 
@@ -224,10 +227,12 @@ class Issue490Firmware252Spec extends ToolSpecBase {
 
         then:
         r.subscriptions.hubProtect == [active: true, pendingCancellation: false, endsAt: '2027-08-13T20:51:56.000Z', trialAvailable: false]
-        r.subscriptions.cloudBackup.active == false
-        r.subscriptions.cloudBackup.trialAvailable == true
-        r.subscriptions.fullLocalBackup.active == true
+        r.subscriptions.cloudExtend == [active: false, pendingCancellation: false, endsAt: null, trialAvailable: true]
+        r.subscriptions.fullLocalBackup.pendingCancellation == true
+        r.subscriptions.keySet() == ['hubProtect', 'remoteAdmin', 'cloudExtend', 'fullLocalBackup', 'someFutureService',
+            'fullLocalBackupSupported', 'hasAvailableTrial', 'loaded', 'updatedAt'] as Set
         r.subscriptions.fullLocalBackupSupported == false
+        r.subscriptions.hasAvailableTrial == true
     }
 
     def "hub_get_info leaves subscriptions out unless asked"() {
@@ -243,30 +248,34 @@ class Issue490Firmware252Spec extends ToolSpecBase {
         !hubGet.calls.any { it.path == '/hub/subscriptions/json' }
     }
 
-    def "dismissAlert sends key and version to /hub/dismissAlert"() {
+    @spock.lang.Unroll
+    def "dismissAlert sends key and version #version to /hub/dismissAlert"() {
         given:
         hubGet.register('/hub/dismissAlert') { p -> '' }
 
         when:
-        def r = script.toolSetSystemSettings([dismissAlert: [key: 'PLATFORM_UPDATE_AVAILABLE', version: '2.5.2.134']])
+        def r = script.toolSetSystemSettings([dismissAlert: [key: 'PLATFORM_UPDATE_AVAILABLE', version: version]])
 
         then:
         r.success == true
         r.applied == ['dismissAlert']
-        hubGet.calls.find { it.path == '/hub/dismissAlert' }.params == [key: 'PLATFORM_UPDATE_AVAILABLE', version: '2.5.2.134']
+        hubGet.calls.find { it.path == '/hub/dismissAlert' }.params == [key: 'PLATFORM_UPDATE_AVAILABLE', version: version.toString()]
+
+        where:
+        version << ['2.5.2.134', 0]
     }
 
-    def "a failed dismissal says the network settings in the same call were not sent"() {
+    def "a failed dismissal says the network leg in the same call was not sent"() {
         given:
         enableWrite()
         hubGet.register('/hub/dismissAlert') { p -> throw new FakeHttpException(400) }
 
         when:
-        def r = script.toolSetSystemSettings([dismissAlert: [key: 'NOPE'], network: [ipMode: 'dhcp'], confirm: true])
+        def r = script.toolSetSystemSettings([dismissAlert: [key: 'NOPE'], network: [ethernetAutoneg: 'AUTONEG'], confirm: true])
 
         then:
         r.success == false
-        r.note.contains('network settings')
+        r.note.contains('Not sent: network')
     }
 
     def "healthAlerts mark an unreadable 2.5.2.129 alert feed"() {
@@ -1914,6 +1923,76 @@ class Issue490Firmware252Spec extends ToolSpecBase {
         r.methods[0].descriptionTruncated == true
     }
 
+    // Shapes from a live /developer-docs/index.json and its installed-app and app-utilities pages.
+    static final String DOCS_INDEX_PROPS = JsonOutput.toJson([schemaVersion: 1, contentRevision: '23c6', guides: [],
+        pages: [[id: 'installed-app', className: 'com.hubitat.app.InstalledAppWrapper', label: 'Installed app wrapper', section: 'apps', topic: 'Installed app wrapper',
+                 flattenMembers: false, extendsClass: null, extendsPageId: null, extendsPageIds: null,
+                 methods: [[id: 'installed-app--clearSetting-String', kind: 'method', name: 'clearSetting', signature: 'void clearSetting(String name)', summary: 'Clears and saves a setting value.']],
+                 properties: [[id: 'installed-app--property-atomicState', name: 'atomicState', kind: 'property', type: 'AppAtomicState', summary: ''],
+                              [id: 'installed-app--property-dashboardDeviceCount', name: 'dashboardDeviceCount', kind: 'property', type: 'int', summary: '']]]]])
+
+    def "platformApiSearch finds a class property, with its type"() {
+        given:
+        hubGet.register('/developer-docs/index.json') { p -> DOCS_INDEX_PROPS }
+
+        when:
+        def r = script.toolGetToolGuide(null, null, [platformApiSearch: 'dashboardDeviceCount'])
+
+        then:
+        r.success == true
+        r.total == 1
+        r.matches[0] == [pageId: 'installed-app', className: 'com.hubitat.app.InstalledAppWrapper', label: 'Installed app wrapper', section: 'apps',
+                         kind: 'property', name: 'dashboardDeviceCount', type: 'int', summary: '']
+    }
+
+    def "platformApiPage returns a class's properties and the pages it inherits from"() {
+        given:
+        hubGet.register('/developer-docs/installed-app.json') { p ->
+            JsonOutput.toJson([id: 'installed-app', className: 'com.hubitat.app.InstalledAppWrapper', label: 'Installed app wrapper', section: 'apps',
+                               extendsClass: null, extendsPageIds: ['shared-scheduling', 'shared-utilities'], extendsPageId: 'shared-scheduling',
+                               methods: [[id: 'installed-app--clearSetting-String', kind: 'method', name: 'clearSetting', signature: 'void clearSetting(String name)',
+                                          descriptionHtml: '<p>x</p>', descriptionMarkdown: 'Clears a setting.', summary: 'Clears a setting.']],
+                               properties: [[id: 'installed-app--property-state', name: 'state', kind: 'property', type: 'Map',
+                                             descriptionHtml: '<ul>..</ul>', descriptionMarkdown: 'App-persisted state map.', summary: 'App-persisted state'],
+                                            [id: 'installed-app--property-dashboardVersion', name: 'dashboardVersion', kind: 'property', type: 'String',
+                                             descriptionHtml: '', descriptionMarkdown: '', summary: '']]])
+        }
+
+        when:
+        def r = script.toolGetToolGuide(null, null, [platformApiPage: 'installed-app'])
+
+        then:
+        r.success == true
+        r.totalProperties == 2
+        r.totalMethods == 1
+        r.properties == [[kind: 'property', name: 'state', type: 'Map', description: 'App-persisted state map.'],
+                         [kind: 'property', name: 'dashboardVersion', type: 'String', description: '']]
+        r.methods == [[kind: 'method', name: 'clearSetting', signature: 'void clearSetting(String name)', description: 'Clears a setting.']]
+        r.extendsPageIds == ['shared-scheduling', 'shared-utilities']
+        r.extendsPageId == 'shared-scheduling'
+    }
+
+    def "platformApiPage counts properties in its page budget and pages them before methods"() {
+        given:
+        hubGet.register('/developer-docs/api-props.json') { p ->
+            JsonOutput.toJson([id: 'api-props', className: 'P', label: 'P', section: 'shared',
+                               methods: (1..5).collect { [kind: 'method', name: "m${it}", signature: "void m${it}()", descriptionMarkdown: 'm'] },
+                               properties: (1..40).collect { [kind: 'property', name: "p${it}", type: 'String', descriptionMarkdown: 'x' * 3000] }])
+        }
+
+        when:
+        def first = script.toolGetToolGuide(null, null, [platformApiPage: 'api-props'])
+        def pages = [first]
+        while (pages[-1].nextCursor) pages << script.toolGetToolGuide(null, pages[-1].nextCursor, [platformApiPage: 'api-props'])
+
+        then:
+        first.methods == []
+        first.properties.size() < 40
+        JsonOutput.toJson(first.properties).length() <= 60000
+        pages.collectMany { it.properties*.name } == (1..40).collect { "p${it}" }
+        pages.collectMany { it.methods*.name } == (1..5).collect { "m${it}" }
+    }
+
     @Unroll
     def "a backup URL over the in-app limit is refused before it is fetched: #label"() {
         given:
@@ -2369,6 +2448,10 @@ class Issue490Firmware252Spec extends ToolSpecBase {
         'both lookups'        | null     | [platformApiSearch: 'x', platformApiPage: 'y']
         'bad page id'         | null     | [platformApiPage: '../etc']
         'empty search'        | null     | [platformApiSearch: '   ']
+        'a map search'        | null     | [platformApiSearch: [:]]
+        'a false search'      | null     | [platformApiSearch: false]
+        'a list search'       | null     | [platformApiSearch: ['x']]
+        'a number page'       | null     | [platformApiPage: 5]
     }
 
     @Unroll
