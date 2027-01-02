@@ -1,14 +1,14 @@
 # Split server trial
 
-A trial to look at, not a pull request and not meant to be installed. It splits the normal one-file server into three apps, so the hub compiles and saves each one separately. Built from the 6.2.6 release (ff1dc5d8e). Nothing outside this folder is changed.
+A trial to look at, not a pull request and not meant to be installed. It splits the normal one-file server into three apps, so the hub compiles and saves each one separately. Built from the 6.2.11 release (059bf6d00). Nothing outside this folder is changed.
 
 | File in `built/` | Size | What it does |
 |---|---|---|
-| `mcp-rule-server.groovy` | 1.3 MB | MCP connection, settings, permissions, device control, update tools |
-| `mcp-rules-helper.groovy` | 0.6 MB | Rule work |
+| `mcp-rule-server.groovy` | 1.4 MB | MCP connection, settings, permissions, device control, update tools |
+| `mcp-rules-helper.groovy` | 0.7 MB | Rule work |
 | `mcp-admin-helper.groovy` | 0.9 MB | Admin tools, dashboards, variables, rooms, most of the tool guide |
 
-The one-file server is about 2.6 MB.
+The one-file server is about 2.8 MB.
 
 ## How it works
 

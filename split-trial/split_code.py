@@ -138,7 +138,7 @@ used_ctx=set()
 def relocate(n,t,fields):
     """Point a moved method's use of the app's own state, settings, schedules and children at the main app."""
     c=code_only(t); out=[]
-    local={v for v in CTX if re.search(r'\b(?:def|Map|List|String|Object|boolean|Boolean|Integer)(?:<[^>]*>)?\s+%s\b'%v,c) or re.search(r'\b%s\s*->|\(\s*%s\s*,.*->'%(v,v),c) or re.search(r'[(,]\s*%s\s*[,)=]'%v,c.split('\n')[0].split(') {')[0]+')')}
+    local={v for v in CTX if re.search(r'\b(?:def|Map|List|String|Object|Closure|Set|Collection|boolean|Boolean|Integer)(?:<[^>]*>)?\s+%s\b'%v,c) or re.search(r'\b%s\s*->|\(\s*%s\s*,.*->'%(v,v),c) or re.search(r'[(,]\s*%s\s*[,)=]'%v,c.split('\n')[0].split(') {')[0]+')')}
     for is_code,x in lex(t):
         if is_code:
             for v,r in CTX.items():
